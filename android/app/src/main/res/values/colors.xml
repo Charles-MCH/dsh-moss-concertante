@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="moss_bg">#FF0B1410</color>
+    <color name="moss_accent">#FF7ADFA0</color>
+    <!-- Same values as MossTheme's dark surface / onSurface, for the View-based scanner. -->
+    <color name="moss_surface">#FF0F1B15</color>
+    <color name="moss_text">#FFE3EFE7</color>
+    <color name="ic_launcher_background">#FF0E3B2E</color>
+</resources>

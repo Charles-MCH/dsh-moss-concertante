@@ -1,0 +1,1071 @@
+/**
+ * Programmable fake DSH for dsh-moss-concertante unit tests.
+ *
+ * It mirrors the 0.3.0-rc.4 session-controller surface used by the plugin:
+ * session list rows (no title/archived fields), durable event script
+ * (turn/start → agent/inbox/claimed → user/message → assistant/message →
+ * turn/end), queue operations, wait behavior, cancel effects, archived set,
+ * title snapshots, the Cordis `agent/inbox/claimed` emit, turn boundaries and
+ * an AgentToolRegistry-like dynamic tool pipeline (visibility at prepare time
+ * → guard → execute).
+ *
+ * Importing this module also registers a Node resolve hook that lets the
+ * TypeScript sources under src/ (which use `.js` specifiers) be imported
+ * directly by Node's built-in type stripping.
+ */
+import { registerHooks } from 'node:module';
+import { existsSync } from 'node:fs';
+
+let hooksRegistered = false;
+export function registerTsSourceImports() {
+  if (hooksRegistered) return;
+  hooksRegistered = true;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (error) {
+        if (specifier.endsWith('.js') && context.parentURL && context.parentURL.startsWith('file:')) {
+          const candidate = new URL(specifier.replace(/\.js$/, '.ts'), context.parentURL);
+          if (existsSync(candidate)) {
+            return { url: candidate.href, shortCircuit: true, format: 'module-typescript' };
+          }
+        }
+        throw error;
+      }
+    },
+  });
+}
+registerTsSourceImports();
+
+export const delay = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function waitUntil(predicate, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 2000;
+  const intervalMs = options.intervalMs ?? 2;
+  const start = Date.now();
+  for (;;) {
+    let value = false;
+    try {
+      value = await predicate();
+    } catch {
+      value = false;
+    }
+    if (value) return value;
+    if (Date.now() - start > timeoutMs) throw new Error('waitUntil timed out');
+    await delay(intervalMs);
+  }
+}
+
+function makeError(message, code, name = 'MockDshError') {
+  const error = new Error(message);
+  error.code = code;
+  error.name = name;
+  return error;
+}
+
+function abortError(signal) {
+  if (signal && signal.reason !== undefined) return signal.reason;
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal) {
+  if (signal && signal.aborted) throw abortError(signal);
+}
+
+/* -------------------------------------------------------------------------- */
+/* AgentToolRegistry-like fake                                                */
+/* -------------------------------------------------------------------------- */
+
+export class MockToolRegistry {
+  constructor() {
+    this.definitions = new Map();
+    this.added = new WeakMap();
+    this.guards = [];
+    this.included = false;
+    this.includeCalls = [];
+    this.registerCalls = [];
+    this.guardCalls = [];
+    this.invocations = [];
+    this.callSeq = 0;
+  }
+
+  register(tool) {
+    this.registerCalls.push(tool);
+    this.definitions.set(tool.name, tool);
+    return () => {
+      if (this.definitions.get(tool.name) === tool) this.definitions.delete(tool.name);
+    };
+  }
+
+  /** ctx.tools.include(registry): the executor passes its port as the opaque registry handle. */
+  include(registry) {
+    this.included = true;
+    this.includeCalls.push(registry);
+    return () => {
+      this.included = false;
+    };
+  }
+
+  /** AgentToolRegistry.set(agent, names): per-exact-Agent visibility, unknown names throw. */
+  set(agent, names) {
+    if (agent === null || typeof agent !== 'object') throw new Error('registry.set requires an Agent object');
+    if (!Array.isArray(names)) throw new Error('registry.set requires a name array');
+    for (const name of names) {
+      if (!this.definitions.has(name)) throw new Error(`cannot add unregistered tool "${name}" to an Agent`);
+    }
+    this.added.set(agent, new Set(names));
+  }
+
+  guard(fn) {
+    this.guards.push(fn);
+    return () => {
+      const index = this.guards.indexOf(fn);
+      if (index >= 0) this.guards.splice(index, 1);
+    };
+  }
+
+  visibleNames(agent) {
+    if (!this.included) return [];
+    const names = this.added.get(agent);
+    if (!names) return [];
+    return [...names].filter((name) => this.definitions.has(name));
+  }
+
+  isVisible(agent, name) {
+    return this.visibleNames(agent).includes(name);
+  }
+
+  buildExec(agent, name, args, options = {}) {
+    const callId = options.callId ?? `call-${++this.callSeq}`;
+    return {
+      name,
+      arguments: args,
+      callId,
+      rootCallId: callId,
+      agent,
+      toolStep: options.toolStep,
+      parent: options.parent,
+      signal: options.signal ?? new AbortController().signal,
+    };
+  }
+
+  runGuards(exec) {
+    for (const guard of [...this.guards]) {
+      let result;
+      try {
+        result = guard(exec);
+      } catch (error) {
+        return { code: 'TOOL_DENIED', message: `guard threw: ${error?.message ?? String(error)}` };
+      }
+      if (result !== undefined) {
+        const reason = typeof result === 'string' ? result : (result && typeof result.reason === 'string' ? result.reason : 'denied');
+        return { code: 'TOOL_DENIED', message: reason };
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Normal call pipeline: prepare checks the Agent's current visibility (a
+   * revoked/late call fails UNKNOWN_TOOL before any guard or body runs), then
+   * guards, then the tool body.
+   */
+  async invoke(agent, name, args, options = {}) {
+    const definition = this.definitions.get(name);
+    const visible = this.included && this.isVisible(agent, name);
+    this.invocations.push({ kind: 'invoke', agent, name, args, visible });
+    if (!definition || !visible) {
+      return { ok: false, error: { code: 'UNKNOWN_TOOL', message: `tool "${name}" is not available to this Agent` } };
+    }
+    return this.dispatch(definition, agent, name, args, options);
+  }
+
+  /**
+   * Defense-in-depth probe: runs guards + body even when the registry no
+   * longer offers the tool (e.g. a captured declaration from the same step).
+   */
+  async invokeBypassingRegistry(agent, name, args, options = {}) {
+    const definition = this.definitions.get(name);
+    this.invocations.push({ kind: 'bypass', agent, name, args });
+    if (!definition) return { ok: false, error: { code: 'UNKNOWN_TOOL', message: `tool "${name}" is not registered` } };
+    return this.dispatch(definition, agent, name, args, options);
+  }
+
+  async dispatch(definition, agent, name, args, options = {}) {
+    const exec = this.buildExec(agent, name, args, options);
+    const denied = this.runGuards(exec);
+    this.guardCalls.push({ agent, name, denied });
+    if (denied) return { ok: false, error: denied };
+    try {
+      const value = await definition.execute(args, exec);
+      return { ok: true, value };
+    } catch (error) {
+      return { ok: false, error: { code: 'TOOL_ERROR', message: error?.message ?? String(error) } };
+    }
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* createMockDsh                                                              */
+/* -------------------------------------------------------------------------- */
+
+export function createMockDsh(options = {}) {
+  const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
+  let clock = nowFn();
+  const now = () => {
+    if (options.now) return options.now();
+    clock += 1;
+    return clock;
+  };
+  const calls = {
+    list: [],
+    create: [],
+    resolveAgent: [],
+    prompt: [],
+    state: [],
+    updateQueue: [],
+    cancel: [],
+    wait: [],
+    observeEvent: [],
+    events: [],
+  };
+
+  const records = new Map();
+  let msgSeq = 0;
+  let createdSeq = 0;
+  let turnSeqGlobal = 0;
+
+  // --- titles snapshots ---------------------------------------------------
+  const snapshots = { ...(options.snapshots ?? {}) };
+  const rejectedTitles = new Set(options.rejectedTitles ?? []);
+  const titleCalls = [];
+  const titles = {
+    async readTitleSnapshots(ids, signal) {
+      throwIfAborted(signal);
+      titleCalls.push([...ids]);
+      if (typeof options.readTitles === 'function') return options.readTitles(ids, { snapshots, rejectedTitles });
+      return ids.map((sessionId) => {
+        if (rejectedTitles.has(sessionId)) {
+          return { sessionId, status: 'rejected', reason: makeError('snapshot failed', 'snapshot/rejected') };
+        }
+        const title = snapshots[sessionId];
+        return { sessionId, status: 'fulfilled', value: title !== undefined && title !== null ? { title: { title } } : {} };
+      });
+    },
+  };
+
+  // --- agents (live Agent identity + turn boundary + Cordis claim emit) ---
+  const claimListeners = new Set();
+  const sessionEventListeners = new Set();
+  const boundaryBySession = new Map();
+  const agentsEmit = [];
+  function makeAgent(sessionId) {
+    const agent = { id: `agent:${sessionId}`, sessionId, kind: 'mock-agent', status: 'idle' };
+    agent.session = { id: sessionId, sessionId, agent };
+    return agent;
+  }
+  function boundaryOf(sessionId) {
+    let boundary = boundaryBySession.get(sessionId);
+    if (!boundary) {
+      boundary = { openTurnStartSeq: null, lastStepStartSeq: null, lastStepBoundary: null, lastTurn: 0 };
+      boundaryBySession.set(sessionId, boundary);
+    }
+    return boundary;
+  }
+  function resolveSessionFromArg(sessionArg) {
+    if (sessionArg && typeof sessionArg === 'object') {
+      const id = sessionArg.sessionId ?? sessionArg.id ?? sessionArg.session?.sessionId;
+      if (typeof id === 'string') return records.get(id);
+    }
+    return undefined;
+  }
+  const agents = {
+    get(sessionId) {
+      const record = records.get(sessionId);
+      if (!record) return undefined;
+      return record.agent;
+    },
+    turnBoundaryOf(sessionArg) {
+      // Real rc.4 `agents.turnBoundaryOf(session: Session)` reads a real Session
+      // object (`agent.session`); a sessionId string (or unknown object) throws
+      // rather than being silently tolerated.
+      if (sessionArg === null || typeof sessionArg !== 'object') {
+        throw new TypeError('turnBoundaryOf expects a Session object (agent.session), not a string');
+      }
+      const record = resolveSessionFromArg(sessionArg);
+      if (!record) throw new TypeError('turnBoundaryOf: unknown Session object');
+      return { ...boundaryOf(record.sessionId) };
+    },
+    on(event, handler) {
+      if (event !== 'agent/inbox/claimed') throw new Error(`mock agents.on: unsupported event ${event}`);
+      claimListeners.add(handler);
+      return () => {
+        claimListeners.delete(handler);
+      };
+    },
+    /** Synchronous Cordis `session/event` hook: (session, event) in the same tick as the append. */
+    onSessionEvent(handler) {
+      if (typeof handler !== 'function') throw new TypeError('onSessionEvent requires a handler function');
+      sessionEventListeners.add(handler);
+      return () => {
+        sessionEventListeners.delete(handler);
+      };
+    },
+  };
+  function fireClaim(payload) {
+    agentsEmit.push(payload);
+    for (const handler of [...claimListeners]) {
+      try {
+        handler(payload);
+      } catch {
+        // listener errors are the listener's concern
+      }
+    }
+  }
+
+  // --- sessions -----------------------------------------------------------
+  function projectionsFor(init) {
+    if (init.titleProjection === false) return undefined;
+    if (Object.prototype.hasOwnProperty.call(init, 'projectionTitle')) {
+      return { values: { title: init.projectionTitle } };
+    }
+    if (typeof init.title === 'string') return { values: { title: init.title } };
+    return undefined;
+  }
+
+  function addSession(init) {
+    const sessionId = init.sessionId;
+    const record = {
+      sessionId,
+      title: init.title,
+      updatedAt: init.updatedAt ?? now(),
+      running: init.running === true,
+      blank: init.blank === true,
+      origin: init.origin,
+      parentSessionId: init.parentSessionId,
+      cwd: init.cwd,
+      workspaceId: init.workspaceId,
+      agentAvailable: init.agentAvailable !== false,
+      projections: projectionsFor(init),
+      agent: init.agent !== undefined ? init.agent : makeAgent(sessionId),
+      cursor: -1,
+      events: [],
+      queue: Array.isArray(init.queue) ? init.queue.map((item) => ({ ...item })) : init.queue === null ? null : [],
+      pendingInput: Array.isArray(init.pendingInput) ? [...init.pendingInput] : [],
+      observers: new Set(),
+      waiters: new Set(),
+      promptSeen: new Set(),
+      promptHandler: init.onPrompt,
+      cancelHandler: init.onCancel,
+      waitOverrides: [...(init.waitOverrides ?? [])],
+      turnCounter: init.lastTurn ?? 0,
+      openTurn: undefined,
+      frozenSummary: null,
+    };
+    records.set(sessionId, record);
+    boundaryOf(sessionId).lastTurn = init.lastTurn ?? 0;
+    return record;
+  }
+
+  const initialSessions = options.sessions ?? [];
+  for (const init of initialSessions) addSession(init);
+  createdSeq = initialSessions.length;
+
+  function getRecord(sessionId) {
+    const record = records.get(sessionId);
+    if (!record) throw makeError(`unknown mock session "${sessionId}"`, 'mock/unknown-session');
+    return record;
+  }
+
+  function summaryOf(record) {
+    const summary = {
+      agentAvailable: record.agentAvailable === true && record.agent !== undefined,
+      formatStatus: 'current',
+      sessionId: record.sessionId,
+      updatedAt: record.updatedAt,
+      running: record.running === true,
+      blank: record.blank === true,
+    };
+    if (record.parentSessionId !== undefined) summary.parentSessionId = record.parentSessionId;
+    if (record.origin !== undefined) summary.origin = record.origin;
+    if (record.cwd !== undefined) summary.cwd = record.cwd;
+    if (record.projections !== undefined) summary.projections = structuredClone(record.projections);
+    return summary;
+  }
+
+  function notifyWaiters(record) {
+    for (const resolve of [...record.waiters]) resolve(true);
+    record.waiters.clear();
+  }
+
+  function waitForChange(record, timeoutMs, signal) {
+    return new Promise((resolve) => {
+      if (signal && signal.aborted) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      let timer;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        record.waiters.delete(onChange);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      };
+      const onChange = () => finish(true);
+      const onAbort = () => finish(false);
+      record.waiters.add(onChange);
+      timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function makeState(record) {
+    return {
+      cursor: record.cursor,
+      // Real rc.4 session-controller state: a live Agent is ALWAYS active:true
+      // (the Agent exists), while `running` independently reflects
+      // `agent.status === 'running'`. An idle live Agent is {active:true,running:false}.
+      active: record.agent !== undefined && record.agent !== null && record.agentAvailable !== false,
+      running: record.running === true,
+      queue: Array.isArray(record.queue) ? record.queue.map((item) => ({ ...item, content: [...item.content] })) : null,
+      pendingInput: [...record.pendingInput],
+    };
+  }
+
+  function makeWaitResult(reason, record, req) {
+    const afterSeq = typeof req.afterSeq === 'number' ? req.afterSeq : -1;
+    const maxMessages = typeof req.maxMessages === 'number' ? req.maxMessages : 50;
+    const eligible = record.events.filter((event) => event.type === 'assistant/message' && event.seq > afterSeq);
+    const selected = eligible.slice(-maxMessages).reverse();
+    return {
+      reason,
+      state: makeState(record),
+      output: {
+        // Newest-first assistant records, only an auxiliary hint; never used as the attributed result.
+        records: selected.map((event) => ({ type: 'event', event: structuredClone(event) })),
+        truncated: eligible.length > selected.length,
+      },
+    };
+  }
+
+  function deliverEvent(record, event) {
+    for (const observer of [...record.observers]) {
+      if (observer.closed) continue;
+      const frame = { type: 'event', event };
+      if (observer.waiters.length > 0) {
+        const resolve = observer.waiters.shift();
+        resolve({ value: frame, done: false });
+      } else {
+        observer.queue.push(frame);
+      }
+    }
+  }
+
+  function closeObserver(record, observer) {
+    if (observer.closed) return;
+    observer.closed = true;
+    observer.queue.length = 0;
+    record.observers.delete(observer);
+    for (const resolve of observer.waiters.splice(0)) resolve({ value: undefined, done: true });
+  }
+
+  function emit(sessionId, type, data, extra = {}) {
+    const record = getRecord(sessionId);
+    const seq = record.cursor + 1;
+    record.cursor = seq;
+    const event = { type, seq, time: now(), data, ...extra };
+    record.events.push(event);
+    const boundary = boundaryOf(sessionId);
+    if (type === 'turn/start') {
+      boundary.openTurnStartSeq = seq;
+      boundary.lastTurn = data.turn;
+      record.openTurn = data.turn;
+      record.turnCounter = Math.max(record.turnCounter, data.turn);
+    } else if (type === 'turn/end') {
+      boundary.openTurnStartSeq = null;
+      if (record.openTurn === data.turn) record.openTurn = undefined;
+    } else if (type === 'step/start') {
+      boundary.lastStepStartSeq = seq;
+      boundary.lastStepBoundary = { kind: 'start', seq };
+    } else if (type === 'step/end') {
+      boundary.lastStepBoundary = { kind: 'end', seq };
+    }
+    // Cordis `session/event` is emitted synchronously with the durable append,
+    // before the agent can continue to the next step / next turn.
+    const sessionObject = record.agent !== null && typeof record.agent === 'object' ? record.agent.session : undefined;
+    for (const listener of [...sessionEventListeners]) {
+      try {
+        listener(sessionObject, event);
+      } catch {
+        // listener errors are the listener's concern
+      }
+    }
+    deliverEvent(record, event);
+    notifyWaiters(record);
+    return event;
+  }
+
+  function setRunning(sessionId, running) {
+    const record = getRecord(sessionId);
+    record.running = running === true;
+    if (record.running) record.blank = false;
+    record.updatedAt = now();
+    notifyWaiters(record);
+  }
+
+  function setPendingInput(sessionId, kinds) {
+    const record = getRecord(sessionId);
+    record.pendingInput = Array.isArray(kinds) ? [...kinds] : [];
+    notifyWaiters(record);
+  }
+
+  function setQueue(sessionId, items) {
+    const record = getRecord(sessionId);
+    record.queue = items === null ? null : Array.isArray(items) ? items.map((item) => ({ ...item, content: [...(item.content ?? [])] })) : [];
+    notifyWaiters(record);
+  }
+
+  // --- pause-aware wait ---------------------------------------------------
+  async function waitImpl(record, req, signal) {
+    throwIfAborted(signal);
+    calls.wait.push({ sessionId: record.sessionId, ...req });
+    if (record.waitOverrides.length > 0) {
+      const override = record.waitOverrides.shift();
+      if (override === 'timeout') {
+        if (record.running && record.pendingInput.length === 0) {
+          // a real wait would have blocked until timeoutMs; keep it immediate for tests but still a timeout
+          return makeWaitResult('timeout', record, req);
+        }
+        return makeWaitResult('timeout', record, req);
+      }
+      if (override === 'throw-timeout') {
+        throw makeError('session/wait-timeout', 'session/wait-timeout');
+      }
+      if (override === 'throw-observation-ended') {
+        throw makeError('session/observation-ended', 'session/observation-ended');
+      }
+      if (override === 'input-required') {
+        return makeWaitResult('input-required', record, req);
+      }
+      if (override && typeof override === 'object' && typeof override.reason === 'string') {
+        return makeWaitResult(override.reason, record, req);
+      }
+    }
+    const timeoutMs = typeof req.timeoutMs === 'number' ? req.timeoutMs : 30000;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      throwIfAborted(signal);
+      if (record.pendingInput.length > 0) return makeWaitResult('input-required', record, req);
+      if (!record.running) return makeWaitResult('idle', record, req);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return makeWaitResult('timeout', record, req);
+      const changed = await waitForChange(record, remaining, signal);
+      throwIfAborted(signal);
+      if (!changed) return makeWaitResult('timeout', record, req);
+    }
+  }
+
+  // --- workspaces ---------------------------------------------------------
+  const archived = [...(options.archivedSessionIds ?? [])];
+  const workspaces = (options.workspaces ?? []).map((ws) => {
+    const sessionIds = ws.sessionIds !== undefined
+      ? [...ws.sessionIds]
+      : [...records.values()].filter((record) => record.workspaceId === ws.id).map((record) => record.sessionId);
+    return { id: ws.id, path: ws.path, title: ws.title, sessionIds };
+  });
+  const workspaceRegistry = {
+    list() {
+      return workspaces.map((ws) => ({ ...ws, sessionIds: [...ws.sessionIds] }));
+    },
+    get archivedSessionIds() {
+      return archived;
+    },
+  };
+
+  // --- prompt handlers / cancel handlers ----------------------------------
+  const promptHandlers = [];
+  const cancelHandlers = [];
+  function onPrompt(handler) {
+    promptHandlers.push(handler);
+  }
+  function onCancel(handler) {
+    cancelHandlers.push(handler);
+  }
+
+  // --- session controller port --------------------------------------------
+  const sessionsPort = {
+    async list(request, signal) {
+      throwIfAborted(signal);
+      calls.list.push({ request });
+      return { items: [...records.values()].map(summaryOf) };
+    },
+    // Real rc.4 signatures: create(request), resolveAgent(sessionId),
+    // updateQueue(request), cancel(request) take NO AbortSignal. The mock no
+    // longer pretends to abort them via signal (that masked real TOCTOU gaps).
+    async create(request) {
+      calls.create.push(structuredClone(request));
+      if (typeof options.create === 'function') return options.create(request, { dsh: harness, now });
+      if (options.createError) throw options.createError;
+      if (request.workspaceId !== undefined) {
+        const ws = workspaces.find((item) => item.id === request.workspaceId);
+        if (!ws) throw makeError(`workspace "${request.workspaceId}" not found`, 'workspace/not-found');
+      }
+      const sessionId = options.createdSessionId ?? `sess-new-${++createdSeq}`;
+      const ws = request.workspaceId !== undefined ? workspaces.find((item) => item.id === request.workspaceId) : undefined;
+      addSession({
+        sessionId,
+        title: undefined,
+        blank: true,
+        cwd: request.cwd ?? ws?.path,
+        workspaceId: request.workspaceId,
+        updatedAt: now(),
+      });
+      return { sessionId };
+    },
+    async resolveAgent(sessionId) {
+      calls.resolveAgent.push(sessionId);
+      if (typeof options.resolveAgent === 'function') return options.resolveAgent(sessionId, { dsh: harness });
+      const record = records.get(sessionId);
+      if (!record) return { error: makeError(`session "${sessionId}" not found`, 'session/not-found') };
+      if (record.agentAvailable === false || record.agent === undefined) {
+        return { error: makeError('目标会话当前没有可用的 live Agent', 'session/agent-unavailable') };
+      }
+      return { agent: record.agent };
+    },
+    async prompt(request, signal) {
+      throwIfAborted(signal);
+      calls.prompt.push(structuredClone(request));
+      const record = getRecord(request.sessionId);
+      if (record.promptSeen.has(request.requestId)) return { accepted: true };
+      record.promptSeen.add(request.requestId);
+      const item = {
+        id: `msg-${++msgSeq}`,
+        rpcId: request.requestId,
+        placement: 'queued',
+        content: request.content.map((part) => ({ ...part })),
+      };
+      if (Array.isArray(record.queue)) record.queue.push(item);
+      notifyWaiters(record);
+      const text = request.content.map((part) => part.text ?? '').join('\n');
+      const handlers = [...promptHandlers, ...(typeof record.promptHandler === 'function' ? [record.promptHandler] : [])];
+      for (const handler of handlers) {
+        try {
+          const out = handler({ sessionId: request.sessionId, requestId: request.requestId, text, request, item, dsh: harness });
+          if (out && typeof out.then === 'function') out.catch(() => {});
+        } catch {
+          // a throwing prompt handler is a broken test script, surfaced through missing outcomes
+        }
+      }
+      return { accepted: true };
+    },
+    async state(request, signal) {
+      throwIfAborted(signal);
+      calls.state.push(request.sessionId);
+      const record = getRecord(request.sessionId);
+      return makeState(record);
+    },
+    async updateQueue(request) {
+      calls.updateQueue.push(structuredClone(request));
+      const record = getRecord(request.sessionId);
+      if (record.queue === null) throw makeError('session is cold; queue item not found', 'session/queue-item-not-found');
+      const index = record.queue.findIndex((item) => item.id === request.itemId);
+      if (index < 0) throw makeError(`queue item "${request.itemId}" not found`, 'session/queue-item-not-found');
+      if (request.action?.kind === 'remove') record.queue.splice(index, 1);
+      record.updatedAt = now();
+      notifyWaiters(record);
+      return { accepted: true };
+    },
+    async cancel(request) {
+      calls.cancel.push(structuredClone(request));
+      const record = getRecord(request.sessionId);
+      if (typeof options.cancel === 'function') return options.cancel(request, record, { dsh: harness });
+      if (record.agent === undefined || record.agentAvailable === false) {
+        throw makeError(`session "${request.sessionId}" is not live`, 'session/not-found');
+      }
+      if (record.cold === true) throw makeError(`session "${request.sessionId}" is not live`, 'session/not-found');
+      if (record.cancelError) throw record.cancelError;
+      if (record.subagentOrigin === true || record.origin === 'subagent') {
+        throw makeError('session is a subagent session', 'session/agent-busy');
+      }
+      const handlers = [...cancelHandlers, ...(typeof record.cancelHandler === 'function' ? [record.cancelHandler] : [])];
+      for (const handler of handlers) {
+        try {
+          const out = handler({ sessionId: request.sessionId, record, dsh: harness });
+          if (out && typeof out.then === 'function') await out;
+        } catch {
+          // ignore scripted cancel handler failures
+        }
+      }
+      return { accepted: true };
+    },
+    async wait(request, signal) {
+      return waitImpl(getRecord(request.sessionId), request, signal);
+    },
+    /**
+     * Cold-safe chronological history page (mirrors rc.4 events(request, signal)
+     * with the backwards pagination + turnWindow stop rule of the real
+     * controller). Used by the executor to back-fill an already-open turn.
+     */
+    async events(request, signal) {
+      throwIfAborted(signal);
+      calls.events.push(structuredClone(request));
+      const record = getRecord(request.address.sessionId);
+      const cursor = typeof request.throughSeq === 'number' ? request.throughSeq : record.cursor;
+      let end = cursor + 1;
+      if (typeof request.beforeSeq === 'number') end = Math.min(end, request.beforeSeq);
+      const before = record.events.filter((event) => event.seq < end && event.seq <= cursor);
+      const maxMessages = typeof request.maxMessages === 'number' && request.maxMessages > 0 ? request.maxMessages : 50;
+      const turnWindow = request.turnWindow;
+      const MESSAGE_TYPES = new Set(['system/message', 'user/message', 'assistant/message', 'tool/result']);
+      let count = 0;
+      let turns = 0;
+      let cut = 0;
+      for (let index = before.length - 1; index >= 0; index--) {
+        const event = before[index];
+        if (turnWindow && event.type === 'turn/start') {
+          turns += 1;
+          if (count >= turnWindow.minMessages && turns >= turnWindow.minTurns) {
+            cut = index;
+            break;
+          }
+        }
+        const isAppendMessage = MESSAGE_TYPES.has(event.type) && (event.surfaceOp === undefined || event.surfaceOp === 'append');
+        if (!isAppendMessage) continue;
+        count += 1;
+        if (count >= maxMessages) {
+          cut = index;
+          break;
+        }
+      }
+      const selected = before.slice(cut);
+      return {
+        cursor,
+        records: selected.map((event) => ({ type: 'event', event: structuredClone(event) })),
+        hasMore: cut > 0,
+      };
+    },
+    observeEvent(request, signal) {
+      calls.observeEvent.push(structuredClone(request));
+      const record = getRecord(request.address.sessionId);
+      const observer = { queue: [{ type: 'ready' }], waiters: [], closed: false };
+      record.observers.add(observer);
+      if (signal) {
+        if (signal.aborted) closeObserver(record, observer);
+        else signal.addEventListener('abort', () => closeObserver(record, observer), { once: true });
+      }
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next() {
+              if (observer.queue.length > 0) return Promise.resolve({ value: observer.queue.shift(), done: false });
+              if (observer.closed) return Promise.resolve({ value: undefined, done: true });
+              return new Promise((resolve) => observer.waiters.push(resolve));
+            },
+            return() {
+              closeObserver(record, observer);
+              return Promise.resolve({ value: undefined, done: true });
+            },
+          };
+        },
+      };
+    },
+    async projections() {
+      return null;
+    },
+  };
+
+  // --- settings port ------------------------------------------------------
+  const allowed = [...(options.allowed ?? [])];
+  let currentTarget = options.currentTarget ?? null;
+  const settings = {
+    getAllowedSessionIds() {
+      return [...allowed];
+    },
+    addAllowedSession(id) {
+      if (typeof id === 'string' && id.length > 0 && !allowed.includes(id)) allowed.push(id);
+    },
+    getCurrentTarget() {
+      return currentTarget;
+    },
+    setCurrentTarget(id) {
+      currentTarget = id ?? null;
+    },
+    _allowed: allowed,
+    _currentTarget() {
+      return currentTarget;
+    },
+  };
+
+  // --- local task table / receipt summaries / pending questions -----------
+  const taskRecords = [...(options.tasks ?? [])];
+  const tasks = {
+    async list() {
+      return taskRecords.map((task) => structuredClone(task));
+    },
+    async get(taskId) {
+      const found = taskRecords.find((task) => task.taskId === taskId);
+      return found === undefined ? undefined : structuredClone(found);
+    },
+    _records: taskRecords,
+  };
+
+  const summaryRecords = [...(options.summaries ?? [])];
+  const markedDeliveries = [];
+  const summaries = {
+    async pendingSummaries() {
+      return summaryRecords.filter((record) => record.deliveredAt === undefined).map((record) => ({ ...record }));
+    },
+    async markSummaryDelivered(delegationId, deliveredAt) {
+      markedDeliveries.push({ delegationId, deliveredAt });
+      const record = summaryRecords.find((item) => item.delegationId === delegationId);
+      if (!record) return undefined;
+      if (record.deliveredAt === undefined) record.deliveredAt = deliveredAt ?? now();
+      return { ...record };
+    },
+    _records: summaryRecords,
+  };
+
+  const interactions = [...(options.questions ?? [])];
+  const questionResolutions = [];
+  const questions = {
+    async pendingInteractions() {
+      return interactions.map((item) => ({ ...item }));
+    },
+    async resolveQuestion(requestId, answers) {
+      questionResolutions.push({ requestId, answers: structuredClone(answers) });
+      const index = interactions.findIndex((item) => item.requestId === requestId);
+      if (index < 0) return false;
+      interactions.splice(index, 1);
+      return true;
+    },
+    _records: interactions,
+  };
+
+  // --- tools --------------------------------------------------------------
+  const tools = new MockToolRegistry();
+
+  // --- turn scripting helpers ---------------------------------------------
+  function startTurn(sessionId, opts = {}) {
+    const record = getRecord(sessionId);
+    const turn = opts.turn ?? ++record.turnCounter;
+    // Opening/claiming a turn consumes the matching inbox item (a real queue no longer lists it).
+    if (Array.isArray(record.queue) && opts.rpcId) {
+      const queuedIndex = record.queue.findIndex((item) => item.rpcId === opts.rpcId);
+      if (queuedIndex >= 0) record.queue.splice(queuedIndex, 1);
+    }
+    if (opts.setRunning !== false) setRunning(sessionId, true);
+    const event = emit(sessionId, 'turn/start', { turn });
+    if (opts.claim !== false && opts.rpcId) {
+      const agent = opts.agent ?? record.agent;
+      if (agent) {
+        fireClaim({
+          agent,
+          message: {
+            id: `msg-claim-${++msgSeq}`,
+            role: 'user',
+            source: { kind: 'user', rpcId: opts.rpcId },
+            content: [{ type: 'text', text: opts.text ?? 'voice task' }],
+          },
+          turn,
+        });
+      }
+    }
+    if (opts.step !== false) emit(sessionId, 'step/start', { turn, step: 1 });
+    return turn;
+  }
+
+  function userMessage(sessionId, opts = {}) {
+    const source = opts.source ?? (opts.rpcId ? { kind: 'user', rpcId: opts.rpcId } : { kind: 'user' });
+    return emit(sessionId, 'user/message', {
+      id: opts.id ?? `msg-${++msgSeq}`,
+      role: 'user',
+      content: opts.content ?? [{ type: 'text', text: opts.text ?? 'task' }],
+      source,
+    });
+  }
+
+  function assistantMessage(sessionId, opts = {}) {
+    const record = getRecord(sessionId);
+    const turn = opts.turn ?? record.openTurn ?? record.turnCounter;
+    const content = opts.content ?? [{ type: 'text', text: opts.text ?? '' }];
+    const data = {
+      turn,
+      step: opts.step ?? 1,
+      message: {
+        id: `msg-${++msgSeq}`,
+        role: 'assistant',
+        content,
+        source: { kind: 'model', provider: 'mock', model: 'mock' },
+      },
+      stream: [],
+      ...(opts.extra ?? {}),
+    };
+    if (opts.interrupted === true) data.interrupted = true;
+    const extra = opts.surfaceOp !== undefined ? { surfaceOp: opts.surfaceOp } : {};
+    return emit(sessionId, 'assistant/message', data, extra);
+  }
+
+  function toolResult(sessionId, opts = {}) {
+    const record = getRecord(sessionId);
+    const turn = opts.turn ?? record.openTurn ?? record.turnCounter;
+    return emit(sessionId, 'tool/result', {
+      turn,
+      step: opts.step ?? 1,
+      message: { id: `msg-${++msgSeq}`, role: 'tool', content: opts.content ?? [{ type: 'text', text: opts.text ?? 'ok' }], source: { kind: 'tool', callId: opts.callId ?? 'call-x' }, toolCallId: opts.callId ?? 'call-x' },
+    });
+  }
+
+  function endTurn(sessionId, opts = {}) {
+    const record = getRecord(sessionId);
+    const turn = opts.turn ?? record.openTurn ?? record.turnCounter;
+    const kind = opts.kind ?? 'completed';
+    let reason;
+    if (opts.reason !== undefined) reason = opts.reason;
+    else if (kind === 'aborted') reason = { kind: 'aborted', reason: opts.cancelCause ?? { kind: 'user' } };
+    else if (kind === 'error') reason = { kind: 'error', error: { code: opts.errorCode ?? 'UNKNOWN', message: opts.errorMessage ?? 'mock failure' } };
+    else reason = { kind };
+    const event = emit(sessionId, 'turn/end', { turn, reason });
+    if (opts.stopRunning !== false) setRunning(sessionId, false);
+    return event;
+  }
+
+  /** Whole synchronous turn: turn/start(+claim) → user/message → assistant/message → turn/end. */
+  function completeTurn(sessionId, opts = {}) {
+    const turn = startTurn(sessionId, {
+      turn: opts.turn,
+      rpcId: opts.rpcId,
+      claim: opts.claim,
+      agent: opts.agent,
+      text: opts.promptText,
+      step: opts.stepStart,
+    });
+    if (opts.ownMessage !== false) userMessage(sessionId, { rpcId: opts.rpcId, text: opts.promptText ?? 'task' });
+    if (opts.interrupted !== undefined || opts.text !== undefined) {
+      assistantMessage(sessionId, { turn, text: opts.text, interrupted: opts.interrupted === true, content: opts.content, extra: opts.extra });
+    }
+    endTurn(sessionId, {
+      turn,
+      kind: opts.endKind ?? 'completed',
+      reason: opts.reason,
+      cancelCause: opts.cancelCause,
+      errorCode: opts.errorCode,
+      errorMessage: opts.errorMessage,
+      stopRunning: opts.stopRunning !== false,
+    });
+    return turn;
+  }
+
+  // --- harness ------------------------------------------------------------
+  const harness = {
+    calls,
+    sessions: sessionsPort,
+    workspaceRegistry,
+    workspaces,
+    archived,
+    titles,
+    titleCalls,
+    snapshots,
+    settings,
+    tasks,
+    summaries,
+    markedDeliveries,
+    questions,
+    questionResolutions,
+    agents,
+    tools,
+    agentEmitLog: agentsEmit,
+    get sessionEventHookCount() {
+      return sessionEventListeners.size;
+    },
+    get claimHookCount() {
+      return claimListeners.size;
+    },
+    get now() {
+      return now();
+    },
+    record(sessionId) {
+      return getRecord(sessionId);
+    },
+    agent(sessionId) {
+      return getRecord(sessionId).agent;
+    },
+    setAgent(sessionId, agent) {
+      getRecord(sessionId).agent = agent;
+      notifyWaiters(getRecord(sessionId));
+    },
+    setRunning,
+    setPendingInput,
+    setQueue,
+    setBlank(sessionId, blank) {
+      getRecord(sessionId).blank = blank === true;
+    },
+    emit,
+    startTurn,
+    userMessage,
+    assistantMessage,
+    toolResult,
+    endTurn,
+    completeTurn,
+    onPrompt,
+    onCancel,
+    fireClaim,
+    /** Run one task with a fresh recorder for progress/status calls. */
+    newTask(overrides = {}) {
+      const ts = now();
+      return {
+        taskId: overrides.taskId ?? `task-${String(taskRecords.length + 1).padStart(4, '0')}`,
+        delegationId: overrides.delegationId ?? `del-${String(taskRecords.length + 1).padStart(4, '0')}`,
+        targetSessionId: overrides.targetSessionId ?? initialSessions[0]?.sessionId ?? '',
+        targetTitle: overrides.targetTitle ?? '测试会话',
+        objective: overrides.objective ?? '请完成测试任务',
+        status: overrides.status ?? 'queued',
+        createdAt: overrides.createdAt ?? ts,
+        updatedAt: overrides.updatedAt ?? ts,
+        progress: overrides.progress ?? [],
+        ...overrides,
+      };
+    },
+    runRecorder() {
+      const controller = new AbortController();
+      const progress = [];
+      const statuses = [];
+      const options = {
+        signal: controller.signal,
+        reportProgress(text, reportOptions) {
+          progress.push({ text, spoken: reportOptions?.spoken === true });
+          return true;
+        },
+        onStatus(status, detail) {
+          statuses.push(detail === undefined ? { status } : { status, detail });
+        },
+      };
+      return { controller, progress, statuses, options };
+    },
+    executorDeps(extra = {}) {
+      return {
+        sessions: sessionsPort,
+        workspaces: workspaceRegistry,
+        titles,
+        settings,
+        agents,
+        tools,
+        ...extra,
+      };
+    },
+    /** Add a session at runtime (e.g. archive/whitelist mutations in tests). */
+    addSession,
+  };
+
+  harness.workspaces = workspaces;
+  harness.records = records;
+  harness.taskRecords = taskRecords;
+  harness.summaryRecords = summaryRecords;
+  harness.interactions = interactions;
+  return harness;
+}

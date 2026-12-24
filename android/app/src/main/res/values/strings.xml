@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MOSS 协奏</string>
+    <string name="notification_channel_call">通话状态</string>
+    <string name="notification_channel_call_desc">常驻通知：显示 MOSS 协奏通话连接状态、静音与挂断入口</string>
+    <string name="notification_title">MOSS 协奏通话</string>
+    <string name="notification_action_hangup">挂断</string>
+    <string name="notification_action_mute">静音</string>
+    <string name="notification_action_unmute">取消静音</string>
+    <!-- Clipboard fallback of the pairing screen: accepts the pairing payload or a bare token. -->
+    <string name="pairing_paste_token">粘贴访问令牌</string>
+    <!-- Portrait QR scanner (ui/PortraitCaptureActivity): top bar and prompt. -->
+    <string name="pairing_scan_title">扫码配对</string>
+    <string name="pairing_scan_back">返回</string>
+    <string name="pairing_scan_cancel">取消</string>
+    <string name="pairing_scan_prompt">对准 Host 设置页的配对二维码</string>
+    <!-- Microphone device picker (ui/MicSelector): connection settings + live call switching. -->
+    <string name="mic_title">麦克风设备</string>
+    <string name="mic_auto">自动（跟随系统当前输入设备）</string>
+    <string name="mic_actual_prefix">当前实际使用</string>
+    <string name="mic_actual_unknown">—</string>
+    <string name="mic_saved_unavailable">已保存的麦克风（当前不可用）</string>
+    <string name="mic_switch_hint">默认“自动”：蓝牙耳机 → 有线耳机 → USB → 机身麦克风。通话中切换立即生效（重建采集，上行序号保持连续）。</string>
+    <string name="mic_bluetooth_permission_missing">未授予“附近设备”权限（BLUETOOTH_CONNECT）：蓝牙耳机麦克风不可选，仅可使用机身 / 有线 / USB 麦克风。</string>
+    <string name="mic_grant_bluetooth">允许蓝牙访问</string>
+    <!-- Uplink source visibility (fix-mute-ux): always visible on the call screen. -->
+    <string name="uplink_label">当前上行设备</string>
+    <string name="uplink_role_local">正在上行：本机（手机麦克风）</string>
+    <string name="uplink_role_other">正在上行：另一台设备（本机麦克风未上行）</string>
+    <string name="uplink_role_none">当前没有设备在上行</string>
+    <string name="uplink_role_unknown">Host 未上报上行设备（旧版 Host）</string>
+    <string name="uplink_muted_other_title">本机已静音，但另一台设备仍在采集并上行</string>
+    <string name="uplink_muted_other_body">静音只停止本机麦克风上行；另一台设备（例如电脑）仍在向 MOSS 发送麦克风音频。可在该设备上静音它。本机仍保持麦克风采集但不编码、不发送，取消静音即时生效、开头不丢帧。</string>
+</resources>

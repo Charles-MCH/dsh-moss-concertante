@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android's network security config cannot express IP ranges (only domains), while the
+    v1 gateway is normally reached by a Tailscale 100.x.y.z literal over plain ws://.
+    Cleartext is therefore permitted at the platform layer, and the APPLICATION LAYER
+    (HostAddressParser) enforces that ws:// and http:// are only accepted for:
+      * Tailscale IPv4 100.64.0.0/10
+      * Tailscale IPv6 fd7a:115c:a1e0::/48
+      * Tailscale MagicDNS *.ts.net names
+      * loopback (127.0.0.1 / ::1 / localhost) for adb reverse / local debugging
+    Any other host requires wss:// or https://. The Tailscale WireGuard tunnel provides
+    transport encryption for the permitted cleartext endpoints.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

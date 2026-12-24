@@ -1,0 +1,3081 @@
+/**
+ * Delegation state machine + Outbox driver for dsh-moss-concertante.
+ *
+ * Responsibilities:
+ *  - turn `delegation-created` into a TaskRecord bound to a snapshot of the
+ *    currently selected target session (no target / not whitelisted -> failed
+ *    final "未选择目标会话", never executed);
+ *  - run tasks through the injected executor one at a time (global serial
+ *    queue, maxQueue waiting tasks, extra arrivals are rejected with a failed
+ *    final);
+ *  - mirror progress/final receipts into the persistent outbox BEFORE calling
+ *    `connection.sendAppend`; clamp every append to 2000 Unicode code points,
+ *    never append empty content;
+ *  - remove frames on `append-acked`, truncate-and-retry once on
+ *    `content_too_long`, drop a delegation's undelivered frames on
+ *    `delegation_terminal` / `unknown_delegation_id`, keep other rejected
+ *    frames for replay;
+ *  - on `reconnected {sameSession:true}` replay every unacked frame in
+ *    `createdAt` order with its original `eventId` and `tries++`;
+ *    on `sameSession:false` / `session-changed` NEVER replay old-delegation
+ *    frames: keep them as pending receipts and emit `needs-summary {taskIds}`;
+ *  - transport trouble never aborts the executor: DSH tasks keep running and
+ *    their receipts land in the local outbox/tasks;
+ *  - `delegation-cancelled` aborts the task's signal with `TASK_CANCELLED`;
+ *    queued tasks are removed immediately and settled as cancelled (final
+ *    cancelled frame is best-effort; the server may answer
+ *    `delegation_terminal`, which is recorded locally and never fatal);
+ *  - `dispose()` aborts active signals, settles + clears the queue, unsubscribes
+ *    every connection listener and drops manager listeners.
+ *
+ * All dependencies are injected ports (see ./ports.ts); this file imports no
+ * concrete store / connection / executor implementation.
+ */
+
+import { randomUUID } from 'node:crypto';
+import { MOSS_LIMITS } from '../types.js';
+import type {
+  DelegationId,
+  EventId,
+  OutboxFrame,
+  TaskId,
+  TaskRecord,
+  TaskStatus,
+} from '../types.js';
+import {
+  createDisposedError,
+  createTaskCancelledError,
+  type AppendRequest,
+  type ConnectionEventHandler,
+  type ConnectionPort,
+  type CurrentTargetProvider,
+  type ExecutorFinalStatus,
+  type ExecutorOutcome,
+  type ExecutorPort,
+  type LoggerPort,
+  type ManagerEventMap,
+  type OutboxPort,
+  type ProgressOptions,
+  type ReportProgress,
+  type SummariesPort,
+  type TargetSnapshot,
+  type TasksPort,
+} from './ports.js';
+
+export * from './ports.js';
+
+/** Protocol limit for every append content: 2000 Unicode code points (probe P5b/P5c). */
+export const APPEND_MAX_CHARS: number = MOSS_LIMITS.appendMaxChars;
+
+/** Failed final content when there is no selected / whitelisted target. Pinned wording. */
+export const NO_TARGET_MESSAGE = '未选择目标会话';
+/** Failed final content when the waiting queue is already full. */
+export const QUEUE_FULL_MESSAGE = '任务队列已满，请稍后重试。';
+/** Final content fallbacks when the executor gives no usable text (empty content is never appended). */
+export const COMPLETED_FALLBACK_MESSAGE = '任务已完成。';
+export const FAILED_FALLBACK_MESSAGE = '任务执行失败。';
+export const CANCELLED_FALLBACK_MESSAGE = '任务已取消。';
+export const AMBIGUOUS_FALLBACK_MESSAGE = '任务结果不确定，请到目标会话查看。';
+
+/** H8: reason recorded when a task was still non-terminal in the store at process start. */
+export const RESTORED_AMBIGUOUS_REASON = '进程已重启，执行结果不确定';
+/** M6: failed final content when the persisted-task restore failed and a new delegation is refused. */
+export const RESTORE_FAILED_MESSAGE = '任务恢复失败，无法安全受理新的委派。';
+/** M7: reason recorded when a run exceeds the manager-level execution timeout. */
+export const EXECUTION_TIMEOUT_REASON = '任务执行超时，执行结果不确定。';
+/** M7: reason recorded when an aborted run ignores its abort past the cancel grace period. */
+export const CANCEL_GRACE_REASON = '任务取消后执行器未在宽限期内结束，执行结果不确定。';
+/** Low: reason recorded when drain() times out before the executor settles its active run. */
+export const DRAIN_TIMEOUT_REASON = '关闭超时，执行器未在限定时间内结束，执行结果不确定。';
+
+/** Low: a persisted frame is replayed at most this many times before being handed to needs-summary. */
+export const MAX_FRAME_TRIES = 10;
+/** M7: default manager-level hard limit for a single executor run (30 minutes). */
+export const DEFAULT_EXECUTION_TIMEOUT_MS = 30 * 60 * 1000;
+/** M7: default grace period after aborting a run before it is converged as ambiguous (5 seconds). */
+export const DEFAULT_CANCEL_GRACE_MS = 5000;
+/** M6: default number of attempts to restore the persisted task table. */
+export const DEFAULT_RESTORE_MAX_ATTEMPTS = 3;
+/** M6: default delay between restore attempts (ms); retries are immediate microtasks by default. */
+export const DEFAULT_RESTORE_RETRY_DELAY_MS = 0;
+/** M7: default attempts to persist a final frame before falling back to needs-summary. */
+export const DEFAULT_FINAL_APPEND_ATTEMPTS = 3;
+/**
+ * P1: default minimum interval between two spoken progress frames of one run.
+ * A `spoken:true` report inside the window is downgraded to a silent
+ * `thinking` append (still persisted / recorded / delivered to MOSS).
+ * `0` disables the budget.
+ */
+export const DEFAULT_MIN_SPOKEN_INTERVAL_MS = 2500;
+/**
+ * Bug2: default hold window (ms) for a spoken progress report before it is
+ * actually appended as `commentary in_progress`. Inside the window a newer
+ * spoken report replaces the pending one and a final result drops it
+ * entirely, so the user hears the result once instead of progress-then-result.
+ * `0` disables the buffer (spoken progress is sent immediately).
+ */
+export const DEFAULT_SPOKEN_PROGRESS_HOLD_MS = 1500;
+/** M6: taskId prefix of the tombstone persisted for an immediately rejected delegation. */
+export const TOMBSTONE_TASK_PREFIX = 'vt-tombstone-';
+/** Dispatch-receipt fix: fixed prefix of the one-time spoken receipt for a really created task. */
+export const TASK_CREATED_RECEIPT_PREFIX = '系统回执：任务已创建。';
+
+/**
+ * Text of the one-time system receipt appended to the delegation Outbox when
+ * a runnable TaskRecord was really created. It always carries "任务已创建",
+ * the target session title and the status observed right after `_pump()`
+ * (`running` when promoted immediately, `queued` when it waits behind the
+ * active run). Callers scrub and clamp it (<= 2000 code points).
+ */
+export function buildTaskCreatedReceipt(targetTitle: string, status: 'queued' | 'running'): string {
+  const title = typeof targetTitle === 'string' && targetTitle.trim().length > 0 ? targetTitle.trim() : '未命名会话';
+  // M2: facts only. This string is spoken verbatim as commentary; it must not
+  // carry instructions addressed to the model ("现在可以告知用户任务已派出"),
+  // and a queued task must never sound like it is already running/dispatched.
+  // What the model may say after this authoritative receipt is governed by the
+  // prompt (buildInstructions), not by the receipt text.
+  return `${TASK_CREATED_RECEIPT_PREFIX}目标会话《${title}》，当前状态：${status === 'running' ? '运行中' : '排队中'}。`;
+}
+
+/** Injectable timer surface (Bug2 buffer; tests advance it deterministically). */
+export interface DelegationTimers {
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const TERMINAL_STATUSES: ReadonlySet<TaskStatus> = new Set<TaskStatus>([
+  'completed',
+  'failed',
+  'cancelled',
+  'ambiguous',
+]);
+
+const EXECUTOR_STATUSES: ReadonlySet<ExecutorFinalStatus> = new Set<ExecutorFinalStatus>([
+  'completed',
+  'failed',
+  'cancelled',
+  'ambiguous',
+]);
+
+function isTerminalStatus(status: TaskStatus): boolean {
+  return TERMINAL_STATUSES.has(status);
+}
+
+/** A persisted tombstone marks an immediately rejected delegation for restart dedupe. */
+function isTombstoneTask(task: TaskRecord): boolean {
+  return (
+    (task as TaskRecord & { tombstone?: unknown }).tombstone === true ||
+    (typeof task.taskId === 'string' && task.taskId.startsWith(TOMBSTONE_TASK_PREFIX))
+  );
+}
+
+/** M6: cancel dispatch counts as success unless the result is an explicit failure value. */
+function isCancelDispatchSuccess(value: unknown): boolean {
+  if (value === true) return true;
+  if (value === false || value === null || value === undefined) return false;
+  if (typeof value === 'number') return Number.isFinite(value) && value !== 0;
+  if (typeof value === 'bigint') return value !== 0n;
+  if (typeof value === 'string') return value.length > 0;
+  if (value instanceof Error) return false;
+  if (isRecord(value)) {
+    const flags = ['ok', 'success', 'sent', 'dispatched', 'accepted', 'delivered', 'handed', 'written'];
+    for (const key of flags) {
+      if (key in value && value[key] === false) return false;
+    }
+    if (typeof value.error === 'string' && value.error.length > 0) return false;
+    if (isRecord(value.error)) return false;
+    for (const key of flags) {
+      if (key in value) return value[key] === true;
+    }
+    return true;
+  }
+  return Boolean(value);
+}
+
+/** Clamp to at most 2000 Unicode code points (Array.from based, never splits surrogate pairs). */
+function clampAppend(text: string): string {
+  if (typeof text !== 'string' || text.length === 0) return '';
+  const chars = Array.from(text);
+  if (chars.length <= APPEND_MAX_CHARS) return text;
+  return chars.slice(0, APPEND_MAX_CHARS).join('');
+}
+
+/**
+ * Single truncation retry for `content_too_long`: keep the first half of the
+ * code points (strictly shorter, at least one). Returns '' when impossible.
+ */
+function truncateForTooLong(text: string): string {
+  const chars = Array.from(text);
+  if (chars.length <= 1) return '';
+  const keep = Math.max(1, Math.floor(chars.length / 2));
+  return chars.slice(0, keep).join('').trim();
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message || error.name || '未知错误';
+  if (typeof error === 'string') return error;
+  try {
+    const json = JSON.stringify(error);
+    if (typeof json === 'string' && json.length > 0) return json;
+  } catch {
+    /* fall through */
+  }
+  return String(error);
+}
+
+/**
+ * Text for the commentary final frame (never empty). A soft
+ * `attributionWarning` is only honoured for `completed`: the warning is placed
+ * BEFORE the original final result so MOSS reads both and the result is not
+ * lost. `task.result` keeps the raw result (not polluted by the warning).
+ */
+function buildFinalContent(status: ExecutorFinalStatus, result?: string, uncertainty?: string, attributionWarning?: string): string {
+  const r = typeof result === 'string' ? result.trim() : '';
+  const u = typeof uncertainty === 'string' ? uncertainty.trim() : '';
+  switch (status) {
+    case 'completed': {
+      const body = r.length > 0 ? r : COMPLETED_FALLBACK_MESSAGE;
+      const w = typeof attributionWarning === 'string' ? attributionWarning.trim() : '';
+      return w.length > 0 ? `${w}\n\n${body}` : body;
+    }
+    case 'failed':
+      return r.length > 0 ? r : u.length > 0 ? u : FAILED_FALLBACK_MESSAGE;
+    case 'cancelled':
+      return r.length > 0 ? r : CANCELLED_FALLBACK_MESSAGE;
+    case 'ambiguous':
+      return u.length > 0 ? u : r.length > 0 ? r : AMBIGUOUS_FALLBACK_MESSAGE;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** Accept flat payloads, raw MOSS `data` objects and `{data: ...}` wrappers. */
+function unwrapPayload(payload: unknown): Record<string, unknown> {
+  if (!isRecord(payload)) return {};
+  if (
+    payload.delegation === undefined &&
+    payload.delegationId === undefined &&
+    payload.delegation_id === undefined &&
+    isRecord(payload.data)
+  ) {
+    return payload.data;
+  }
+  return payload;
+}
+
+interface CreatedInfo {
+  delegationId: string;
+  objective: string;
+}
+
+function extractCreated(payload: unknown): CreatedInfo | null {
+  const p = unwrapPayload(payload);
+  let id = '';
+  if (typeof p.delegationId === 'string') id = p.delegationId;
+  else if (typeof p.delegation_id === 'string') id = p.delegation_id;
+  else if (isRecord(p.delegation) && typeof p.delegation.id === 'string') id = p.delegation.id;
+  id = id.trim();
+  if (id.length === 0) return null;
+  const objective = typeof p.objective === 'string' ? p.objective : '';
+  return { delegationId: id, objective };
+}
+
+function extractCancelled(payload: unknown): { delegationId: string; reason: string } | null {
+  const p = unwrapPayload(payload);
+  let id = '';
+  if (typeof p.delegation_id === 'string') id = p.delegation_id;
+  else if (typeof p.delegationId === 'string') id = p.delegationId;
+  else if (isRecord(p.delegation) && typeof p.delegation.id === 'string') id = p.delegation.id;
+  id = id.trim();
+  if (id.length === 0) return null;
+  const reason = typeof p.reason === 'string' ? p.reason : '';
+  return { delegationId: id, reason };
+}
+
+/** Breadth-first collection of the records that may wrap a raw MOSS event payload. */
+function collectEventRecords(payload: unknown, maxDepth = 4): Record<string, unknown>[] {
+  const records: Record<string, unknown>[] = [];
+  if (!isRecord(payload)) return records;
+  const seen = new Set<Record<string, unknown>>();
+  let frontier: Array<{ value: Record<string, unknown>; depth: number }> = [{ value: payload, depth: 0 }];
+  while (frontier.length > 0) {
+    const next: Array<{ value: Record<string, unknown>; depth: number }> = [];
+    for (const { value, depth } of frontier) {
+      if (seen.has(value)) continue;
+      seen.add(value);
+      records.push(value);
+      if (depth >= maxDepth) continue;
+      for (const key of ['data', 'error', 'detail', 'payload', 'frame', 'result']) {
+        const nested = value[key];
+        if (isRecord(nested)) next.push({ value: nested, depth: depth + 1 });
+      }
+    }
+    frontier = next;
+  }
+  return records;
+}
+
+/**
+ * Accept normalized connection payloads ({eventId}) as well as raw MOSS frames
+ * ({action, data:{client_event_id}}) and error frames
+ * ({action:'error', data:{error:{code, client_event_id}}}).
+ */
+function extractEventId(payload: unknown): string {
+  if (typeof payload === 'string') return payload;
+  const records = collectEventRecords(payload);
+  for (const keys of [
+    ['eventId', 'clientEventId', 'clientEventID', 'client_event_id'],
+    ['event_id', 'eventID'],
+  ]) {
+    for (const record of records) {
+      for (const key of keys) {
+        const value = record[key];
+        if (typeof value === 'string' && value.length > 0) return value;
+      }
+    }
+  }
+  return '';
+}
+
+function extractCode(payload: unknown): string {
+  for (const record of collectEventRecords(payload)) {
+    if (typeof record.code === 'string' && record.code.length > 0) return record.code;
+  }
+  return '';
+}
+
+function isExpiredFrame(frame: OutboxFrame): boolean {
+  return (frame as OutboxFrame & { expiredAt?: unknown }).expiredAt !== undefined;
+}
+
+export interface DelegationStateManagerOptions {
+  outbox: OutboxPort;
+  tasks: TasksPort;
+  connection: ConnectionPort;
+  executor: ExecutorPort;
+  /** Synchronously returns the currently selected target session (or null). Called once per delegation. */
+  currentTargetProvider: CurrentTargetProvider;
+  logger?: LoggerPort;
+  /** Maximum number of waiting tasks behind the single running task. Default 8. 0 = no waiting allowed. */
+  maxQueue?: number;
+  /**
+   * Optional whitelist re-check applied to the snapshotted target. Either a
+   * static list, a getter, or a predicate. When omitted, a non-null target
+   * from `currentTargetProvider` is trusted (the provider is expected to
+   * enforce the whitelist itself). An explicitly empty list rejects every
+   * target.
+   */
+  allowedSessionIds?: readonly string[] | (() => readonly string[]);
+  isTargetAllowed?: (target: TargetSnapshot) => boolean;
+  /**
+   * Optional text scrubber applied to every progress line and final result
+   * BEFORE it is recorded on the task or written into an Outbox frame (the
+   * Host wires this to the manager's active-secret scrubber).
+   */
+  scrubText?: (text: string) => string;
+  /** Injectable clock (epoch ms); defaults to Date.now. */
+  now?: () => number;
+  /**
+   * M7: manager-level hard limit for one executor run. When exceeded the run is
+   * converged as `ambiguous`, its signal is aborted and the single execution
+   * slot is released for the next queued task. `0` disables the timer.
+   * Default 30 minutes.
+   */
+  executionTimeoutMs?: number;
+  /**
+   * M7: grace period after aborting a run for cancellation / dispose / target
+   * removal. When the executor still has not settled, the manager converges
+   * the run as `ambiguous` and releases the slot. `0` disables the timer.
+   * Default 5000 ms.
+   */
+  cancelGraceMs?: number;
+  /** M6: attempts to restore persisted tasks before new delegations are refused. Default 3. */
+  restoreMaxAttempts?: number;
+  /** M6: delay between restore attempts (ms). Default 0 (immediate retry). */
+  restoreRetryDelayMs?: number;
+  /** Low: maximum replay attempts for one persisted outbox frame. Default 10. */
+  maxFrameTries?: number;
+  /** M7: attempts to persist a final frame before falling back to needs-summary. Default 3. */
+  finalAppendMaxAttempts?: number;
+  /**
+   * P1: minimum interval (ms) between two spoken progress frames of the same
+   * run. A `spoken:true` report inside the window is downgraded to a silent
+   * `thinking` append (`priority:true` notices and final frames are exempt).
+   * `0` disables the budget. Default 2500.
+   */
+  minSpokenIntervalMs?: number;
+  /**
+   * Bug2: hold window (ms) for spoken progress before it is sent as a
+   * commentary frame. While pending, a newer spoken report replaces the
+   * buffered one, a priority (interactive) notice clears it and sends
+   * immediately, and the task's final result drops it before enqueueing the
+   * single final commentary frame. `0` disables the buffer. Default 1500.
+   */
+  spokenProgressHoldMs?: number;
+  /** Injectable timers for the hold window / run timers (tests). */
+  timers?: DelegationTimers;
+  /**
+   * Bug3: persisted summaries (deliveredAt) read once at restore so a restart
+   * never replays/re-summarizes an already delivered receipt.
+   */
+  summaries?: SummariesPort;
+  /**
+   * Dispatch-receipt fix: when `true` (default) every runnable TaskRecord
+   * created by `delegation-created` produces exactly ONE spoken system
+   * receipt ("任务已创建…") through the Outbox. Tombstones never do. Set to
+   * `false` only for legacy unit harnesses that count every frame.
+   */
+  taskCreatedReceipt?: boolean;
+}
+
+interface TrackedFrame {
+  frame: OutboxFrame;
+  /** An ack for this eventId was observed; the frame must not be (re)sent. */
+  acked: boolean;
+  /** Removed from the outbox / replaced / no longer relevant locally. */
+  parked: boolean;
+  /** The single `content_too_long` truncation retry was already used. */
+  tooLongRetried: boolean;
+  inFlight: boolean;
+  timedOut: boolean;
+  /** M7: this is the delegation's final commentary frame. */
+  isFinal?: boolean;
+  /** H14: event ids superseded by a content_too_long retry; late acks for them still apply. */
+  previousEventIds?: Set<EventId>;
+  /** M7: the final frame could not be persisted; tracked in memory for a later bounded retry. */
+  appendFailed?: boolean;
+  /**
+   * L1: structured interactive-notice key claimed by this frame. The key is
+   * only *consumed* for the run once `outbox.append` succeeded
+   * (`noticeKeyCommitted`); if the frame is dropped before persistence
+   * (append failed / parked) the claim is released so the same requestId can
+   * be reported again instead of being mistaken for a duplicate.
+   */
+  noticeKey?: string;
+  /** L1: the run whose `spokenNoticeKeys` holds the claim. */
+  noticeRun?: ActiveRun;
+  /** L1: true once the frame carrying `noticeKey` was durably persisted. */
+  noticeKeyCommitted?: boolean;
+}
+
+interface ActiveRun {
+  task: TaskRecord;
+  controller: AbortController;
+  /** Clamped texts already accepted for this run (same-task duplicate suppression). */
+  progressTexts: Set<string>;
+  /**
+   * Structured interactive-notice keys already emitted as priority spoken
+   * commentary on this run. Text-independent: the same approval/question
+   * request announced twice (even with different wording) is spoken once.
+   * Only keys of actually emitted priority notices are recorded here, and
+   * (L1) a key only stays recorded after its frame was durably persisted;
+   * an append failure releases the claim for a retry.
+   */
+  spokenNoticeKeys: Set<string>;
+  /** Set synchronously when the executor settles; late reportProgress calls are dropped. */
+  finalized: boolean;
+  /** Set when MOSS cancelled this delegation: no more progress frames. */
+  cancelRequested: boolean;
+  cancelReason?: string;
+  /** M7: manager-level execution timeout timer. */
+  executionTimer?: ReturnType<typeof setTimeout>;
+  /** M7: grace timer armed after aborting a cancelled/disposed run. */
+  cancelGraceTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * P1: injected-clock timestamp of the last spoken progress frame of this
+   * run (including priority notices). Undefined until the first spoken frame.
+   */
+  lastSpokenProgressAt?: number;
+  /**
+   * Bug2: a spoken progress text waiting for the hold window to elapse before
+   * it is appended as `commentary in_progress`. Replaced by a newer spoken
+   * report, dropped by the final result / priority notice / dispose / cancel.
+   */
+  pendingSpoken?: { text: string; timer: ReturnType<typeof setTimeout> };
+}
+
+type Settle =
+  | { ok: true; outcome: ExecutorOutcome | undefined }
+  | { ok: false; error: unknown };
+
+/**
+ * Global delegation state machine. One instance per plugin host.
+ *
+ * Events emitted (subscribe with `on` / `off`):
+ *  - `task-updated` (TaskRecord)
+ *  - `needs-summary` ({ taskIds: TaskId[] })
+ */
+export class DelegationStateManager {
+  private readonly outbox: OutboxPort;
+  private readonly tasks: TasksPort;
+  private readonly connection: ConnectionPort;
+  private readonly executor: ExecutorPort;
+  private readonly currentTargetProvider: CurrentTargetProvider;
+  private readonly logger: LoggerPort | undefined;
+  private readonly maxQueue: number;
+  private readonly allowedSessionIds: readonly string[] | (() => readonly string[]) | undefined;
+  private readonly isTargetAllowed: ((target: TargetSnapshot) => boolean) | undefined;
+  private readonly scrubText: ((text: string) => string) | undefined;
+  private readonly now: () => number;
+  private readonly executionTimeoutMs: number;
+  private readonly cancelGraceMs: number;
+  private readonly restoreMaxAttempts: number;
+  private readonly restoreRetryDelayMs: number;
+  private readonly maxFrameTries: number;
+  private readonly finalAppendMaxAttempts: number;
+  private readonly minSpokenIntervalMs: number;
+  private readonly spokenProgressHoldMs: number;
+  private readonly timers: DelegationTimers;
+  private readonly summaries: SummariesPort | undefined;
+  private readonly taskCreatedReceipt: boolean;
+
+  private disposed = false;
+  /** Set by the Host after drain(): no further task/outbox writes may reach disk. */
+  private persistenceClosed = false;
+  /** Serialised tail for every persistence / transport side effect. Never rejects. */
+  private chain: Promise<void> = Promise.resolve();
+  /** Restored dedupe/tracking state from the task store; resolves once. */
+  private restored = false;
+  /** M6: true after every restore attempt failed; new delegations are refused (never fail-open). */
+  private restoreFailed = false;
+  private readonly restorePromise: Promise<void>;
+  /** Waiters resolved when the active executor run has fully settled. */
+  private readonly idleWaiters: Array<() => void> = [];
+
+  private readonly listeners = new Map<string, Set<(payload: any) => void>>();
+  private readonly connectionSubscriptions: Array<{ event: string; handler: ConnectionEventHandler }> = [];
+
+  /** Tasks created (or observed) by this manager, keyed by taskId. */
+  private readonly tasksById = new Map<TaskId, TaskRecord>();
+  private readonly taskIdByDelegation = new Map<DelegationId, TaskId>();
+  /** Every delegation id ever surfaced to this manager (for session-boundary bookkeeping). */
+  private readonly knownDelegations = new Set<DelegationId>();
+  /** Delegations the server declared terminal (`delegation_terminal`): never send again. */
+  private readonly serverTerminal = new Set<DelegationId>();
+  /** Delegations of an abandoned MOSS session: persist only, never send; delivered via summary. */
+  private readonly abandoned = new Set<DelegationId>();
+  /** Delegations whose target was removed from the whitelist: never send, never summarize. */
+  private readonly suppressed = new Set<DelegationId>();
+  /**
+   * Replay barrier for a same-session reattach: while armed, no outbox frame
+   * is sent (new or old) until the Host calls releaseReplay() after the MOSS
+   * session has been re-configured successfully.
+   */
+  private holdReplay = false;
+  /** M6: set synchronously when a session boundary arrives; blocks sends until it is applied. */
+  private boundaryPending = false;
+  /** M6: number of inbound lifecycle events queued behind the persisted-task restore. */
+  private inboundBacklog = 0;
+  /** True between an 'attached' event and the paired 'reconnected' event. */
+  private attachedEventJustSeen = false;
+  /** A final (commentary completed/failed) frame was already produced for this delegation. */
+  private readonly finalEmitted = new Set<DelegationId>();
+  /** M7: final frame emitted but not yet durably persisted (or currently being persisted). */
+  private readonly finalPending = new Set<DelegationId>();
+  /** Task ids already reported through `needs-summary`. */
+  private readonly summaryNotified = new Set<TaskId>();
+  /**
+   * Bug3: delegations whose result was already delivered through the summary
+   * tool (receipt marked delivered) — or, after a restart, whose persisted
+   * summary carries deliveredAt. Retired: never replayed, never re-summarized,
+   * no new/late frames persisted.
+   */
+  private readonly summaryDelivered = new Set<DelegationId>();
+  /** Task ids for which the one-time "任务已创建" receipt was already scheduled (dedupe by taskId). */
+  private readonly taskCreatedReceiptScheduled = new Set<TaskId>();
+
+  private readonly frames = new Map<EventId, TrackedFrame>();
+
+  /** FIFO of queued taskIds (does not include the running task). */
+  private queue: TaskId[] = [];
+  private active: ActiveRun | null = null;
+  private lastState: unknown = undefined;
+
+  constructor(options: DelegationStateManagerOptions) {
+    if (options === null || typeof options !== 'object') {
+      throw new TypeError('DelegationStateManager requires an options object');
+    }
+    const { outbox, tasks, connection, executor, currentTargetProvider } = options;
+    if (!outbox || typeof outbox !== 'object') throw new TypeError('outbox port is required');
+    if (!tasks || typeof tasks !== 'object') throw new TypeError('tasks port is required');
+    if (!connection || typeof connection !== 'object') throw new TypeError('connection port is required');
+    if (!executor || typeof executor !== 'object' || typeof executor.run !== 'function') {
+      throw new TypeError('executor port with run() is required');
+    }
+    if (typeof currentTargetProvider !== 'function') {
+      throw new TypeError('currentTargetProvider must be a function');
+    }
+    const maxQueue = options.maxQueue ?? 8;
+    if (typeof maxQueue !== 'number' || !Number.isInteger(maxQueue) || maxQueue < 0) {
+      throw new RangeError('maxQueue must be a non-negative integer');
+    }
+    if (options.now !== undefined && typeof options.now !== 'function') {
+      throw new TypeError('now must be a function');
+    }
+    this.outbox = outbox;
+    this.tasks = tasks;
+    this.connection = connection;
+    this.executor = executor;
+    this.currentTargetProvider = currentTargetProvider;
+    this.logger = options.logger;
+    this.maxQueue = maxQueue;
+    this.allowedSessionIds = options.allowedSessionIds;
+    this.isTargetAllowed = options.isTargetAllowed;
+    this.scrubText = typeof options.scrubText === 'function' ? options.scrubText : undefined;
+    this.now = options.now ?? Date.now;
+    const readDuration = (value: unknown, fallback: number, name: string): number => {
+      if (value === undefined) return fallback;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        throw new RangeError(`${name} must be a non-negative finite number`);
+      }
+      return value;
+    };
+    const readAttempts = (value: unknown, fallback: number, name: string): number => {
+      if (value === undefined) return fallback;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+        throw new RangeError(`${name} must be a positive integer`);
+      }
+      return value;
+    };
+    this.executionTimeoutMs = readDuration(options.executionTimeoutMs, DEFAULT_EXECUTION_TIMEOUT_MS, 'executionTimeoutMs');
+    this.cancelGraceMs = readDuration(options.cancelGraceMs, DEFAULT_CANCEL_GRACE_MS, 'cancelGraceMs');
+    this.restoreMaxAttempts = readAttempts(options.restoreMaxAttempts, DEFAULT_RESTORE_MAX_ATTEMPTS, 'restoreMaxAttempts');
+    this.restoreRetryDelayMs = readDuration(options.restoreRetryDelayMs, DEFAULT_RESTORE_RETRY_DELAY_MS, 'restoreRetryDelayMs');
+    this.maxFrameTries = readAttempts(options.maxFrameTries, MAX_FRAME_TRIES, 'maxFrameTries');
+    this.finalAppendMaxAttempts = readAttempts(options.finalAppendMaxAttempts, DEFAULT_FINAL_APPEND_ATTEMPTS, 'finalAppendMaxAttempts');
+    this.minSpokenIntervalMs = readDuration(options.minSpokenIntervalMs, DEFAULT_MIN_SPOKEN_INTERVAL_MS, 'minSpokenIntervalMs');
+    this.spokenProgressHoldMs = readDuration(options.spokenProgressHoldMs, DEFAULT_SPOKEN_PROGRESS_HOLD_MS, 'spokenProgressHoldMs');
+    if (options.timers !== undefined) {
+      const candidate = options.timers as Partial<DelegationTimers> | null;
+      if (!candidate || typeof candidate !== 'object' || typeof candidate.setTimeout !== 'function' || typeof candidate.clearTimeout !== 'function') {
+        throw new TypeError('timers must provide setTimeout() and clearTimeout()');
+      }
+      this.timers = candidate as DelegationTimers;
+    } else {
+      this.timers = {
+        setTimeout: (fn, ms) => {
+          const handle = setTimeout(fn, ms);
+          (handle as unknown as { unref?: () => void }).unref?.();
+          return handle;
+        },
+        clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      };
+    }
+    this.summaries = options.summaries;
+    this.taskCreatedReceipt = options.taskCreatedReceipt !== false;
+
+    const subscriptions: Array<[string, ConnectionEventHandler]> = [
+      ['append-acked', this.handleAppendAcked],
+      ['append-rejected', this.handleAppendRejected],
+      ['append-timeout', this.handleAppendTimeout],
+      ['delegation-created', this.handleDelegationCreated],
+      ['delegation-cancelled', this.handleDelegationCancelled],
+      ['attached', this.handleAttached],
+      ['reconnected', this.handleReconnected],
+      ['session-changed', this.handleSessionChanged],
+      ['state', this.handleState],
+    ];
+    for (const [event, handler] of subscriptions) {
+      this.connection.on(event, handler);
+      this.connectionSubscriptions.push({ event, handler });
+    }
+    // Restore dedupe/tracking state from persisted tasks so a process restart
+    // never re-creates (or re-prompts) a delegation that was already accepted.
+    this.restorePromise = this._restoreFromStore();
+  }
+
+  /**
+   * H8 + M6. Load every persisted task once. Non-terminal tasks (queued /
+   * running / waiting_user / waiting_credential) cannot be resumed safely
+   * after a process restart: the executor prompt is NEVER replayed; the task
+   * is converged to `ambiguous` with the pinned reason, persisted, and handed
+   * to the summary path. Tombstones only rebuild delegation dedupe.
+   *
+   * A failed read/write is retried (bounded) and never marks the manager as
+   * restored; callers observe `restored` / `restoreFailed` instead of
+   * silently failing open.
+   */
+  private async _restoreFromStore(): Promise<void> {
+    const ok = await this._retryRestore();
+    if (!ok) {
+      this._log('error', 'restoring delegation tracking from persisted tasks failed permanently; new delegations will be refused');
+    }
+  }
+
+  private async _retryRestore(): Promise<boolean> {
+    for (let attempt = 1; attempt <= this.restoreMaxAttempts; attempt += 1) {
+      try {
+        await this._restoreOnce();
+        this.restored = true;
+        this.restoreFailed = false;
+        return true;
+      } catch (err) {
+        this.restoreFailed = true;
+        this._log(
+          'warn',
+          `restoring delegation tracking from persisted tasks failed (attempt ${attempt}/${this.restoreMaxAttempts})`,
+          err,
+        );
+        if (attempt < this.restoreMaxAttempts && this.restoreRetryDelayMs > 0) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, this.restoreRetryDelayMs);
+          });
+        }
+      }
+    }
+    this.restored = false;
+    this.restoreFailed = true;
+    return false;
+  }
+
+  private async _restoreOnce(): Promise<void> {
+    const stored = (await this.tasks.list()) ?? [];
+    const loaded: TaskRecord[] = [];
+    for (const task of stored) {
+      if (!task || typeof task !== 'object') continue;
+      if (typeof task.delegationId !== 'string' || task.delegationId.length === 0) continue;
+      if (typeof task.taskId !== 'string' || task.taskId.length === 0) continue;
+      loaded.push(task);
+    }
+    // Converge + persist non-terminal tasks BEFORE registering them, so a
+    // failed upsert retries the whole restore and never leaves a half-restored
+    // manager that could accept delegations as if restore had succeeded.
+    const converged: TaskRecord[] = [];
+    for (const task of loaded) {
+      if (isTombstoneTask(task)) continue;
+      if (isTerminalStatus(task.status)) continue;
+      task.status = 'ambiguous';
+      task.updatedAt = this.now();
+      task.result = RESTORED_AMBIGUOUS_REASON;
+      task.uncertainty = RESTORED_AMBIGUOUS_REASON;
+      // A soft attribution warning only belongs to a completed result; it must
+      // never survive on a task converged to ambiguous after a restart.
+      delete task.attributionWarning;
+      delete task.attributionSources;
+      await this.tasks.upsert(task);
+      converged.push(task);
+    }
+    // Bug3: rebuild the "already delivered" set from persisted summaries so a
+    // restart never replays old frames or re-summarizes a delivered result.
+    const delivered = new Set<DelegationId>();
+    if (this.summaries && typeof this.summaries.listSummaries === 'function') {
+      try {
+        const records = (await this.summaries.listSummaries()) ?? [];
+        for (const record of records) {
+          if (!record || typeof record.delegationId !== 'string' || record.delegationId.length === 0) continue;
+          if (typeof record.deliveredAt === 'number' && Number.isFinite(record.deliveredAt)) delivered.add(record.delegationId);
+        }
+      } catch (err) {
+        this._log('warn', 'summaries.listSummaries failed during restore; delivered receipts may be summarized again', err);
+      }
+    }
+    for (const delegationId of delivered) this.summaryDelivered.add(delegationId);
+    for (const task of loaded) {
+      this.knownDelegations.add(task.delegationId);
+      if (isTombstoneTask(task)) continue; // dedupe only: never a runnable/summarizable task
+      if (!this.taskIdByDelegation.has(task.delegationId)) this.taskIdByDelegation.set(task.delegationId, task.taskId);
+      this.tasksById.set(task.taskId, task);
+      if (this.summaryDelivered.has(task.delegationId) && isTerminalStatus(task.status)) {
+        // Delivered in an earlier lifetime: never notify needs-summary again and
+        // clear any residual outbox frames of this delegation.
+        this.summaryNotified.add(task.taskId);
+        try {
+          const pending = (await this.outbox.pendingForDelegation(task.delegationId)) ?? [];
+          for (const frame of pending) {
+            try {
+              await this.outbox.removeFrame(frame.id);
+            } catch (err) {
+              this._log('warn', `outbox.removeFrame failed for delivered delegation ${task.delegationId} during restore`, err);
+            }
+          }
+        } catch (err) {
+          this._log('warn', `outbox.pendingForDelegation failed for delivered delegation ${task.delegationId} during restore`, err);
+        }
+      }
+    }
+    if (converged.length > 0) {
+      this._log('warn', `converged ${converged.length} non-terminal task(s) to ambiguous after process restart`);
+      this._notifySummary(converged.map((task) => task.taskId));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Public API
+  // -------------------------------------------------------------------------
+
+  /** Subscribe to a manager event ('task-updated' | 'needs-summary'). */
+  on<E extends keyof ManagerEventMap>(event: E, handler: (payload: ManagerEventMap[E]) => void): void {
+    let set = this.listeners.get(event as string);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event as string, set);
+    }
+    set.add(handler as (payload: any) => void);
+  }
+
+  off<E extends keyof ManagerEventMap>(event: E, handler: (payload: ManagerEventMap[E]) => void): void {
+    const set = this.listeners.get(event as string);
+    if (!set) return;
+    set.delete(handler as (payload: any) => void);
+    if (set.size === 0) this.listeners.delete(event as string);
+  }
+
+  /**
+   * Wait until every queued persistence / transport operation has settled.
+   * Intended for tests and graceful shutdown; safe to call at any time.
+   */
+  async flush(): Promise<void> {
+    for (;;) {
+      const current = this.chain;
+      await current;
+      if (current === this.chain) return;
+    }
+  }
+
+  /**
+   * Replay barrier release: called by the Host only AFTER the MOSS session was
+   * (re-)configured successfully. While a same-session reattach is pending,
+   * every outbox send (new frames and persisted pending ones) is held back;
+   * releasing replays the persisted pending frames in createdAt order.
+   */
+  releaseReplay(): void {
+    if (this.disposed || !this.holdReplay || this.boundaryPending) return;
+    this.holdReplay = false;
+    this._log('debug', 'MOSS session configured; releasing outbox replay');
+    this._enqueue(async () => {
+      await this._resendPending();
+    });
+  }
+
+  /** True while a same-session reattach is waiting for configuration/releaseReplay(). */
+  replayHeld(): boolean {
+    return this.holdReplay === true;
+  }
+
+  /**
+   * Bounded drain used by Host dispose: abort the active executor run (reason
+   * `MANAGER_DISPOSED`), wait up to `timeoutMs` for it to settle and persist
+   * its terminal record, then flush every queued persistence operation.
+   * Returns whether the active run settled within the budget.
+   */
+  async drain(timeoutMs: number = 5000): Promise<boolean> {
+    const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5000;
+    const deadline = Date.now() + budget;
+    const active = this.active;
+    if (active) this._discardPendingSpoken(active);
+    if (active && !active.controller.signal.aborted) {
+      try {
+        active.controller.abort(createDisposedError());
+      } catch (err) {
+        this._log('warn', 'abort during drain failed', err);
+      }
+      this._armCancelGrace(active);
+    }
+    let idle = this.active === null;
+    if (!idle) {
+      idle = await new Promise<boolean>((resolve) => {
+        let done = false;
+        const finish = (value: boolean): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          const index = this.idleWaiters.indexOf(onIdle);
+          if (index >= 0) this.idleWaiters.splice(index, 1);
+          resolve(value);
+        };
+        const onIdle = (): void => finish(true);
+        this.idleWaiters.push(onIdle);
+        const timer = setTimeout(() => finish(this.active === null), Math.max(0, deadline - Date.now()));
+        (timer as unknown as { unref?: () => void }).unref?.();
+        if (this.active === null) finish(true);
+      });
+    }
+    // Low: if the executor ignored the abort for the whole budget, still
+    // converge the hung run to a persisted terminal record BEFORE the Host
+    // calls closePersistence(); otherwise the task stays "running" forever.
+    const hung = this.active;
+    if (hung && !hung.finalized) {
+      this._log('warn', `drain timed out with active task ${hung.task.taskId}; converging to ambiguous before closing persistence`);
+      try {
+        this._convergeForDrain(hung, DRAIN_TIMEOUT_REASON);
+      } catch (err) {
+        this._log('error', 'drain fallback convergence failed', err);
+        this._forceReleaseRun(hung);
+      }
+    }
+    await this.flush();
+    // Return whether the run settled within the budget (a forced terminal
+    // convergence after the timeout is still reported as "not settled").
+    return idle;
+  }
+
+  /**
+   * Close the persistence gate: after this returns, late executor settlements
+   * and progress/outbox operations never write to the task/outbox store again
+   * (used by the Host right after the bounded drain, before store.dispose()).
+   */
+  closePersistence(): void {
+    this.persistenceClosed = true;
+  }
+
+  /** True when writes are closed (diagnostics/tests). */
+  isPersistenceClosed(): boolean {
+    return this.persistenceClosed;
+  }
+
+  /**
+   * Whitelist removal: cancel every active/queued task whose target is
+   * `sessionId`. The active run is aborted locally with `TASK_CANCELLED`, the
+   * server is asked to cancel the delegation (best effort via `cancelTask`),
+   * queued tasks are settled as cancelled and the delegations are suppressed
+   * (their frames are never sent or summarized again). Returns the cancelled
+   * task ids.
+   */
+  async cancelTasksForTarget(sessionId: string): Promise<string[]> {
+    if (this.disposed) return [];
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return [];
+    const cancelled: string[] = [];
+    const active = this.active;
+    if (active && active.task.targetSessionId === sessionId) {
+      const taskId = active.task.taskId;
+      cancelled.push(taskId);
+        this.suppressed.add(active.task.delegationId);
+        active.cancelRequested = true;
+        active.cancelReason = 'target_removed';
+        this._discardPendingSpoken(active);
+        if (!active.controller.signal.aborted) {
+        try {
+          active.controller.abort(createTaskCancelledError('target_removed'));
+        } catch (err) {
+          this._log('warn', 'aborting the active run of a removed target failed', err);
+        }
+        this._armCancelGrace(active);
+      }
+      try {
+        await this.cancelTask(taskId);
+      } catch {
+        /* best effort: the local abort already settled the run */
+      }
+    }
+    const queued = this.queue.splice(0, this.queue.length);
+    for (const taskId of queued) {
+      const task = this.tasksById.get(taskId);
+      if (!task || task.targetSessionId !== sessionId) {
+        this.queue.push(taskId);
+        continue;
+      }
+      cancelled.push(taskId);
+      this.suppressed.add(task.delegationId);
+      // Ask the server to cancel while the task is still non-terminal (cancelTask
+      // refuses terminal tasks), then settle locally even if the transport is down.
+      try {
+        await this.cancelTask(taskId);
+      } catch {
+        /* best effort */
+      }
+      if (!isTerminalStatus(task.status)) this._settleCancelledWithoutRun(task, 'target_removed');
+    }
+    if (cancelled.length > 0) this._log('info', `whitelist removal cancelled ${cancelled.length} task(s) of a removed target`);
+    return cancelled;
+  }
+
+  /** True when a delegation's target is still allowed by the live whitelist. */
+  private _isDelegationTargetAllowed(delegationId: DelegationId): boolean {
+    if (this.suppressed.has(delegationId)) return false;
+    const taskId = this.taskIdByDelegation.get(delegationId);
+    const task = taskId !== undefined ? this.tasksById.get(taskId) : undefined;
+    if (!task) return true;
+    return this._isTargetAllowedNow(task.targetSessionId);
+  }
+
+  /** Live whitelist check (the getter is re-read on every call; throws = denied). */
+  private _isTargetAllowedNow(sessionId: string): boolean {
+    try {
+      const allow = typeof this.allowedSessionIds === 'function' ? this.allowedSessionIds() : this.allowedSessionIds;
+      if (allow === undefined) return true;
+      return allow.includes(sessionId);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * User-initiated cancellation: asks the connection to send
+   * `session.delegation.cancel` for the task's delegation. The local task is
+   * aborted / settled when the server echoes `delegation-cancelled`.
+   * Resolves true when the cancel request was handed to the connection.
+   */
+  async cancelTask(taskId: TaskId): Promise<boolean> {
+    if (this.disposed) return false;
+    if (typeof taskId !== 'string' || taskId.length === 0) return false;
+    let task = this.tasksById.get(taskId);
+    if (!task) {
+      try {
+        task = (await this.tasks.get(taskId)) ?? undefined;
+      } catch (err) {
+        this._log('warn', `tasks.get failed in cancelTask(${taskId})`, err);
+        return false;
+      }
+    }
+    if (!task) return false;
+    if (isTerminalStatus(task.status)) return false;
+    const cancel = (this.connection as Partial<ConnectionPort>).sendDelegationCancel;
+    if (typeof cancel !== 'function') {
+      this._log('warn', 'connection.sendDelegationCancel is not available');
+      return false;
+    }
+    try {
+      const dispatched = await cancel.call(this.connection, task.delegationId);
+      if (!isCancelDispatchSuccess(dispatched)) {
+        this._log('warn', `sendDelegationCancel was refused for ${task.delegationId}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      this._log('warn', `sendDelegationCancel failed for ${task.delegationId}`, err);
+      return false;
+    }
+  }
+
+  /**
+   * Intermediate-status bridge for Host callers that cannot reach the
+   * executor's `onStatus` callback directly (e.g. the credential reminder
+   * chain mapping the global `voice_request_credential` tool or a saved
+   * credential to the current task): apply `waiting_credential` /
+   * `waiting_user` / `running` to the active run. Returns false when there is
+   * no active, non-finalizing, non-cancelled run or the status is unsupported.
+   */
+  reportActiveStatus(status: TaskStatus, detail?: string): boolean {
+    if (this.disposed) return false;
+    const run = this.active;
+    if (!run || run.finalized || run.cancelRequested) return false;
+    if (status !== 'running' && status !== 'waiting_user' && status !== 'waiting_credential') return false;
+    this._onExecutorStatus(run, status, detail);
+    return true;
+  }
+
+  /**
+   * P2: injected-clock timestamp of the last spoken progress frame of the
+   * active run when that run belongs to `taskId`. Any spoken frame counts:
+   * agent `voice_report_progress`, interactive priority notices, and earlier
+   * automatic receipts that were actually sent as commentary (a spoken report
+   * downgraded to thinking by the minSpokenIntervalMs budget does NOT update
+   * the timestamp). Returns `undefined` when the task is not the active run or
+   * the run has not produced a spoken frame yet.
+   */
+  lastSpokenProgressAt(taskId: TaskId): number | undefined {
+    if (this.disposed) return undefined;
+    const run = this.active;
+    if (!run || run.task.taskId !== taskId) return undefined;
+    return run.lastSpokenProgressAt;
+  }
+
+  /**
+   * Bug3: a receipt summary was successfully delivered to MOSS (the
+   * `dsh_pending_receipts` function_call_output was accepted and the summary
+   * marked delivered). Retire the delegation permanently:
+   *  - only a task that is already terminal retires (a still-running task
+   *    keeps its normal progress/final path);
+   *  - `summaryDelivered` + `summaryNotified` are set so no `needs-summary`,
+   *    reconnect replay or session boundary can touch it again;
+   *  - its tracked/persisted outbox frames (non-final AND final) are parked
+   *    and removed so old frames can never be replayed and the outbox can
+   *    never re-trigger a summary for the same result.
+   */
+  async retireDelegationAfterSummaryDelivery(delegationId: DelegationId): Promise<void> {
+    if (this.disposed) return;
+    if (typeof delegationId !== 'string' || delegationId.length === 0) return;
+    const taskId = this.taskIdByDelegation.get(delegationId);
+    const task = taskId !== undefined ? this.tasksById.get(taskId) : undefined;
+    if (!task || !isTerminalStatus(task.status)) return;
+    this.summaryDelivered.add(delegationId);
+    this.summaryNotified.add(task.taskId);
+    this._enqueue(async () => {
+      for (const [eventId, tracked] of [...this.frames]) {
+        if (tracked.frame.delegationId !== delegationId) continue;
+        tracked.parked = true;
+        this.frames.delete(eventId);
+      }
+      let pending: readonly OutboxFrame[] = [];
+      try {
+        pending = (await this.outbox.pendingForDelegation(delegationId)) ?? [];
+      } catch (err) {
+        this._log('warn', `outbox.pendingForDelegation failed while retiring delivered delegation ${delegationId}`, err);
+        return;
+      }
+      for (const frame of pending) {
+        const tracked = this.frames.get(frame.eventId);
+        if (tracked) {
+          tracked.parked = true;
+          this.frames.delete(frame.eventId);
+        }
+        try {
+          await this.outbox.removeFrame(frame.id);
+        } catch (err) {
+          this._log('warn', `outbox.removeFrame failed while retiring delivered delegation ${delegationId}`, err);
+        }
+      }
+      this._log('info', `delegation ${delegationId} retired after summary delivery; pending outbox frames cleared`);
+    });
+  }
+
+  /**
+   * Abort active signals (reason `MANAGER_DISPOSED`), settle + clear queued
+   * tasks as cancelled, unsubscribe every connection listener and drop
+   * manager listeners. Pending outbox frames / task records are kept locally
+   * for the next call or summary. Idempotent.
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.holdReplay = false;
+    for (const { event, handler } of this.connectionSubscriptions) {
+      try {
+        this.connection.off(event, handler);
+      } catch (err) {
+        this._log('warn', `connection.off(${event}) failed during dispose`, err);
+      }
+    }
+    this.connectionSubscriptions.length = 0;
+
+    const active = this.active;
+    if (active) this._discardPendingSpoken(active);
+    if (active && !active.controller.signal.aborted) {
+      try {
+        active.controller.abort(createDisposedError());
+      } catch (err) {
+        this._log('warn', 'abort during dispose failed', err);
+      }
+      this._armCancelGrace(active);
+    }
+    this.boundaryPending = false;
+
+    const queued = this.queue.splice(0, this.queue.length);
+    const now = this.now();
+    for (const taskId of queued) {
+      const task = this.tasksById.get(taskId);
+      if (!task || isTerminalStatus(task.status)) continue;
+      task.status = 'cancelled';
+      task.updatedAt = now;
+      task.result = CANCELLED_FALLBACK_MESSAGE;
+      this._enqueue(async () => {
+        if (this.persistenceClosed) return;
+        try {
+          await this.tasks.upsert(task);
+        } catch (err) {
+          this._log('warn', 'tasks.upsert failed for queued task during dispose', err);
+        }
+      });
+      // Last task-updated before manager listeners are dropped.
+      this._emit('task-updated', task);
+    }
+    this.listeners.clear();
+  }
+
+  // -------------------------------------------------------------------------
+  // Connection event handlers (synchronous; all side effects go through the chain)
+  // -------------------------------------------------------------------------
+
+  private readonly handleAppendAcked: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    try {
+      this._onAppendAcked(payload);
+    } catch (err) {
+      this._log('warn', 'append-acked handler failed', err);
+    }
+  };
+
+  private readonly handleAppendRejected: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    try {
+      this._onAppendRejected(payload);
+    } catch (err) {
+      this._log('warn', 'append-rejected handler failed', err);
+    }
+  };
+
+  private readonly handleAppendTimeout: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    try {
+      this._onAppendTimeout(payload);
+    } catch (err) {
+      this._log('warn', 'append-timeout handler failed', err);
+    }
+  };
+
+  private readonly handleDelegationCreated: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    try {
+      this._dispatchInbound('created', payload);
+    } catch (err) {
+      this._log('error', 'delegation-created handler failed', err);
+    }
+  };
+
+  private readonly handleDelegationCancelled: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    try {
+      this._dispatchInbound('cancelled', payload);
+    } catch (err) {
+      this._log('warn', 'delegation-cancelled handler failed', err);
+    }
+  };
+
+  private readonly handleReconnected: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    // A real MossConnection emits 'attached' immediately before 'reconnected'
+    // for the same attach; the 'attached' handler already armed the replay
+    // barrier / boundary, so do not handle this reconnect twice.
+    if (this.attachedEventJustSeen) {
+      this.attachedEventJustSeen = false;
+      return;
+    }
+    try {
+      const sameSession = isRecord(payload) && (payload.sameSession === true || payload.same_session === true);
+      if (!sameSession) this.boundaryPending = true;
+      this._dispatchInbound('reconnected', payload);
+    } catch (err) {
+      this._log('warn', 'reconnected handler failed', err);
+    }
+  };
+
+  private readonly handleAttached: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    try {
+      // The paired 'reconnected' (if this is a reconnect) is emitted synchronously.
+      this.attachedEventJustSeen = true;
+      queueMicrotask(() => {
+        this.attachedEventJustSeen = false;
+      });
+      const sameSession = isRecord(payload) && payload.sameSession === true;
+      // A successful (re)attach always means a fresh socket. Any frame still
+      // flagged inFlight was sent on the previous socket and can no longer be
+      // acknowledged there, so clear the flag: once the replay barrier is
+      // released, _resendPending() must replay such frames. Frames that are
+      // sent by their own path AFTER this attach set inFlight again and are
+      // skipped by _resendPending() (no duplicate event_id).
+      for (const tracked of this.frames.values()) tracked.inFlight = false;
+      if (sameSession) {
+        // Arm the replay barrier synchronously so nothing can be sent while
+        // the attach is waiting for the restore + Host configure.
+        this.holdReplay = true;
+      } else {
+        this.boundaryPending = true;
+      }
+      this._dispatchInbound('attached', payload);
+    } catch (err) {
+      this._log('warn', 'attached handler failed', err);
+    }
+  };
+
+  /**
+   * Every successful attach (first attach and reconnects alike):
+   *  - same MOSS session restored → arm the replay barrier; NOTHING is sent
+   *    until the Host confirms the session was re-configured (releaseReplay);
+   *  - a different/new session → old delegations are abandoned and reported
+   *    through needs-summary (never replayed into the new session).
+   */
+  private _onAttached(payload: unknown): void {
+    const sameSession = isRecord(payload) && payload.sameSession === true;
+    if (sameSession) {
+      this.holdReplay = true;
+      this._log('debug', 'attached to the same MOSS session; outbox replay waits for configuration');
+      return;
+    }
+    this.holdReplay = false;
+    this._onSessionBoundary(payload);
+  }
+
+  private readonly handleSessionChanged: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    try {
+      this.boundaryPending = true;
+      this._dispatchInbound('session-boundary', payload);
+    } catch (err) {
+      this._log('warn', 'session-changed handler failed', err);
+    }
+  };
+
+  /**
+   * M6: single inbound dispatcher. Every lifecycle event that reads or
+   * mutates restored delegation/task tracking (created / cancelled / attached /
+   * reconnected / session-changed) waits for the persisted-task restore first
+   * and is applied in arrival order. A failed restore never fails open: new
+   * delegations are refused; other events are ignored until a retry succeeds.
+   */
+  private _dispatchInbound(
+    kind: 'created' | 'cancelled' | 'attached' | 'reconnected' | 'session-boundary',
+    payload: unknown,
+  ): void {
+    // Once the persisted state is restored and no earlier inbound event is
+    // still waiting behind the restore, apply synchronously (keeps the
+    // historical synchronous abort / barrier semantics of the handlers).
+    if (this.restored && this.inboundBacklog === 0) {
+      this._applyInbound(kind, payload);
+      return;
+    }
+    this.inboundBacklog += 1;
+    this._enqueue(async () => {
+      try {
+        if (this.disposed) return;
+        await this.restorePromise;
+        if (this.disposed) return;
+        if (!this.restored) {
+          if (kind === 'created') {
+            // M6: retry the restore on a fresh delegation; refuse it if the
+            // store is still unreadable instead of silently failing open.
+            const ok = await this._retryRestore();
+            if (this.disposed) return;
+            if (ok) {
+              this._onDelegationCreated(payload);
+            } else {
+              this._onDelegationCreatedUnrestored(payload);
+            }
+          } else {
+            this.boundaryPending = false;
+            this._log('warn', `ignoring inbound ${kind} event because persisted-task restore failed`);
+          }
+          return;
+        }
+        this._applyInbound(kind, payload);
+      } finally {
+        this.inboundBacklog -= 1;
+      }
+    });
+  }
+
+  private _applyInbound(
+    kind: 'created' | 'cancelled' | 'attached' | 'reconnected' | 'session-boundary',
+    payload: unknown,
+  ): void {
+    switch (kind) {
+      case 'created':
+        this._onDelegationCreated(payload);
+        break;
+      case 'cancelled':
+        this._onDelegationCancelled(payload);
+        break;
+      case 'attached':
+        this._onAttached(payload);
+        break;
+      case 'reconnected':
+        this._onReconnected(payload);
+        break;
+      case 'session-boundary':
+        this._onSessionBoundary(payload);
+        break;
+    }
+  }
+
+  private readonly handleState: ConnectionEventHandler = (payload: unknown): void => {
+    if (this.disposed) return;
+    this.lastState = payload;
+  };
+
+  // -------------------------------------------------------------------------
+  // delegation-created: target snapshot, queue admission, execution start
+  // -------------------------------------------------------------------------
+
+  private _snapshotTarget(): TargetSnapshot | null {
+    let raw: unknown;
+    try {
+      raw = this.currentTargetProvider();
+    } catch (err) {
+      this._log('warn', 'currentTargetProvider threw; treating as no target', err);
+      return null;
+    }
+    if (!isRecord(raw)) return null;
+    if (typeof raw.sessionId !== 'string' || raw.sessionId.trim().length === 0) return null;
+    const sessionId = raw.sessionId;
+    const title = typeof raw.title === 'string' ? raw.title : '';
+    try {
+      const allow =
+        typeof this.allowedSessionIds === 'function' ? this.allowedSessionIds() : this.allowedSessionIds;
+      if (allow !== undefined && !allow.includes(sessionId)) return null;
+      if (typeof this.isTargetAllowed === 'function' && !this.isTargetAllowed({ sessionId, title })) {
+        return null;
+      }
+    } catch (err) {
+      this._log('warn', 'target allowlist check threw; treating as no target', err);
+      return null;
+    }
+    // Copy so later mutation of the provider's object cannot rewrite the snapshot.
+    return { sessionId, title };
+  }
+
+  private _onDelegationCreated(payload: unknown): void {
+    const info = extractCreated(payload);
+    if (!info) {
+      this._log('warn', 'ignoring delegation-created without a delegation id', payload);
+      return;
+    }
+    const { delegationId, objective } = info;
+    if (this.knownDelegations.has(delegationId)) {
+      this._log('warn', `ignoring duplicate delegation-created for ${delegationId}`);
+      return;
+    }
+    this.knownDelegations.add(delegationId);
+
+    const target = this._snapshotTarget();
+    if (!target) {
+      this._failImmediately(delegationId, NO_TARGET_MESSAGE, null);
+      return;
+    }
+    if (this.active !== null && this.queue.length >= this.maxQueue) {
+      this._failImmediately(delegationId, QUEUE_FULL_MESSAGE, target);
+      return;
+    }
+
+    const createdAt = this.now();
+    const task: TaskRecord = {
+      taskId: `vt-${randomUUID()}`,
+      delegationId,
+      targetSessionId: target.sessionId,
+      // A3: scrub BEFORE the record is created so the persisted task, the
+      // in-memory record, every emit/summary and the prompt sent to the target
+      // session never carry a saved credential value (e.g. objective or title
+      // echoing a password from the user's utterance).
+      targetTitle: this._scrub(target.title),
+      objective: this._scrub(objective),
+      status: 'queued',
+      createdAt,
+      updatedAt: createdAt,
+      progress: [],
+    };
+    this.tasksById.set(task.taskId, task);
+    this.taskIdByDelegation.set(delegationId, task.taskId);
+    this.queue.push(task.taskId);
+
+    this._enqueue(async () => {
+      try {
+        await this.tasks.upsert(task);
+      } catch (err) {
+        this._log('warn', `tasks.upsert failed for queued task ${task.taskId}`, err);
+      }
+    });
+    this._emit('task-updated', task);
+    // Dispatch-receipt fix: queue the one-time "任务已创建" receipt BEFORE
+    // _pump() so it precedes any progress/final frame in the Outbox chain. The
+    // label is captured synchronously right after _pump() (see below) because
+    // the enqueued op may run later — after a slow Outbox upsert and even after
+    // a very fast executor already settled the task.
+    const receiptStatus: { value: 'queued' | 'running' } = { value: 'queued' };
+    this._scheduleTaskCreatedReceipt(task, receiptStatus);
+    this._pump();
+    receiptStatus.value = task.status === 'running' ? 'running' : 'queued';
+    // Runnable TaskRecord exists: notify the Host once (diagnostics). Kept
+    // after _pump() so `task.status` is the real initial status.
+    this._emit('task-created', task);
+  }
+
+  /**
+   * M6: persisted-task restore failed permanently. The delegation is refused
+   * (no executor run, no fail-open dedupe): answer with a failed final and a
+   * tombstone so a redelivery after restart can never duplicate it.
+   */
+  private _onDelegationCreatedUnrestored(payload: unknown): void {
+    const info = extractCreated(payload);
+    if (!info) {
+      this._log('warn', 'ignoring delegation-created without a delegation id', payload);
+      return;
+    }
+    const { delegationId } = info;
+    if (this.knownDelegations.has(delegationId)) {
+      this._log('warn', `ignoring duplicate delegation-created for ${delegationId}`);
+      return;
+    }
+    this.knownDelegations.add(delegationId);
+    this._log('error', `refusing delegation ${delegationId}: persisted task restore failed`);
+    this._failImmediately(delegationId, RESTORE_FAILED_MESSAGE, null);
+  }
+
+  /**
+   * Immediate failed final (no target / queue full / restore failed): never
+   * executed and no runnable TaskRecord. A tombstone record is persisted so a
+   * process restart can rebuild dedupe and never duplicate the failed final.
+   */
+  private _failImmediately(delegationId: DelegationId, content: string, target: TargetSnapshot | null): void {
+    this._persistTombstone(delegationId, content, target);
+    this._emitFinalFrame(delegationId, content, 'failed');
+  }
+
+  private _persistTombstone(delegationId: DelegationId, content: string, target: TargetSnapshot | null): void {
+    if (this.disposed || this.persistenceClosed) return;
+    const now = this.now();
+    const tombstone = {
+      taskId: `${TOMBSTONE_TASK_PREFIX}${randomUUID()}`,
+      delegationId,
+      targetSessionId: target?.sessionId ?? '',
+      targetTitle: this._scrub(target?.title ?? ''),
+      objective: '',
+      status: 'failed',
+      createdAt: now,
+      updatedAt: now,
+      result: content,
+      progress: [],
+      tombstone: true,
+    } as unknown as TaskRecord;
+    this._enqueue(async () => {
+      if (this.persistenceClosed) return;
+      try {
+        await this.tasks.upsert(tombstone);
+      } catch (err) {
+        this._log('warn', `tasks.upsert failed for immediate-failure tombstone of ${delegationId}`, err);
+      }
+    });
+  }
+
+  private _pump(): void {
+    if (this.disposed || this.active !== null) return;
+    while (this.queue.length > 0) {
+      const taskId = this.queue.shift() as TaskId;
+      const task = this.tasksById.get(taskId);
+      if (!task) continue;
+      if (task.status !== 'queued') continue;
+      const run: ActiveRun = {
+        task,
+        controller: new AbortController(),
+        progressTexts: new Set<string>(),
+        spokenNoticeKeys: new Set<string>(),
+        finalized: false,
+        cancelRequested: false,
+      };
+      this.active = run;
+      task.status = 'running';
+      task.updatedAt = this.now();
+      this._enqueue(async () => {
+        try {
+          await this.tasks.upsert(task);
+        } catch (err) {
+          this._log('warn', `tasks.upsert failed for running task ${task.taskId}`, err);
+        }
+      });
+      this._emit('task-updated', task);
+
+      // L2: a priority spoken notice carrying a noticeKey returns a Promise
+      // that resolves with the REAL persistence outcome (outbox.append
+      // succeeded -> true, failed/parked -> false). The public ReportProgress
+      // type stays boolean for the executor's fire-and-forget call sites; the
+      // Host's wrapped reporter detects the thenable at runtime.
+      const reportProgress = ((text: string, opts?: ProgressOptions): boolean | Promise<boolean> =>
+        this._reportProgress(run, text, opts)) as unknown as ReportProgress;
+      const onStatus = (status: TaskStatus, detail?: string): void => {
+        this._onExecutorStatus(run, status, detail);
+      };
+      if (this.executionTimeoutMs > 0) {
+        run.executionTimer = this._setUnrefTimer(() => {
+          this._onExecutionTimeout(run);
+        }, this.executionTimeoutMs);
+      }
+      this._launchExecutor(run, reportProgress, onStatus);
+      return; // maxConcurrency = 1
+    }
+  }
+
+  private _setUnrefTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+    const handle = this.timers.setTimeout(() => {
+      try {
+        fn();
+      } catch (err) {
+        this._log('error', 'delegation manager timer callback failed', err);
+      }
+    }, ms);
+    return handle as ReturnType<typeof setTimeout>;
+  }
+
+  /** Bug2: clear a buffered spoken progress timer and drop the unsent text. */
+  private _discardPendingSpoken(run: ActiveRun): void {
+    const pending = run.pendingSpoken;
+    if (!pending) return;
+    run.pendingSpoken = undefined;
+    try {
+      this.timers.clearTimeout(pending.timer);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private _clearRunTimers(run: ActiveRun): void {
+    if (run.executionTimer !== undefined) {
+      this.timers.clearTimeout(run.executionTimer);
+      run.executionTimer = undefined;
+    }
+    if (run.cancelGraceTimer !== undefined) {
+      this.timers.clearTimeout(run.cancelGraceTimer);
+      run.cancelGraceTimer = undefined;
+    }
+    // Bug2: the final result (or a forced termination) drops any buffered spoken progress.
+    this._discardPendingSpoken(run);
+  }
+
+  /** Arm the cancel-grace timer (only once per run; requires an already-aborted signal). */
+  private _armCancelGrace(run: ActiveRun): void {
+    if (this.cancelGraceMs <= 0) return;
+    if (run.finalized || run.cancelGraceTimer !== undefined) return;
+    run.cancelGraceTimer = this._setUnrefTimer(() => {
+      run.cancelGraceTimer = undefined;
+      this._onCancelGraceExpired(run);
+    }, this.cancelGraceMs);
+  }
+
+  /**
+   * M7: execution timeout. The executor ignored its own limits: abort its
+   * signal, converge the task as ambiguous and release the single execution
+   * slot so the queue keeps moving. A late settle is ignored (run.finalized).
+   */
+  private _onExecutionTimeout(run: ActiveRun): void {
+    run.executionTimer = undefined;
+    if (this.disposed || run.finalized || this.active !== run) return;
+    this._log('warn', `task ${run.task.taskId} exceeded the execution timeout (${this.executionTimeoutMs}ms); converging as ambiguous`);
+    if (!run.controller.signal.aborted) {
+      try {
+        run.controller.abort(createTaskCancelledError('execution_timeout'));
+      } catch (err) {
+        this._log('warn', 'aborting a timed-out run failed', err);
+      }
+    }
+    try {
+      this._finishRun(run, {
+        ok: true,
+        outcome: { status: 'ambiguous', result: EXECUTION_TIMEOUT_REASON, uncertainty: EXECUTION_TIMEOUT_REASON },
+      });
+    } catch (err) {
+      this._log('error', 'converging a timed-out run failed', err);
+      this._forceReleaseRun(run);
+    }
+  }
+
+  /**
+   * M7: a cancelled / disposed run ignored its abort past the grace period.
+   * Converge it as ambiguous so it can never occupy the single slot forever.
+   */
+  private _onCancelGraceExpired(run: ActiveRun): void {
+    if (run.finalized || this.active !== run) return;
+    this._log('warn', `task ${run.task.taskId} did not settle within the cancel grace (${this.cancelGraceMs}ms); converging as ambiguous`);
+    try {
+      this._finishRun(run, {
+        ok: true,
+        outcome: { status: 'ambiguous', result: CANCEL_GRACE_REASON, uncertainty: CANCEL_GRACE_REASON },
+      });
+    } catch (err) {
+      this._log('error', 'converging a run after the cancel grace failed', err);
+      this._forceReleaseRun(run);
+    }
+  }
+
+  /** Defensive: always release the active slot and keep the queue moving. */
+  private _forceReleaseRun(run: ActiveRun): void {
+    try {
+      this._clearRunTimers(run);
+    } catch {
+      /* ignore */
+    }
+    run.finalized = true;
+    try {
+      if (this.active === run) {
+        this.active = null;
+        this._notifyIdle();
+      }
+    } catch (err) {
+      this._log('warn', 'releasing the active run slot failed', err);
+    }
+    try {
+      if (!this.disposed) this._pump();
+    } catch (err) {
+      this._log('error', 'pumping the delegation queue after a finish failure failed', err);
+    }
+  }
+
+  /**
+   * Low: drain() timed out. Persist a terminal ambiguous record (and clear the
+   * active slot) without emitting a final frame or starting the next task.
+   */
+  private _convergeForDrain(run: ActiveRun, reason: string): void {
+    if (run.finalized) return;
+    run.finalized = true;
+    this._clearRunTimers(run);
+    const task = run.task;
+    let now: number;
+    try {
+      now = this.now();
+    } catch {
+      now = Date.now();
+    }
+    task.status = 'ambiguous';
+    task.updatedAt = now;
+    task.result = reason;
+    task.uncertainty = reason;
+    this._enqueue(async () => {
+      try {
+        if (!this.persistenceClosed) {
+          try {
+            await this.tasks.upsert(task);
+          } catch (err) {
+            this._log('warn', `tasks.upsert failed for drain-converged task ${task.taskId}`, err);
+          }
+        }
+        if (!this.disposed) {
+          try {
+            this._emit('task-updated', task);
+          } catch (err) {
+            this._log('warn', 'task-updated listener failed for drain-converged task', err);
+          }
+        }
+      } finally {
+        if (this.active === run) {
+          this.active = null;
+          this._notifyIdle();
+        }
+      }
+    });
+  }
+
+  private _launchExecutor(
+    run: ActiveRun,
+    reportProgress: ReportProgress,
+    onStatus: (status: TaskStatus, detail?: string) => void,
+  ): void {
+    let pending: Promise<ExecutorOutcome> | ExecutorOutcome;
+    try {
+      pending = this.executor.run(run.task, { signal: run.controller.signal, reportProgress, onStatus });
+    } catch (err) {
+      pending = Promise.reject(err);
+    }
+    Promise.resolve(pending)
+      .then(
+        (outcome): Settle => ({ ok: true, outcome }),
+        (error): Settle => ({ ok: false, error }),
+      )
+      .then((settle) => {
+        try {
+          this._finishRun(run, settle);
+        } catch (err) {
+          this._log('error', 'delegation finish handler failed', err);
+          this._forceReleaseRun(run);
+        }
+      })
+      .catch((err) => {
+        this._log('error', 'delegation finish handler failed', err);
+        this._forceReleaseRun(run);
+      });
+  }
+
+  // -------------------------------------------------------------------------
+  // Progress reporting
+  // -------------------------------------------------------------------------
+
+  private _reportProgress(run: ActiveRun, text: string, options?: ProgressOptions): boolean | Promise<boolean> {
+    if (this.disposed) return false;
+    if (run.finalized || run.cancelRequested || this.active !== run) return false;
+    const task = run.task;
+    if (this.suppressed.has(task.delegationId)) return false;
+    if (isTerminalStatus(task.status)) return false;
+    if (this.serverTerminal.has(task.delegationId)) return false;
+    if (this.summaryDelivered.has(task.delegationId)) return false;
+    if (typeof text !== 'string') return false;
+    const clamped = clampAppend(this._scrub(text));
+    if (clamped.length === 0) return false; // empty content would be invalid_content
+
+    const now = this.now();
+    // P1: spoken-progress budget. `voice_report_progress` is model-paced and can
+    // fire far faster than a listener can follow; inside the window a spoken
+    // report is downgraded to a silent thinking append (still persisted,
+    // recorded in task.progress and delivered to MOSS). Interactive notices
+    // (priority:true) and final results (never routed through here) are exempt.
+    const wantsSpoken = options?.spoken === true;
+    const priority = options?.priority === true;
+    // H1: structured interactive notice = a priority spoken notice that carries
+    // its own requestId-level identity. Such a notice is deduped by its key
+    // ONLY, never by its rendered text: two different approval requests of the
+    // same run can render identical text (same tool, same/absent reason) and
+    // must each be spoken. Text dedupe below stays in force for ordinary
+    // progress (spoken or silent) and for keyless priority notices.
+    const noticeKey = priority && wantsSpoken && typeof options?.noticeKey === 'string' && options.noticeKey.length > 0
+      ? options.noticeKey
+      : undefined;
+    if (noticeKey === undefined && run.progressTexts.has(clamped)) return false; // same task, same text: dedupe
+    let spoken = wantsSpoken;
+    if (
+      wantsSpoken &&
+      !priority &&
+      this.minSpokenIntervalMs > 0 &&
+      run.lastSpokenProgressAt !== undefined &&
+      now - run.lastSpokenProgressAt < this.minSpokenIntervalMs
+    ) {
+      spoken = false;
+    }
+    // Structured interactive-notice dedupe (requestId level): a priority
+    // notice that is about to be emitted immediately as spoken commentary is
+    // recorded by its noticeKey. A repeated announcement of the same request
+    // (even with different wording) is dropped before it can touch the budget
+    // timestamp, the outbox or task.progress. Plain spoken reports that may be
+    // downgraded or held never consume a noticeKey.
+    if (noticeKey !== undefined && run.spokenNoticeKeys.has(noticeKey)) return false;
+    // Only an accepted report claims its text: a noticeKey duplicate that was
+    // dropped above must not block a later genuinely new report with that text.
+    run.progressTexts.add(clamped);
+    if (spoken) run.lastSpokenProgressAt = now;
+    // Bug2: hold non-priority spoken progress for a short window. The progress
+    // entry is recorded immediately, but the commentary frame is appended only
+    // if the run is still active when the window elapses. A newer spoken
+    // report replaces the pending one; the final result (or a priority
+    // notice / dispose / cancel / timeout) drops it, so "progress says the
+    // result, then final says it again" can no longer happen for the common
+    // progress-then-finish sequence.
+    if (spoken && !priority && this.spokenProgressHoldMs > 0) {
+      this._holdSpokenProgress(run, clamped, now);
+      return true;
+    }
+    // A priority interactive notice is never buffered: it is spoken
+    // immediately and supersedes any buffered progress that has not been sent.
+    if (priority) this._discardPendingSpoken(run);
+    const frame: OutboxFrame = {
+      id: `ob_${randomUUID()}`,
+      eventId: `evt_${randomUUID()}`,
+      delegationId: task.delegationId,
+      kind: spoken ? 'commentary' : 'thinking',
+      content: clamped,
+      status: 'in_progress',
+      createdAt: now,
+      tries: 1,
+    };
+    const tracked = this._track(frame);
+    // L1: claim the structured notice key synchronously (so a same-tick repeat
+    // is rejected) but only consume it for good once the frame is persisted
+    // (_persistAndSend / _persistAndSendNow marks noticeKeyCommitted; an
+    // append failure releases the claim).
+    if (noticeKey !== undefined) {
+      run.spokenNoticeKeys.add(noticeKey);
+      tracked.noticeKey = noticeKey;
+      tracked.noticeRun = run;
+    }
+    task.progress.push({ at: now, text: clamped, source: 'backend-tool' });
+    task.updatedAt = now;
+
+    const operation = this._enqueue(async () => {
+      if (this.persistenceClosed) return;
+      try {
+        await this.tasks.upsert(task);
+      } catch (err) {
+        this._log('warn', `tasks.upsert failed for progress of ${task.taskId}`, err);
+      }
+      await this._persistAndSend(tracked);
+    });
+    this._emit('task-updated', task);
+    if (noticeKey !== undefined) {
+      // L2: the notice must not be reported as "announced" merely because it
+      // was handed to the serialised persistence queue. Resolve with the real
+      // outcome: true only after outbox.append succeeded for this exact frame
+      // (noticeKeyCommitted is set right after the successful append), false
+      // when the append failed, the frame was parked or dropped before
+      // persistence, or the manager disposed/closed persistence first. On
+      // false the InteractionBridge keeps the record NOT announced, so the
+      // generic waiting_user hint (or the Host's replay) still speaks.
+      return operation.then(() => tracked.noticeKeyCommitted === true);
+    }
+    return true;
+  }
+
+  /**
+   * Bug2: record a spoken progress line now and schedule the commentary frame
+   * after the hold window. A newer spoken report replaces the buffered text
+   * (its timer is cleared); the previous text stays in `task.progress` only.
+   */
+  private _holdSpokenProgress(run: ActiveRun, text: string, now: number): void {
+    const task = run.task;
+    this._discardPendingSpoken(run);
+    task.progress.push({ at: now, text, source: 'backend-tool' });
+    task.updatedAt = now;
+    const pending: { text: string; timer: ReturnType<typeof setTimeout> } = {
+      text,
+      timer: undefined as unknown as ReturnType<typeof setTimeout>,
+    };
+    run.pendingSpoken = pending;
+    pending.timer = this._setUnrefTimer(() => {
+      if (run.pendingSpoken !== pending) return;
+      run.pendingSpoken = undefined;
+      this._flushHeldSpokenProgress(run, pending.text);
+    }, this.spokenProgressHoldMs);
+    this._enqueue(async () => {
+      if (this.persistenceClosed) return;
+      try {
+        await this.tasks.upsert(task);
+      } catch (err) {
+        this._log('warn', `tasks.upsert failed for held progress of ${task.taskId}`, err);
+      }
+    });
+    this._emit('task-updated', task);
+  }
+
+  /**
+   * Bug2: hold window elapsed. Only an active, non-finalized, non-cancelled run
+   * that is still allowed to speak emits the commentary in_progress frame;
+   * everything else (final already queued, cancelled, disposed, server
+   * terminal, target removed, summary delivered) drops it silently.
+   */
+  private _flushHeldSpokenProgress(run: ActiveRun, text: string): void {
+    if (this.disposed || run.finalized || run.cancelRequested || this.active !== run) return;
+    const task = run.task;
+    if (this.suppressed.has(task.delegationId)) return;
+    if (isTerminalStatus(task.status)) return;
+    if (this.serverTerminal.has(task.delegationId) || this.summaryDelivered.has(task.delegationId)) return;
+    const frame: OutboxFrame = {
+      id: `ob_${randomUUID()}`,
+      eventId: `evt_${randomUUID()}`,
+      delegationId: task.delegationId,
+      kind: 'commentary',
+      content: text,
+      status: 'in_progress',
+      createdAt: this.now(),
+      tries: 1,
+    };
+    const tracked = this._track(frame);
+    this._enqueue(async () => {
+      if (this.persistenceClosed) return;
+      await this._persistAndSend(tracked);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Executor-reported intermediate status (waiting_user / running)
+  // -------------------------------------------------------------------------
+
+  /**
+   * `onStatus` from the executor: persist an intermediate, non-terminal
+   * status (waiting_user / waiting_credential / running). It never touches
+   * the queue or the transport; terminal transitions remain owned by the
+   * executor's returned outcome. `queued`, terminal statuses and calls after
+   * settlement/cancellation/dispose are ignored.
+   */
+  private _onExecutorStatus(run: ActiveRun, status: TaskStatus, detail?: string): void {
+    if (this.disposed) return;
+    if (run.finalized || run.cancelRequested || this.active !== run) return;
+    if (status !== 'running' && status !== 'waiting_user' && status !== 'waiting_credential') return;
+    const task = run.task;
+    if (isTerminalStatus(task.status) || task.status === status) {
+      if (task.status === status && typeof detail === 'string' && detail.length > 0) {
+        this._log('debug', `task ${task.taskId} status ${status}: ${detail}`);
+      }
+      return;
+    }
+    const previous = task.status;
+    task.status = status;
+    task.updatedAt = this.now();
+    this._log(
+      'debug',
+      `task ${task.taskId} status ${previous} -> ${status}${typeof detail === 'string' && detail ? ` (${detail})` : ''}`,
+    );
+    this._enqueue(async () => {
+      if (this.persistenceClosed) return;
+      try {
+        await this.tasks.upsert(task);
+      } catch (err) {
+        this._log('warn', `tasks.upsert failed for status ${status} of ${task.taskId}`, err);
+      }
+    });
+    this._emit('task-updated', task);
+  }
+
+  // -------------------------------------------------------------------------
+  // Executor settlement -> terminal record + final frame
+  // -------------------------------------------------------------------------
+
+  private _finishRun(run: ActiveRun, settle: Settle): void {
+    if (run.finalized) return;
+    run.finalized = true;
+    this._clearRunTimers(run);
+    const task = run.task;
+    let released = false;
+    const releaseSlot = (): void => {
+      if (released) return;
+      released = true;
+      try {
+        if (this.active === run) {
+          this.active = null;
+          this._notifyIdle();
+        }
+      } catch (err) {
+        this._log('warn', 'releasing the active run slot failed', err);
+      }
+      try {
+        this._pump();
+      } catch (err) {
+        this._log('error', 'pumping the delegation queue failed', err);
+      }
+    };
+
+    try {
+      const signal = run.controller.signal;
+      let status: ExecutorFinalStatus;
+      let result: string | undefined;
+      let uncertainty: string | undefined;
+      let attributionWarning: string | undefined;
+      let attributionSources: string[] | undefined;
+      if (!settle.ok) {
+        if (signal.aborted) {
+          // Cancelled by MOSS (TASK_CANCELLED) or by dispose(): the executor
+          // rejected because its signal was aborted.
+          status = 'cancelled';
+        } else {
+          status = 'failed';
+          uncertainty = errorMessage(settle.error);
+        }
+      } else {
+        const outcome = settle.outcome;
+        if (isRecord(outcome) && EXECUTOR_STATUSES.has(outcome.status as ExecutorFinalStatus)) {
+          const valid = outcome as unknown as ExecutorOutcome;
+          status = valid.status;
+          if (typeof valid.result === 'string') result = valid.result;
+          if (typeof valid.uncertainty === 'string') uncertainty = valid.uncertainty;
+          if (typeof valid.attributionWarning === 'string') attributionWarning = valid.attributionWarning;
+          if (Array.isArray(valid.attributionSources)) {
+            attributionSources = valid.attributionSources
+              .filter((source): source is string => typeof source === 'string' && source.length > 0)
+              .slice(0, 64);
+          }
+        } else if (signal.aborted) {
+          status = 'cancelled';
+        } else {
+          status = 'failed';
+          uncertainty = '执行器返回了无效结果';
+        }
+      }
+
+      // Defense in depth: scrub the outcome text before it is recorded on the
+      // task (result / uncertainty) or reaches the final Outbox frame.
+      if (result !== undefined) result = this._scrub(result);
+      if (uncertainty !== undefined) uncertainty = this._scrub(uncertainty);
+      if (attributionWarning !== undefined) attributionWarning = this._scrub(attributionWarning);
+      if (attributionSources !== undefined) attributionSources = attributionSources.map((source) => this._scrub(source));
+      // Soft attribution warning: only a normally completed outcome may carry
+      // one. A warning on a failed/cancelled/ambiguous outcome is ignored.
+      const warning = status === 'completed' && typeof attributionWarning === 'string' && attributionWarning.trim().length > 0
+        ? attributionWarning.trim()
+        : undefined;
+
+      const now = this.now();
+      task.status = status;
+      task.updatedAt = now;
+      if (result !== undefined) task.result = result;
+      if (uncertainty !== undefined) task.uncertainty = uncertainty;
+      if (warning !== undefined) {
+        task.attributionWarning = warning;
+        if (attributionSources !== undefined && attributionSources.length > 0) task.attributionSources = attributionSources;
+      }
+      if (status === 'cancelled' && task.result === undefined) task.result = CANCELLED_FALLBACK_MESSAGE;
+
+      const finalContent = buildFinalContent(status, result, uncertainty, warning);
+      const frameStatus: 'completed' | 'failed' = status === 'completed' ? 'completed' : 'failed';
+
+      this._enqueue(async () => {
+        try {
+          // During dispose the terminal record is still persisted (the Host
+          // waits for it in drain()); after closePersistence() no further write happens.
+          if (!this.persistenceClosed) {
+            try {
+              await this.tasks.upsert(task);
+            } catch (err) {
+              this._log('warn', `tasks.upsert failed for terminal task ${task.taskId}`, err);
+            }
+          }
+          if (!this.disposed) {
+            try {
+              this._emit('task-updated', task);
+              this._emitFinalFrame(task.delegationId, finalContent, frameStatus);
+              // P0-3: the final frame is never produced for an abandoned session
+              // or a delegation the server already declared terminal (including
+              // unknown_delegation_id). Once the local task is terminal its
+              // result must still reach the summary path exactly once here —
+              // never earlier while the task is still running.
+              if (this.abandoned.has(task.delegationId) || this.serverTerminal.has(task.delegationId)) {
+                this._notifySummaryForDelegation(task.delegationId);
+              }
+            } catch (err) {
+              this._log('error', `finalising task ${task.taskId} failed`, err);
+            }
+          }
+        } finally {
+          releaseSlot();
+        }
+      });
+    } catch (err) {
+      // Low: a throw anywhere in the finish path must never leave `active`
+      // set (the single execution slot would be wedged forever).
+      this._log('error', `finishing task ${task.taskId} failed; releasing execution slot`, err);
+      try {
+        if (!isTerminalStatus(task.status)) {
+          task.status = 'failed';
+          task.updatedAt = Date.now();
+          task.uncertainty = '任务收尾处理异常';
+          delete task.attributionWarning;
+          delete task.attributionSources;
+          this._enqueue(async () => {
+            try {
+              if (!this.persistenceClosed) {
+                try {
+                  await this.tasks.upsert(task);
+                } catch (upsertErr) {
+                  this._log('warn', `tasks.upsert failed for terminal fallback of ${task.taskId}`, upsertErr);
+                }
+              }
+              if (!this.disposed) {
+                try {
+                  this._emit('task-updated', task);
+                } catch {
+                  /* listener errors are already contained by _emit */
+                }
+              }
+            } finally {
+              releaseSlot();
+            }
+          });
+        } else {
+          releaseSlot();
+        }
+      } catch {
+        releaseSlot();
+      }
+    }
+  }
+
+  private _notifyIdle(): void {
+    for (const waiter of this.idleWaiters.splice(0)) {
+      try {
+        waiter();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** Apply the injected Host scrubber (never throws; falls back to the raw text). */
+  private _scrub(text: string): string {
+    if (typeof text !== 'string') return '';
+    if (!this.scrubText) return text;
+    try {
+      const cleaned = this.scrubText(text);
+      return typeof cleaned === 'string' ? cleaned : text;
+    } catch {
+      return text;
+    }
+  }
+
+  /**
+   * Dispatch-receipt fix: enqueue the one-time spoken "任务已创建" receipt for
+   * a runnable TaskRecord. It is an independent path, NOT reportProgress:
+   *  - bypasses the spoken-progress hold buffer (a later spoken progress can
+   *    never replace it and a final result never drops it);
+   *  - does not touch run.lastSpokenProgressAt (the agent's next spoken
+   *    progress is not downgraded and the Timeline receipt fallback is not
+   *    silenced);
+   *  - is not `priority`, so it does not cancel a buffered spoken progress;
+   *  - is a regular Outbox frame (kind commentary, status in_progress) bound
+   *    to the task's delegationId: persisted before sending, removed on ack,
+   *    replayed with its original eventId on same-session reconnect, and
+   *    never regenerated after a process restart (once per taskId).
+   */
+  private _scheduleTaskCreatedReceipt(task: TaskRecord, initialStatus: { value: 'queued' | 'running' }): void {
+    if (!this.taskCreatedReceipt) return;
+    if (this.taskCreatedReceiptScheduled.has(task.taskId)) return;
+    this.taskCreatedReceiptScheduled.add(task.taskId);
+    this._enqueue(async () => {
+      if (this.disposed || this.persistenceClosed) return;
+      // Initial status captured synchronously right after _pump(): never
+      // re-derived from task.status here (it may already be terminal).
+      const content = clampAppend(this._scrub(buildTaskCreatedReceipt(task.targetTitle, initialStatus.value)));
+      if (content.length === 0) return;
+      const frame: OutboxFrame = {
+        id: `ob_${randomUUID()}`,
+        eventId: `evt_${randomUUID()}`,
+        delegationId: task.delegationId,
+        kind: 'commentary',
+        content,
+        status: 'in_progress',
+        createdAt: this.now(),
+        tries: 1,
+      };
+      const tracked = this._track(frame);
+      await this._persistAndSend(tracked);
+    });
+  }
+
+  /**
+   * Persist + send the single final commentary frame for a delegation. The
+   * frame is kept in the outbox for replay when the transport is down, and is
+   * still persisted (but never sent) for delegations of an abandoned session.
+   */
+  private _emitFinalFrame(
+    delegationId: DelegationId,
+    content: string,
+    status: 'completed' | 'failed',
+  ): void {
+    if (this.disposed) return;
+    if (this.suppressed.has(delegationId)) {
+      this._log('info', `delegation ${delegationId} belongs to a removed target; final frame not produced`);
+      return;
+    }
+    if (this.serverTerminal.has(delegationId)) {
+      this._log('info', `delegation ${delegationId} is terminal on the server; final frame not produced`);
+      return;
+    }
+    if (this.finalEmitted.has(delegationId)) {
+      this._log('warn', `final frame already emitted for delegation ${delegationId}`);
+      return;
+    }
+    if (this.finalPending.has(delegationId)) {
+      this._log('warn', `final frame already pending persistence for delegation ${delegationId}`);
+      return;
+    }
+    if (typeof content !== 'string') return;
+    const clamped = clampAppend(this._scrub(content));
+    if (clamped.length === 0) {
+      this._log('warn', `refusing to append empty final for delegation ${delegationId}`);
+      return;
+    }
+    // M7: finalEmitted is set ONLY after outbox.append succeeded (see
+    // _persistAndSendNow). finalPending reserves the single final slot while
+    // persistence is in flight so two terminal paths cannot race two finals.
+    const frame: OutboxFrame = {
+      id: `ob_${randomUUID()}`,
+      eventId: `evt_${randomUUID()}`,
+      delegationId,
+      kind: 'commentary',
+      content: clamped,
+      status,
+      createdAt: this.now(),
+      tries: 1,
+    };
+    const tracked = this._track(frame, true);
+    this.finalPending.add(delegationId);
+    this._enqueue(async () => {
+      await this._persistAndSend(tracked);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Outbox persistence + send primitives
+  // -------------------------------------------------------------------------
+
+  private _track(frame: OutboxFrame, isFinal = false): TrackedFrame {
+    const tracked: TrackedFrame = {
+      frame,
+      acked: false,
+      parked: false,
+      tooLongRetried: false,
+      inFlight: false,
+      timedOut: false,
+    };
+    if (isFinal) tracked.isFinal = true;
+    this.frames.set(frame.eventId, tracked);
+    return tracked;
+  }
+
+  private _adoptFrame(frame: OutboxFrame): TrackedFrame {
+    const isFinal = frame.kind === 'commentary' && (frame.status === 'completed' || frame.status === 'failed');
+    return this._track(frame, isFinal);
+  }
+
+  /** Outbox first, connection second. Always runs inside the serialised chain. */
+  private async _persistAndSend(tracked: TrackedFrame): Promise<void> {
+    try {
+      await this._persistAndSendNow(tracked);
+    } finally {
+      // The in-flight final reservation is cleared on every exit path; on
+      // success finalEmitted is set, on failure the tracked frame stays in
+      // memory with appendFailed=true for a later retry.
+      if (tracked.isFinal === true) this.finalPending.delete(tracked.frame.delegationId);
+      // L1: a structured notice key is consumed only when its frame was
+      // durably persisted. Append failure / early park leaves the claim
+      // unconsumed so a retry of the same requestId is not treated as a
+      // duplicate of a notice that never reached the Outbox.
+      if (tracked.noticeKey !== undefined && tracked.noticeKeyCommitted !== true) this._releaseNoticeKey(tracked);
+    }
+  }
+
+  /** L1: drop an unconsumed noticeKey claim (the notice was never persisted). */
+  private _releaseNoticeKey(tracked: TrackedFrame): void {
+    const key = tracked.noticeKey;
+    const run = tracked.noticeRun;
+    if (key === undefined || run === undefined) return;
+    run.spokenNoticeKeys.delete(key);
+    tracked.noticeKey = undefined;
+    tracked.noticeRun = undefined;
+  }
+
+  private async _persistAndSendNow(tracked: TrackedFrame): Promise<void> {
+    const frame = tracked.frame;
+    if (tracked.acked || tracked.parked) return;
+    const delegationId = frame.delegationId;
+    if (this.disposed || this.persistenceClosed) return; // no writes/sends after dispose
+    if (this.suppressed.has(delegationId)) {
+      // Target was removed from the whitelist: never send (or keep) its frames.
+      tracked.parked = true;
+      this.frames.delete(frame.eventId);
+      return;
+    }
+    if (this.serverTerminal.has(delegationId)) {
+      tracked.parked = true;
+      this.frames.delete(frame.eventId);
+      return;
+    }
+    if (this.summaryDelivered.has(delegationId)) {
+      // Bug3: the result was already delivered as a summary receipt; a late
+      // progress/final frame must never be persisted or sent again.
+      tracked.parked = true;
+      this.frames.delete(frame.eventId);
+      return;
+    }
+    if (typeof frame.content !== 'string' || frame.content.length === 0) {
+      // Never append empty content (server answers invalid_content).
+      tracked.parked = true;
+      this.frames.delete(frame.eventId);
+      return;
+    }
+    const isFinal = tracked.isFinal === true;
+    const maxAttempts = isFinal ? Math.max(1, this.finalAppendMaxAttempts) : 1;
+    let persisted = false;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (tracked.acked || tracked.parked) break;
+      try {
+        await this.outbox.append(frame);
+        persisted = true;
+        break;
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxAttempts) {
+          this._log(
+            'warn',
+            `outbox.append failed for ${frame.eventId} (attempt ${attempt}/${maxAttempts}); retrying`,
+            err,
+          );
+        }
+      }
+    }
+    if (!persisted) {
+      if (tracked.acked || tracked.parked) return;
+      if (isFinal) {
+        if (this.disposed || this.persistenceClosed) return;
+        // M7: never lose the final result. Keep tracked (appendFailed) so a
+        // later reconnect retries persistence, and hand the result to the
+        // summary path right away (the terminal TaskRecord already holds it).
+        tracked.appendFailed = true;
+        this._log(
+          'error',
+          `outbox.append failed for final frame ${frame.eventId} after ${maxAttempts} attempt(s); keeping tracked for retry and handing to needs-summary`,
+          lastError,
+        );
+        this._notifySummaryForDelegation(delegationId);
+        return;
+      }
+      this._log('error', `outbox.append failed for ${frame.eventId}; frame will not be sent`, lastError);
+      tracked.parked = true;
+      this.frames.delete(frame.eventId);
+      return;
+    }
+    tracked.appendFailed = false;
+    // L1: the notice is now durably persisted: its structured key stays
+    // consumed for this run even if the transport send is deferred/replayed.
+    if (tracked.noticeKey !== undefined) tracked.noticeKeyCommitted = true;
+    // M7: only a durably persisted final closes the final slot.
+    if (isFinal) this.finalEmitted.add(delegationId);
+    if (tracked.acked || tracked.parked) return;
+    if (this.disposed || this.persistenceClosed) return; // persisted; the next call/summary will pick it up
+    if (this.summaryDelivered.has(delegationId)) {
+      // Bug3: delivery retired this delegation while the frame was being persisted.
+      tracked.parked = true;
+      this.frames.delete(frame.eventId);
+      try {
+        await this.outbox.removeFrame(frame.id);
+      } catch (err) {
+        this._log('warn', `outbox.removeFrame failed for retired delegation frame ${frame.id}`, err);
+      }
+      return;
+    }
+    if (this.serverTerminal.has(delegationId)) {
+      tracked.parked = true;
+      this.frames.delete(frame.eventId);
+      try {
+        await this.outbox.removeFrame(frame.id);
+      } catch (err) {
+        this._log('warn', `outbox.removeFrame failed for ${frame.id}`, err);
+      }
+      return;
+    }
+    if (this.abandoned.has(delegationId)) {
+      // Old MOSS session: never send old-delegation frames to the new session.
+      // The frame stays persisted in the outbox as an undelivered receipt.
+      this._notifySummaryForDelegation(delegationId);
+      return;
+    }
+    if (!this._isDelegationTargetAllowed(delegationId)) {
+      // Live whitelist gate: the target was removed, keep the frame persisted
+      // but never send it while the target stays out of scope.
+      this._log('debug', `outbox send held: target of delegation ${delegationId} is no longer whitelisted`);
+      return;
+    }
+    // Replay barrier (wait for releaseReplay() after configure) or a pending
+    // session boundary (apply boundary before sending anything).
+    if (this.holdReplay || this.boundaryPending) return;
+    await this._sendTracked(tracked);
+  }
+
+  private async _sendTracked(tracked: TrackedFrame): Promise<void> {
+    const frame = tracked.frame;
+    if (tracked.acked || tracked.parked || this.disposed || this.persistenceClosed) return;
+    if (this.serverTerminal.has(frame.delegationId) || this.abandoned.has(frame.delegationId)) return;
+    if (this.summaryDelivered.has(frame.delegationId)) return;
+    if (this.suppressed.has(frame.delegationId)) return;
+    if (this.holdReplay || this.boundaryPending) return;
+    if (!this._isDelegationTargetAllowed(frame.delegationId)) return;
+    if (typeof frame.content !== 'string' || frame.content.length === 0) return;
+    tracked.inFlight = true;
+    tracked.timedOut = false;
+    try {
+      const request: AppendRequest = {
+        kind: frame.kind,
+        delegationId: frame.delegationId,
+        eventId: frame.eventId,
+        content: frame.content,
+        status: frame.status,
+      };
+      await this.connection.sendAppend(request);
+    } catch (err) {
+      tracked.inFlight = false;
+      this._log(
+        'warn',
+        `connection.sendAppend failed for ${frame.eventId}; frame kept in outbox for replay`,
+        err,
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Ack / reject / timeout
+  // -------------------------------------------------------------------------
+
+  /**
+   * H14: locate the tracked frame for an ack. Besides the current event id, an
+   * ack for an event id superseded by a content_too_long retry still applies
+   * to the replacement frame (old ack wins; it is never cleared back).
+   */
+  private _findTrackedForAck(eventId: EventId): TrackedFrame | undefined {
+    const direct = this.frames.get(eventId);
+    if (direct) return direct;
+    for (const tracked of this.frames.values()) {
+      if (tracked.previousEventIds?.has(eventId)) return tracked;
+    }
+    return undefined;
+  }
+
+  private _onAppendAcked(payload: unknown): void {
+    const eventId = extractEventId(payload);
+    if (eventId.length === 0) return;
+    const tracked = this._findTrackedForAck(eventId);
+    if (tracked) {
+      if (tracked.acked) return;
+      tracked.acked = true;
+      tracked.inFlight = false;
+    }
+    // Even for an untracked event id (e.g. a frame left by an earlier process)
+    // the ack must delete the persisted frame.
+    this._enqueue(async () => {
+      try {
+        await this.outbox.ackByEventId(eventId);
+      } catch (err) {
+        this._log('warn', `outbox.ackByEventId failed for ${eventId}`, err);
+      }
+      const current = this._findTrackedForAck(eventId);
+      if (current) {
+        current.parked = true;
+        if (this.frames.get(current.frame.eventId) === current) this.frames.delete(current.frame.eventId);
+        for (const previous of current.previousEventIds ?? []) {
+          if (this.frames.get(previous) === current) this.frames.delete(previous);
+        }
+        if (current.frame.eventId !== eventId) {
+          // A late ack for a superseded event: ackByEventId(oldEventId) cannot
+          // match the replacement frame (new eventId, same frame id), so
+          // remove the replacement explicitly.
+          try {
+            await this.outbox.removeFrame(current.frame.id);
+          } catch (err) {
+            this._log('warn', `outbox.removeFrame failed for acked replacement ${current.frame.id}`, err);
+          }
+        }
+      }
+      const direct = this.frames.get(eventId);
+      if (direct) {
+        direct.parked = true;
+        this.frames.delete(eventId);
+      }
+    });
+  }
+
+  private _onAppendRejected(payload: unknown): void {
+    const eventId = extractEventId(payload);
+    if (eventId.length === 0) return;
+    const code = extractCode(payload) || 'unknown';
+    this._enqueue(async () => {
+      await this._opRejected(eventId, code);
+    });
+  }
+
+  private async _opRejected(eventId: EventId, code: string): Promise<void> {
+    if (this.disposed) return;
+    let tracked = this.frames.get(eventId);
+    if (!tracked) {
+      // A frame persisted by an earlier process: look it up in the outbox.
+      let pending: readonly OutboxFrame[] = [];
+      try {
+        pending = (await this.outbox.pendingAll()) ?? [];
+      } catch (err) {
+        this._log('warn', 'outbox.pendingAll failed while resolving append-rejected', err);
+        return;
+      }
+      const frame = pending.find((entry) => entry.eventId === eventId && !isExpiredFrame(entry));
+      if (!frame) return;
+      tracked = this._adoptFrame(frame);
+    }
+    if (tracked.acked || tracked.parked) return;
+    tracked.inFlight = false;
+    const delegationId = tracked.frame.delegationId;
+
+    // P0-2: `unknown_delegation_id` (the delegation is unknown/expired on the
+    // server) is just as terminal as `delegation_terminal`: stop sending to it,
+    // drop its pending frames and let the local task's result reach summary.
+    if (code === 'delegation_terminal' || code === 'unknown_delegation_id') {
+      await this._opDelegationTerminal(delegationId, code);
+      return;
+    }
+    if (code === 'content_too_long') {
+      await this._opRetryTooLong(tracked);
+      return;
+    }
+    // Any other rejection: keep the frame persisted and wait for a reconnect.
+    this._log('warn', `append rejected for ${eventId} (${code}); frame kept in outbox for reconnect`);
+  }
+
+  private async _opRetryTooLong(tracked: TrackedFrame): Promise<void> {
+    const old = tracked.frame;
+    const oldEventId = old.eventId;
+    if (tracked.acked || tracked.parked) return;
+
+    if (tracked.tooLongRetried) {
+      this._log(
+        'warn',
+        `content_too_long again for ${oldEventId} after one truncation retry; dropping frame ${old.id}`,
+      );
+      const wasFinal = tracked.isFinal === true;
+      tracked.parked = true;
+      if (this.frames.get(oldEventId) === tracked) this.frames.delete(oldEventId);
+      for (const previous of tracked.previousEventIds ?? []) {
+        if (this.frames.get(previous) === tracked) this.frames.delete(previous);
+      }
+      try {
+        await this.outbox.removeFrame(old.id);
+      } catch (err) {
+        this._log('warn', `outbox.removeFrame failed for ${old.id}`, err);
+      }
+      if (wasFinal) this._notifySummaryForDelegation(old.delegationId);
+      return;
+    }
+
+    const shorter = truncateForTooLong(old.content);
+    if (shorter.length === 0) {
+      this._log('warn', `content_too_long on unsplittable content for ${oldEventId}; dropping frame ${old.id}`);
+      const wasFinal = tracked.isFinal === true;
+      tracked.parked = true;
+      if (this.frames.get(oldEventId) === tracked) this.frames.delete(oldEventId);
+      try {
+        await this.outbox.removeFrame(old.id);
+      } catch (err) {
+        this._log('warn', `outbox.removeFrame failed for ${old.id}`, err);
+      }
+      if (wasFinal) this._notifySummaryForDelegation(old.delegationId);
+      return;
+    }
+
+    // Same frame id (outbox.append upserts by id) + a fresh event id for the
+    // truncated retry, so a duplicate rejection of the old event id can never
+    // be mistaken for a rejection of the retry.
+    const replacement: OutboxFrame = {
+      id: old.id,
+      eventId: `evt_${randomUUID()}`,
+      delegationId: old.delegationId,
+      kind: old.kind,
+      content: shorter,
+      status: old.status,
+      createdAt: old.createdAt,
+      tries: (Number.isFinite(old.tries) ? old.tries : 1) + 1,
+    };
+    try {
+      // Persist the truncated retry BEFORE sending it.
+      await this.outbox.append(replacement);
+    } catch (err) {
+      if (tracked.acked || tracked.parked) {
+        // H14: an ack arrived while the append was yielding. Never revive the
+        // frame; make sure no replacement row is left behind.
+        tracked.parked = true;
+        if (this.frames.get(oldEventId) === tracked) this.frames.delete(oldEventId);
+        this.frames.delete(replacement.eventId);
+        try {
+          await this.outbox.removeFrame(replacement.id);
+        } catch (removeErr) {
+          this._log('warn', `outbox.removeFrame failed for acked retry ${replacement.id}`, removeErr);
+        }
+        return;
+      }
+      this._log('warn', `failed to persist truncated retry for ${oldEventId}; keeping original frame`, err);
+      return;
+    }
+
+    // H14: the old ack can arrive while outbox.append is yielding. Once
+    // tracked.acked is set it is NEVER reset: discard the just-persisted
+    // replacement (same frame id, new event id) and do not send it.
+    if (tracked.acked || tracked.parked) {
+      tracked.parked = true;
+      if (this.frames.get(oldEventId) === tracked) this.frames.delete(oldEventId);
+      this.frames.delete(replacement.eventId);
+      try {
+        await this.outbox.removeFrame(replacement.id);
+      } catch (removeErr) {
+        this._log('warn', `outbox.removeFrame failed for acked retry ${replacement.id}`, removeErr);
+      }
+      this._log('info', `ack arrived for ${oldEventId} while persisting its truncated retry; replacement discarded`);
+      return;
+    }
+    if (this.frames.get(oldEventId) === tracked) this.frames.delete(oldEventId);
+    tracked.frame = replacement;
+    tracked.tooLongRetried = true;
+    // Keep previousEventIds so a LATE ack of the superseded event still
+    // clears the replacement frame (old ack always wins).
+    if (!tracked.previousEventIds) tracked.previousEventIds = new Set<EventId>();
+    tracked.previousEventIds.add(oldEventId);
+    tracked.inFlight = false;
+    tracked.timedOut = false;
+    this.frames.set(replacement.eventId, tracked);
+
+    if (this.disposed || tracked.parked || tracked.acked) return;
+    if (this.abandoned.has(replacement.delegationId) || this.serverTerminal.has(replacement.delegationId) || this.suppressed.has(replacement.delegationId)) {
+      return;
+    }
+    await this._sendTracked(tracked);
+  }
+
+  /**
+   * `delegation_terminal` / `unknown_delegation_id`: the server ended this
+   * delegation (or no longer knows it). Mark it transport-terminal, drop every
+   * pending frame of the delegation and never send to it again. A locally
+   * running executor is NOT aborted (its outcome is still recorded in tasks
+   * locally); late progress frames are dropped.
+   *
+   * P0-3: once the local task is terminal, or its final frame was already
+   * emitted / is pending, the result can no longer be delivered as a final
+   * append, so it is handed to the summary path. While the task is still
+   * running nothing is notified here: `_finishRun` notifies when it settles.
+   */
+  private async _opDelegationTerminal(delegationId: DelegationId, code: string = 'delegation_terminal'): Promise<void> {
+    this.serverTerminal.add(delegationId);
+    for (const [eventId, tracked] of [...this.frames]) {
+      if (tracked.frame.delegationId === delegationId) {
+        tracked.parked = true;
+        this.frames.delete(eventId);
+      }
+    }
+    let pending: readonly OutboxFrame[] = [];
+    try {
+      pending = (await this.outbox.pendingForDelegation(delegationId)) ?? [];
+    } catch (err) {
+      this._log('warn', `outbox.pendingForDelegation failed for ${delegationId}`, err);
+    }
+    for (const frame of pending) {
+      const tracked = this.frames.get(frame.eventId);
+      if (tracked) {
+        tracked.parked = true;
+        this.frames.delete(frame.eventId);
+      }
+      try {
+        await this.outbox.removeFrame(frame.id);
+      } catch (err) {
+        this._log('warn', `outbox.removeFrame failed for ${frame.id}`, err);
+        break;
+      }
+    }
+    const taskId = this.taskIdByDelegation.get(delegationId);
+    const task = taskId !== undefined ? this.tasksById.get(taskId) : undefined;
+    const localTerminal = task !== undefined && isTerminalStatus(task.status);
+    const summaryWanted = localTerminal || this.finalEmitted.has(delegationId) || this.finalPending.has(delegationId);
+    this._log('info', `delegation ${delegationId} reported terminal (${code}); no further frames will be sent`);
+    if (summaryWanted) this._notifySummaryForDelegation(delegationId);
+  }
+
+  private _onAppendTimeout(payload: unknown): void {
+    const eventId = extractEventId(payload);
+    if (eventId.length === 0) return;
+    this._enqueue(async () => {
+      const tracked = this.frames.get(eventId);
+      if (!tracked || tracked.acked || tracked.parked) return;
+      tracked.inFlight = false;
+      tracked.timedOut = true;
+      // Degrade gracefully: keep the frame persisted for the next reconnect.
+      this._log('warn', `append ack timed out for ${eventId}; frame kept in outbox for replay`);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Reconnect / session boundary
+  // -------------------------------------------------------------------------
+
+  private _onReconnected(payload: unknown): void {
+    const sameSession =
+      isRecord(payload) && (payload.sameSession === true || payload.same_session === true);
+    if (sameSession) {
+      // Compatibility path for connections that report only 'reconnected'
+      // (no paired 'attached'): the socket that carried any inFlight frame is
+      // gone, so clear the flag and make those frames replayable below. Any
+      // frame sent by its own path after this point sets inFlight again and is
+      // skipped by _resendPending().
+      for (const tracked of this.frames.values()) tracked.inFlight = false;
+      this._enqueue(async () => {
+        await this._resendPending();
+      });
+    } else {
+      // A new MOSS session (server assigned another id): never replay old frames.
+      this._onSessionBoundary(payload);
+    }
+  }
+
+  /**
+   * The old MOSS session is gone. Every delegation known so far becomes
+   * "abandoned": its frames are never (re)sent; pending receipts stay in the
+   * outbox and the affected tasks are reported through `needs-summary`.
+   */
+  private _onSessionBoundary(_payload: unknown): void {
+    this.holdReplay = false;
+    this.boundaryPending = false;
+    for (const delegationId of this.knownDelegations) this.abandoned.add(delegationId);
+    this._enqueue(async () => {
+      await this._opSummaryForBoundary();
+    });
+  }
+
+  private async _opSummaryForBoundary(): Promise<void> {
+    let pending: readonly OutboxFrame[] = [];
+    try {
+      pending = (await this.outbox.pendingAll()) ?? [];
+    } catch (err) {
+      this._log('warn', 'outbox.pendingAll failed during session boundary', err);
+    }
+    for (const frame of pending) this.abandoned.add(frame.delegationId);
+
+    let stored: readonly TaskRecord[] = [];
+    try {
+      stored = (await this.tasks.list()) ?? [];
+    } catch (err) {
+      this._log('warn', 'tasks.list failed during session boundary', err);
+    }
+    const byDelegation = new Map<DelegationId, TaskRecord>();
+    for (const task of stored) {
+      if (isTombstoneTask(task)) continue; // tombstones are dedupe markers, never summarized
+      byDelegation.set(task.delegationId, task);
+    }
+    // Live records win over persisted snapshots.
+    for (const task of this.tasksById.values()) byDelegation.set(task.delegationId, task);
+
+    const ids = new Set<TaskId>();
+    for (const frame of pending) {
+      if (this.abandoned.has(frame.delegationId) && !this.suppressed.has(frame.delegationId) && !this.summaryDelivered.has(frame.delegationId)) {
+        const task = byDelegation.get(frame.delegationId);
+        if (task) ids.add(task.taskId);
+      }
+    }
+    for (const task of byDelegation.values()) {
+      if (this.suppressed.has(task.delegationId)) continue;
+      if (this.summaryDelivered.has(task.delegationId)) continue;
+      if (this.abandoned.has(task.delegationId) && !isTerminalStatus(task.status)) ids.add(task.taskId);
+    }
+    this._notifySummary(ids);
+  }
+
+  /** Replay every unacked, unexpired frame in createdAt order with its original eventId. */
+  private async _resendPending(): Promise<void> {
+    if (this.disposed || this.holdReplay || this.persistenceClosed || this.boundaryPending) return;
+    let pending: readonly OutboxFrame[] = [];
+    try {
+      pending = (await this.outbox.pendingAll()) ?? [];
+    } catch (err) {
+      this._log('warn', 'outbox.pendingAll failed on reconnect; nothing replayed', err);
+      return;
+    }
+    const ordered = pending
+      .filter((frame) => !isExpiredFrame(frame) && typeof frame.content === 'string' && frame.content.length > 0)
+      .slice()
+      .sort((a, b) => a.createdAt - b.createdAt);
+
+    for (const frame of ordered) {
+      if (this.disposed || this.holdReplay || this.boundaryPending) return;
+      if (this.abandoned.has(frame.delegationId) || this.serverTerminal.has(frame.delegationId) || this.suppressed.has(frame.delegationId)) continue;
+      // Bug3: already delivered through the summary tool (this lifetime or a
+      // restored deliveredAt): never replay — checked BEFORE the tries limit so
+      // an exhausted old frame can never trigger needs-summary again.
+      if (this.summaryDelivered.has(frame.delegationId)) continue;
+      if (!this._isDelegationTargetAllowed(frame.delegationId)) continue;
+      // Low: bounded replay attempts. A frame that already used up its tries
+      // is never replayed again; its result is handed to the summary path.
+      const priorTries = Number.isFinite(frame.tries) ? frame.tries : 0;
+      if (priorTries >= this.maxFrameTries) {
+        const taskId = this.taskIdByDelegation.get(frame.delegationId);
+        this._log(
+          'warn',
+          `outbox frame ${frame.eventId} reached the replay limit (${priorTries}/${this.maxFrameTries}); not replaying`,
+        );
+        if (taskId === undefined) continue; // nothing to summarize: keep the receipt persisted, never resend
+        const known = this.frames.get(frame.eventId);
+        if (known) {
+          known.parked = true;
+          this.frames.delete(frame.eventId);
+        }
+        try {
+          await this.outbox.removeFrame(frame.id);
+        } catch (err) {
+          this._log('warn', `outbox.removeFrame failed for tries-exhausted frame ${frame.id}`, err);
+        }
+        this._notifySummaryForDelegation(frame.delegationId);
+        continue;
+      }
+      let tracked = this.frames.get(frame.eventId);
+      if (!tracked) tracked = this._adoptFrame(frame);
+      else {
+        // Already sent by its own _persistAndSendNow() path after the barrier
+        // was released and still waiting for its ack: resending the same
+        // event_id here would duplicate the frame (tries 1→2). Frames from
+        // the previous socket had inFlight cleared on attach and are replayed.
+        if (tracked.inFlight) continue;
+        tracked.frame = frame;
+      }
+      if (tracked.acked || tracked.parked) continue;
+
+      const retried: OutboxFrame = { ...frame, tries: (Number.isFinite(frame.tries) ? frame.tries : 0) + 1 };
+      try {
+        // Persist the incremented tries before sending (same frame id -> upsert).
+        await this.outbox.append(retried);
+      } catch (err) {
+        this._log('warn', `failed to persist retry count for ${frame.eventId}; skipping replay`, err);
+        continue;
+      }
+      tracked.frame = retried;
+      if (tracked.acked || tracked.parked) continue; // ack arrived while persisting; ack op deletes it
+      if (this.disposed || this.holdReplay || this.boundaryPending) return;
+      if (this.abandoned.has(retried.delegationId) || this.serverTerminal.has(retried.delegationId) || this.suppressed.has(retried.delegationId)) continue;
+      if (!this._isDelegationTargetAllowed(retried.delegationId)) continue;
+      await this._sendTracked(tracked);
+    }
+    // M7: retry finals whose outbox.append failed earlier (they are tracked in
+    // memory with appendFailed=true and were never persisted/replayed above).
+    for (const tracked of [...this.frames.values()]) {
+      if (this.disposed || this.holdReplay || this.persistenceClosed || this.boundaryPending) return;
+      if (tracked.isFinal !== true || tracked.appendFailed !== true || tracked.acked || tracked.parked) continue;
+      if (this.summaryDelivered.has(tracked.frame.delegationId)) continue;
+      await this._persistAndSend(tracked);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Cancellation
+  // -------------------------------------------------------------------------
+
+  private _onDelegationCancelled(payload: unknown): void {
+    const info = extractCancelled(payload);
+    if (!info) {
+      this._log('warn', 'ignoring delegation-cancelled without a delegation id', payload);
+      return;
+    }
+    const { delegationId, reason } = info;
+    const taskId = this.taskIdByDelegation.get(delegationId);
+    const task = taskId !== undefined ? this.tasksById.get(taskId) : undefined;
+    if (!task) {
+      // Possibly a record persisted by an earlier process: settle it locally.
+      this._enqueue(async () => {
+        await this._opCancelStoredUnknown(delegationId);
+      });
+      return;
+    }
+    if (isTerminalStatus(task.status)) {
+      this._log('debug', `ignoring cancellation for terminal task ${task.taskId}`);
+      return;
+    }
+    if (this.active !== null && this.active.task === task) {
+      const run = this.active;
+      run.cancelRequested = true;
+      run.cancelReason = reason;
+      this._discardPendingSpoken(run);
+      if (!run.controller.signal.aborted) {
+        run.controller.abort(createTaskCancelledError(reason));
+        this._armCancelGrace(run);
+      }
+      this._log('info', `cancelled running task ${task.taskId} (${reason || 'no reason'})`);
+      return; // terminal state + final frame are produced when the executor settles
+    }
+    const queuedIndex = this.queue.indexOf(task.taskId);
+    if (queuedIndex >= 0) {
+      this.queue.splice(queuedIndex, 1);
+      this._settleCancelledWithoutRun(task, reason);
+      return;
+    }
+    // Non-terminal but not currently running or queued (defensive): settle locally.
+    this._settleCancelledWithoutRun(task, reason);
+  }
+
+  /** A task that never (or no longer) runs: mark cancelled locally + best-effort final cancelled frame. */
+  private _settleCancelledWithoutRun(task: TaskRecord, reason: string): void {
+    const now = this.now();
+    task.status = 'cancelled';
+    task.updatedAt = now;
+    task.result = CANCELLED_FALLBACK_MESSAGE;
+    this._enqueue(async () => {
+      try {
+        await this.tasks.upsert(task);
+      } catch (err) {
+        this._log('warn', `tasks.upsert failed for cancelled task ${task.taskId}`, err);
+      }
+    });
+    this._emit('task-updated', task);
+    this._log('info', `cancelled queued task ${task.taskId} (${reason || 'no reason'})`);
+    // Best effort: the delegation may already be terminal on the server, in
+    // which case the rejection removes this frame and is recorded locally.
+    this._emitFinalFrame(task.delegationId, CANCELLED_FALLBACK_MESSAGE, 'failed');
+    // No-op while another task is running; keeps the queue moving defensively
+    // if the cancelled task was the only thing between the queue and an idle slot.
+    this._pump();
+  }
+
+  private async _opCancelStoredUnknown(delegationId: DelegationId): Promise<void> {
+    if (this.disposed) return;
+    let stored: readonly TaskRecord[] = [];
+    try {
+      stored = (await this.tasks.list()) ?? [];
+    } catch (err) {
+      this._log('warn', 'tasks.list failed while settling a cancellation', err);
+      return;
+    }
+    const task = stored.find((entry) => entry.delegationId === delegationId);
+    if (!task || isTerminalStatus(task.status)) return;
+    task.status = 'cancelled';
+    task.updatedAt = this.now();
+    task.result = CANCELLED_FALLBACK_MESSAGE;
+    try {
+      await this.tasks.upsert(task);
+    } catch (err) {
+      this._log('warn', `tasks.upsert failed for stored cancelled task ${task.taskId}`, err);
+    }
+    this._emit('task-updated', task);
+  }
+
+  // -------------------------------------------------------------------------
+  // Internal helpers
+  // -------------------------------------------------------------------------
+
+  /** Append an operation to the serialised chain. Errors are logged, never propagated. */
+  private _enqueue(op: () => Promise<void> | void): Promise<void> {
+    const run = async (): Promise<void> => {
+      try {
+        await op();
+      } catch (err) {
+        this._log('warn', 'delegation manager background operation failed', err);
+      }
+    };
+    this.chain = this.chain.then(run, run);
+    return this.chain;
+  }
+
+  private _emit<E extends keyof ManagerEventMap>(event: E, payload: ManagerEventMap[E]): void {
+    const set = this.listeners.get(event as string);
+    if (!set || set.size === 0) return;
+    for (const handler of [...set]) {
+      try {
+        (handler as (value: ManagerEventMap[E]) => void)(payload);
+      } catch (err) {
+        this._log('warn', `listener for ${String(event)} threw`, err);
+      }
+    }
+  }
+
+  private _notifySummary(taskIds: Iterable<TaskId>): void {
+    const fresh: TaskId[] = [];
+    for (const taskId of taskIds) {
+      if (this.summaryNotified.has(taskId)) continue;
+      const task = this.tasksById.get(taskId);
+      if (task && this.summaryDelivered.has(task.delegationId)) {
+        // Bug3: already delivered (this lifetime or restored from deliveredAt).
+        this.summaryNotified.add(taskId);
+        continue;
+      }
+      this.summaryNotified.add(taskId);
+      fresh.push(taskId);
+    }
+    if (fresh.length > 0) this._emit('needs-summary', { taskIds: fresh });
+  }
+
+  private _notifySummaryForDelegation(delegationId: DelegationId): void {
+    const taskId = this.taskIdByDelegation.get(delegationId);
+    if (taskId !== undefined) this._notifySummary([taskId]);
+  }
+
+  /**
+   * Low: raw payloads, status details and error objects can echo secrets
+   * (credential refs, objective text, configure errors). With a Host scrubber
+   * wired in, every string/Error/object argument is scrubbed BEFORE it reaches
+   * the logger; nested object/array string fields are scrubbed recursively.
+   */
+  private _scrubLogArg(value: unknown, depth = 0, seen = new Set<object>()): unknown {
+    if (!this.scrubText) return value;
+    if (typeof value === 'string') return this._scrub(value);
+    if (value instanceof Error) {
+      const safe = new Error(this._scrub(value.message || value.name || 'Error'));
+      safe.name = value.name;
+      return safe;
+    }
+    if (typeof value === 'object' && value !== null) {
+      if (depth >= 5) {
+        try {
+          return this._scrub(String(value));
+        } catch {
+          return '[unserializable log argument]';
+        }
+      }
+      try {
+        if (seen.has(value)) return '[circular]';
+        seen.add(value);
+        if (Array.isArray(value)) {
+          return value.map((item) => this._scrubLogArg(item, depth + 1, seen));
+        }
+        const out: Record<string, unknown> = {};
+        for (const [key, nested] of Object.entries(value)) {
+          out[key] = this._scrubLogArg(nested, depth + 1, seen);
+        }
+        return out;
+      } catch {
+        try {
+          return this._scrub(String(value));
+        } catch {
+          return '[unserializable log argument]';
+        }
+      }
+    }
+    return value;
+  }
+
+  private _log(level: 'debug' | 'info' | 'warn' | 'error', ...args: unknown[]): void {
+    const logger = this.logger;
+    if (!logger) return;
+    const fn = logger[level];
+    if (typeof fn !== 'function') return;
+    try {
+      fn.apply(logger, args.map((arg) => this._scrubLogArg(arg)));
+    } catch {
+      /* a broken logger must never break the state machine */
+    }
+  }
+}

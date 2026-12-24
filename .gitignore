@@ -1,0 +1,30 @@
+node_modules/
+.env
+.env.*
+dist/
+*.log
+.DS_Store
+.calls/
+android/.gradle/
+android/**/build/
+android/local.properties
+.npm-cache/
+test/out/
+scripts/probe/out/
+out/
+# 编辑器 / 系统
+.idea/
+*.iml
+.vscode/
+Thumbs.db
+# 构建与测试产物
+coverage/
+*.tsbuildinfo
+*.apk
+*.aab
+# 签名材料（根目录兜底）
+*.jks
+*.keystore
+keystore.properties
+# 杂项错误输出
+*.err

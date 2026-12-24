@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MOSS Concertante</string>
+    <!-- Clipboard fallback of the pairing screen: accepts the pairing payload or a bare token. -->
+    <string name="pairing_paste_token">Paste access token</string>
+    <!-- Portrait QR scanner (ui/PortraitCaptureActivity): top bar and prompt. -->
+    <string name="pairing_scan_title">Scan to pair</string>
+    <string name="pairing_scan_back">Back</string>
+    <string name="pairing_scan_cancel">Cancel</string>
+    <string name="pairing_scan_prompt">Point the camera at the pairing QR code on the Host settings page</string>
+    <!-- Microphone device picker (ui/MicSelector): connection settings + live call switching. -->
+    <string name="mic_title">Microphone</string>
+    <string name="mic_auto">Auto (follow the system input)</string>
+    <string name="mic_actual_prefix">In use</string>
+    <string name="mic_actual_unknown">—</string>
+    <string name="mic_saved_unavailable">Saved microphone (currently unavailable)</string>
+    <string name="mic_switch_hint">Auto prefers Bluetooth headset → wired headset → USB → built-in mic. Switching takes effect immediately during a call (capture is rebuilt; uplink seq stays continuous).</string>
+    <string name="mic_bluetooth_permission_missing">Nearby devices permission (BLUETOOTH_CONNECT) is not granted: Bluetooth headsets cannot be selected; only built-in / wired / USB microphones are available.</string>
+    <string name="mic_grant_bluetooth">Allow Bluetooth access</string>
+    <!-- Uplink source visibility (fix-mute-ux): always visible on the call screen. -->
+    <string name="uplink_label">Uplink source</string>
+    <string name="uplink_role_local">Uplinking: this phone\'s microphone</string>
+    <string name="uplink_role_other">Uplinking: another device (this phone\'s microphone is not uploading)</string>
+    <string name="uplink_role_none">No device is uploading right now</string>
+    <string name="uplink_role_unknown">The Host does not report the uplink source (older Host)</string>
+    <string name="uplink_muted_other_title">This phone is muted, but another device is still capturing and uploading</string>
+    <string name="uplink_muted_other_body">Mute only stops this phone\'s microphone uplink; another device (for example the computer) is still sending microphone audio to MOSS. Mute it on that device. This phone keeps capturing but does not encode or send, so unmuting takes effect immediately without losing the opening speech.</string>
+</resources>

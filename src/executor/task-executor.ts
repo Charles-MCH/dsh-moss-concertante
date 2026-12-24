@@ -1,0 +1,1592 @@
+/**
+ * Target-task executor: runs one voice task directly in the target DSH main
+ * session through the official session-controller surface, attributes the
+ * outcome strictly by event ownership, handles waiting_user and cancellation,
+ * and dynamically exposes `voice_report_progress` to the bound Agent's turn.
+ *
+ * It never trusts `wait.output` as the result, never borrows another turn's
+ * text, and never throws on cancellation: an aborted signal always settles as
+ * `{status:'cancelled', ...}` (or `completed` if the turn finished first).
+ * Foreign input in a normally completed turn is only downgraded: the outcome
+ * is `completed` with the final text plus `attributionWarning`/`attributionSources`.
+ */
+import { randomUUID as nodeRandomUUID } from 'node:crypto';
+import type { TaskRecord } from '../types.js';
+import type {
+  AgentHandle,
+  SessionEvent,
+  SessionObserveFrame,
+  SessionState,
+  SessionToolContext,
+  WaitResult,
+} from '../sessions/ports.js';
+import { describeError } from '../sessions/tools.js';
+import {
+  checkTargetEligible,
+  loadSessionInventory,
+  resolveSessionTitle,
+} from '../sessions/whitelist.js';
+import type {
+  AgentClaimPayload,
+  ExecutorPort,
+  ExecutorResult,
+  ExecutorRunOptions,
+  ProgressReporter,
+  ProgressToolDefinition,
+  TaskExecutorDeps,
+  ToolExec,
+  ToolGuardResult,
+  TurnBoundary,
+} from './ports.js';
+import { TurnTracker, boundOutcome, classifyTurn } from './turn-tracker.js';
+import type { AttributionFacts } from './turn-tracker.js';
+
+export const VOICE_PROGRESS_TOOL_NAME = 'voice_report_progress';
+
+/** Bounded attempts for queue removal / cancel() when the controller rejects transiently. */
+const CANCEL_RETRY_ATTEMPTS = 3;
+
+export const VOICE_PROGRESS_DESCRIPTION =
+  `向语音用户上报本任务已确认的阶段性进展。仅当前由语音派发且正在执行的 turn 可用；只报简短、可播报的阶段性进展，不要把最终结论或任务结果通过本工具播报（任务即将完成时直接输出最终答复，系统会单独播报一次最终结果）；不包含推理过程、工具日志或凭据；最终结果仍由任务返回。`;
+
+/** First 8 Unicode code points of an id (same convention as util.shortId). */
+export function shortRef(id: string): string {
+  if (typeof id !== 'string' || id.length === 0) return '';
+  return Array.from(id).slice(0, 8).join('');
+}
+
+/** `[会话:<标题·短id> · 任务:<短id>]` — source label added only by the Host. */
+export function progressSourcePrefix(title: string, sessionId: string, taskId: string): string {
+  const clean = Array.from((typeof title === 'string' ? title : '').replace(/\s+/g, ' ').trim());
+  const clipped = clean.length > 40 ? `${clean.slice(0, 39).join('')}…` : clean.join('');
+  const label = clipped.length > 0 ? clipped : '(未命名)';
+  return `[会话:${label}·${shortRef(sessionId)} · 任务:${shortRef(taskId)}]`;
+}
+
+export const MAX_PROGRESS_BODY_CHARS = 600;
+
+/** Clamp spoken progress body to a short, speakable length (Unicode code points). */
+export function clampProgressBody(text: string): string {
+  const chars = Array.from(text);
+  if (chars.length <= MAX_PROGRESS_BODY_CHARS) return text;
+  return `${chars.slice(0, MAX_PROGRESS_BODY_CHARS - 1).join('')}…`;
+}
+
+/** The prompt submitted to the target session for one task. */
+export function buildTaskPrompt(task: Pick<TaskRecord, 'objective'>): string {
+  return [
+    task.objective.trim(),
+    '',
+    '[语音任务说明]',
+    '以上是语音用户当前要完成的任务，请在本会话中直接完成并给出最终答复。',
+    `若需要向语音用户播报已确认的阶段性进展，可调用 ${VOICE_PROGRESS_TOOL_NAME} 工具上报简短、可公开的进展（仅在本次语音任务执行期间可用；不要包含推理过程、工具日志、凭据或密码）。`,
+    `${VOICE_PROGRESS_TOOL_NAME} 只用于阶段性进展：不要把最终结论或任务结果通过它播报；任务即将完成时直接输出最终答复，不要再用 ${VOICE_PROGRESS_TOOL_NAME} 复述结果。`,
+    '最终结果由系统取你本轮最后一条完整回复并单独播报一次，请直接给出最终答复。',
+  ].join('\n');
+}
+
+const PENDING_LABELS: Record<string, string> = {
+  approval: '权限审批',
+  question: '提问回答',
+  other: '待处理交互',
+};
+
+/** Spoken waiting_user hint; explicitly says the task is NOT finished. */
+export function buildWaitingUserNotice(task: Pick<TaskRecord, 'targetTitle' | 'targetSessionId' | 'taskId'>, pendingInput: readonly string[]): string {
+  const kinds = pendingInput.length > 0 ? pendingInput : ['other'];
+  const labels = [...new Set(kinds.map((kind) => PENDING_LABELS[kind] ?? kind))];
+  return `${progressSourcePrefix(task.targetTitle, task.targetSessionId, task.taskId)} 需要你处理（${labels.join('、')}）：目标会话正在等待你的回答或审批，任务尚未完成。请先在界面处理，完成后任务会自动继续。`;
+}
+
+function resolveClientTimeZone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (typeof tz === 'string' && tz.length > 0) return tz;
+  } catch {
+    // ignore
+  }
+  return 'UTC';
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function errorCode(error: unknown): string {
+  if (error === null || typeof error !== 'object') return '';
+  const e = error as { code?: unknown; name?: unknown };
+  if (typeof e.code === 'string') return e.code;
+  if (typeof e.name === 'string') return e.name;
+  return '';
+}
+
+function isQueueItemNotFound(error: unknown): boolean {
+  const code = errorCode(error);
+  if (code === 'session/queue-item-not-found') return true;
+  return /queue-item-not-found/.test(describeError(error));
+}
+
+function isTransientWaitError(error: unknown): boolean {
+  const code = errorCode(error);
+  const message = describeError(error);
+  return (
+    code === 'session/wait-timeout' ||
+    code === 'session/observation-ended' ||
+    /session\/wait-timeout|session\/observation-ended/.test(message)
+  );
+}
+
+function isCanceledError(error: unknown): boolean {
+  const code = errorCode(error);
+  if (code === 'ABORT_ERR' || code === 'ABORTED') return true;
+  const name = error !== null && typeof error === 'object' ? (error as { name?: unknown }).name : undefined;
+  return name === 'AbortError';
+}
+
+class RunAborted extends Error {
+  constructor() {
+    super('run aborted');
+    this.name = 'RunAborted';
+  }
+}
+
+/**
+ * True when the run was aborted by the plugin Host disposing (not by MOSS
+ * cancelling the delegation). On dispose the executor must NOT touch the
+ * target session anymore (no state reads, no cancel, no queue removal).
+ */
+function isManagerDisposedReason(reason: unknown): boolean {
+  if (reason === null || typeof reason !== 'object') return false;
+  const candidate = reason as { code?: unknown; message?: unknown };
+  return candidate.code === 'MANAGER_DISPOSED' || candidate.message === 'MANAGER_DISPOSED';
+}
+
+/** A cancellation whose `cancel()` was accepted but whose turn/end was not observed within the grace period. */
+interface CancelGate {
+  readonly sessionId: string;
+  readonly turn: number | undefined;
+  /** Our prompt's requestId: a still-pending queue item keeps the gate armed. */
+  readonly rpcId: string;
+  /** Real Agent `Session` handle captured when the task was running (never a sessionId string). */
+  readonly session: object | undefined;
+  readonly armedAt: number;
+  state: 'cancelling';
+}
+
+/** One running task as seen by the dynamic progress tool. */
+interface ActiveRun {
+  readonly rpcId: string;
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly targetTitle: string;
+  agent?: AgentHandle;
+  turn?: number;
+  state: 'submitting' | 'active' | 'cancelling' | 'finishing';
+  readonly reportProgress: ProgressReporter;
+  lastProgressText?: string;
+  progressCalls: number;
+}
+
+type ProgressAuth = { readonly ok: true; readonly run: ActiveRun } | { readonly ok: false; readonly reason: string };
+
+export class TaskExecutor implements ExecutorPort {
+  private readonly deps: TaskExecutorDeps;
+  private readonly active = new Map<string, ActiveRun>();
+  /** Same-target queue gate: sessions with an unconfirmed cancellation still in flight. */
+  private readonly cancelGates = new Map<string, CancelGate>();
+  private readonly toolDisposers: (() => void)[] = [];
+  private toolsInstalled = false;
+  /** True once the Host began unloading the plugin: no further target writes/cancels. */
+  private disposed = false;
+  /** Aborted by markDisposing()/dispose(); wakes in-flight waits and cleanup. */
+  private readonly disposeController = new AbortController();
+
+  constructor(deps: TaskExecutorDeps) {
+    this.deps = deps;
+    if (deps.tools && deps.agents) this.installProgressTool();
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  /**
+   * Begin Host unload without unregistering tools: reject new runs, wake all
+   * in-flight waits and stop cancellation cleanup from touching the target
+   * session after dispose. Safe to call multiple times.
+   */
+  markDisposing(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    try {
+      this.disposeController.abort(new Error('EXECUTOR_DISPOSED'));
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Unregister the dynamic tool, its guard and the registry inclusion (also begins disposing). */
+  dispose(): void {
+    this.markDisposing();
+    for (const dispose of this.toolDisposers.splice(0).reverse()) {
+      try {
+        dispose();
+      } catch {
+        // ignore disposer failures
+      }
+    }
+    this.toolsInstalled = false;
+  }
+
+  get progressToolInstalled(): boolean {
+    return this.toolsInstalled;
+  }
+
+  /** Number of executor runs currently in flight (drain diagnostics/tests). */
+  get activeRuns(): number {
+    return this.active.size;
+  }
+
+  /** Sessions currently held behind an unconfirmed cancellation gate. */
+  pendingCancelGates(): string[] {
+    return [...this.cancelGates.keys()];
+  }
+
+  /** True while `sessionId` is gated (cancelling, waiting for the turn to actually end). */
+  isTargetCancelling(sessionId: string): boolean {
+    return this.cancelGates.has(sessionId);
+  }
+
+  /**
+   * Bounded wait until every in-flight run has settled (used by Host dispose
+   * after the delegation layer aborted them and drained its persistence).
+   */
+  async drain(timeoutMs: number = 5000): Promise<boolean> {
+    const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5000;
+    const deadline = Date.now() + budget;
+    while (this.active.size > 0) {
+      if (Date.now() >= deadline) return false;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 5);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      });
+    }
+    return true;
+  }
+
+  /** Result used whenever Host unload interrupts a run: no further target access. */
+  private disposedResult(): ExecutorResult {
+    return { status: 'cancelled', uncertainty: '插件已卸载，语音任务已中止；未对目标会话执行取消或写入操作。' };
+  }
+
+  private now(): number {
+    return typeof this.deps.now === 'function' ? this.deps.now() : Date.now();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Dynamic voice_report_progress                                           */
+  /* ---------------------------------------------------------------------- */
+
+  private installProgressTool(): void {
+    const tools = this.deps.tools;
+    const agents = this.deps.agents;
+    if (!tools || !agents) return;
+    const tool: ProgressToolDefinition = {
+      name: VOICE_PROGRESS_TOOL_NAME,
+      description: VOICE_PROGRESS_DESCRIPTION,
+      parameters: {
+        type: 'object',
+        properties: {
+          text: {
+            type: 'string',
+            description: '要播报给语音用户的简短进展正文（不要包含来源标签，Host 会自动添加 [会话:… · 任务:…] 前缀）。',
+          },
+        },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            accepted: { type: 'boolean' },
+            reason: { type: 'string' },
+          },
+          required: ['accepted'],
+          additionalProperties: false,
+        },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value ?? { accepted: false, reason: '工具未返回结果' }) }],
+      },
+      execute: async (args, exec) => this.executeProgress(args, exec),
+    };
+    try {
+      // Stage disposers locally and roll everything back if any step fails
+      // (register/include/guard), leaving no half-installed tool behind.
+      const staged: (() => void)[] = [];
+      const rollback = (): void => {
+        for (const dispose of staged.splice(0).reverse()) {
+          try {
+            dispose();
+          } catch {
+            // ignore rollback failures
+          }
+        }
+      };
+      try {
+        const d1 = tools.register(tool);
+        if (typeof d1 === 'function') staged.push(d1);
+        // The port itself is the opaque registry handle; the Host adapter maps
+        // it to its AgentToolRegistry when including it in ctx.tools.
+        const d2 = tools.include(tools);
+        if (typeof d2 === 'function') staged.push(d2);
+        const d3 = tools.guard((exec) => this.guardProgress(exec));
+        if (typeof d3 === 'function') staged.push(d3);
+        this.toolDisposers.push(...staged);
+        this.toolsInstalled = true;
+      } catch {
+        rollback();
+        this.toolsInstalled = false;
+      }
+    } catch {
+      // Without a registry the executor still runs; attribution uses events only.
+      this.toolsInstalled = false;
+    }
+  }
+
+  private guardProgress(exec: Readonly<ToolExec>): ToolGuardResult {
+    if (!exec || exec.name !== VOICE_PROGRESS_TOOL_NAME) return undefined;
+    const auth = this.authorizeProgress(exec);
+    return auth.ok ? undefined : `voice_report_progress 被拒绝：${auth.reason}`;
+  }
+
+  private authorizeProgress(exec: Readonly<Pick<ToolExec, 'agent'>>): ProgressAuth {
+    const agent = exec?.agent;
+    if (agent === null || agent === undefined || (typeof agent !== 'object' && typeof agent !== 'function')) {
+      return { ok: false, reason: '调用没有绑定 Agent（不能由无 Agent 的编程调用上报语音进度）' };
+    }
+    const agents = this.deps.agents;
+    if (!agents) return { ok: false, reason: 'Agent 注册表不可用' };
+    let run: ActiveRun | undefined;
+    for (const candidate of this.active.values()) {
+      // The claim may race with the prompt RPC response: a task whose voice turn was
+      // already claimed is authorized while still finishing its submission.
+      if ((candidate.state === 'active' || candidate.state === 'submitting') && candidate.agent === agent) {
+        run = candidate;
+        break;
+      }
+    }
+    if (!run) return { ok: false, reason: '当前 Agent 没有正在执行的语音任务' };
+    if (run.agent !== agent) return { ok: false, reason: '调用者不是本任务绑定的 Agent' };
+    let live: AgentHandle | undefined;
+    try {
+      live = agents.get(run.sessionId);
+    } catch {
+      live = undefined;
+    }
+    if (live !== agent) return { ok: false, reason: 'Agent 已不是目标会话当前的 live Agent' };
+    if (run.turn === undefined) return { ok: false, reason: '尚未确认本任务的语音 turn' };
+    // Real turnBoundaryOf reads a Session object (agent.session); never pass a
+    // sessionId string fallback.
+    const agentSession = (agent as { session?: unknown }).session;
+    if (agentSession === undefined || agentSession === null || typeof agentSession !== 'object') {
+      return { ok: false, reason: '无法读取当前 turn 边界' };
+    }
+    let boundary: TurnBoundary;
+    try {
+      boundary = agents.turnBoundaryOf(agentSession);
+    } catch {
+      return { ok: false, reason: '无法读取当前 turn 边界' };
+    }
+    if (!boundary || boundary.openTurnStartSeq === null || boundary.openTurnStartSeq === undefined) {
+      return { ok: false, reason: '当前没有进行中的 turn' };
+    }
+    if (boundary.lastTurn !== run.turn) return { ok: false, reason: '当前 turn 不属于本语音任务' };
+    return { ok: true, run };
+  }
+
+  private async executeProgress(args: unknown, exec: ToolExec): Promise<{ readonly accepted: boolean; readonly reason?: string }> {
+    const auth = this.authorizeProgress(exec);
+    if (!auth.ok) throw new Error(`voice_report_progress 被拒绝：${auth.reason}`);
+    const rawArgs = args !== null && typeof args === 'object' ? (args as { text?: unknown }) : undefined;
+    const rawText = rawArgs?.text !== undefined
+      ? rawArgs.text
+      : exec?.arguments !== null && typeof exec?.arguments === 'object'
+        ? (exec.arguments as { text?: unknown }).text
+        : undefined;
+    if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+      throw new Error('voice_report_progress.text 必须是非空字符串');
+    }
+    const run = auth.run;
+    const body = clampProgressBody(rawText.trim());
+    const prefixed = `${progressSourcePrefix(run.targetTitle, run.sessionId, run.taskId)} ${body}`;
+    const reporter: ProgressReporter | undefined = typeof run.reportProgress === 'function' ? run.reportProgress : undefined;
+    if (reporter) {
+      // M17d: only a strict `true` means the delegation layer accepted and
+      // persisted the report. `false`, `undefined` or a throw is reported back
+      // as accepted:false with a bounded reason — never a fake accepted:true.
+      let accepted = false;
+      let thrown: unknown;
+      try {
+        accepted = reporter(prefixed, { spoken: true }) === true;
+      } catch (error) {
+        thrown = error;
+        accepted = false;
+      }
+      if (!accepted) {
+        const reason = thrown !== undefined
+          ? `进展上报失败：${describeError(thrown)}`
+          : '进展未被接受（可能重复、任务已终结或已取消）';
+        return { accepted: false, reason: clampProgressBody(reason) };
+      }
+      run.lastProgressText = prefixed;
+      run.progressCalls += 1;
+      return { accepted: true };
+    }
+    if (typeof this.deps.progress?.report === 'function') {
+      try {
+        const result = await this.deps.progress.report(run.taskId, prefixed);
+        if (result === false) {
+          return { accepted: false, reason: '进展未被接受（可能重复、任务已终结或已取消）' };
+        }
+      } catch (error) {
+        return { accepted: false, reason: clampProgressBody(`进展上报失败：${describeError(error)}`) };
+      }
+      run.lastProgressText = prefixed;
+      run.progressCalls += 1;
+      return { accepted: true };
+    }
+    return { accepted: false, reason: '进展上报通道不可用' };
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* run                                                                     */
+  /* ---------------------------------------------------------------------- */
+
+  async run(task: TaskRecord, options: ExecutorRunOptions): Promise<ExecutorResult> {
+    const outcome = await this.execute(task, options);
+    // M17e: every outcome is bounded in Unicode code points before it can be
+    // persisted on the task record or returned over RPC.
+    return boundOutcome(outcome);
+  }
+
+  private async execute(task: TaskRecord, options: ExecutorRunOptions): Promise<ExecutorResult> {
+    const deps = this.deps;
+    const sessions = deps.sessions;
+    const taskSignal = options?.signal;
+    const reportProgress: ProgressReporter = typeof options?.reportProgress === 'function' ? options.reportProgress : () => false;
+    const onStatus = typeof options?.onStatus === 'function' ? options.onStatus : undefined;
+    // fix-c: 'waiting_credential' is reported through the manager credential
+    // reminder chain (delegation.reportActiveStatus); the executor only passes
+    // statuses through. After abort it never calls this sink (the terminal
+    // status belongs to the delegation layer).
+    const safeOnStatus = (status: 'running' | 'waiting_user' | 'waiting_credential', detail?: string): void => {
+      try {
+        onStatus?.(status, detail);
+      } catch {
+        // status sink failures must not break the executor
+      }
+    };
+    if (this.disposed) return this.disposedResult();
+    if (!taskSignal) return { status: 'failed', uncertainty: '任务缺少取消信号（signal），无法安全执行。' };
+    if (!task || typeof task !== 'object' || typeof task.targetSessionId !== 'string' || task.targetSessionId.length === 0) {
+      return { status: 'failed', uncertainty: '任务缺少有效的目标会话。' };
+    }
+    if (typeof task.objective !== 'string' || task.objective.trim().length === 0) {
+      return { status: 'failed', uncertainty: '任务目标为空，无法提交给目标会话。' };
+    }
+    if (taskSignal.aborted) {
+      return { status: 'cancelled', uncertainty: '任务在提交前已取消，未向目标会话写入任何内容。' };
+    }
+    // M17f: also wake on Host unload, so no wait hangs past dispose.
+    const signal = combineSignals(taskSignal, this.disposeController.signal);
+    const preSubmitCancelled = (): ExecutorResult => ({
+      status: 'cancelled',
+      uncertainty: '任务在提交前已取消，未向目标会话写入任何内容。',
+    });
+    const sessionId = task.targetSessionId;
+    // Same-target queue gate: a task for a session whose earlier cancellation
+    // could not be confirmed waits here until the session is really quiescent.
+    // H5: the bound is measured from gate.armedAt; reaching it NEVER releases
+    // the gate — the new task fails closed (ambiguous) and the gate is kept.
+    if (this.cancelGates.has(sessionId)) {
+      const gateOutcome = await this.waitForCancelGate(sessionId, signal);
+      if (this.disposed) return this.disposedResult();
+      if (gateOutcome === 'timeout' && this.cancelGates.has(sessionId)) {
+        const maxMs = this.cancelGateMaxMs();
+        return {
+          status: 'ambiguous',
+          uncertainty: `目标会话上一任务的取消尚未确认：该会话的取消门禁自建立起已超过等待上限 ${maxMs}ms，但仍未确认目标 turn 已结束。为避免与可能仍在运行的 turn 并发，本次任务未提交；门禁已保留，需人工到目标会话确认后再处理。`,
+        };
+      }
+      if (signal.aborted) {
+        return this.disposed ? this.disposedResult() : preSubmitCancelled();
+      }
+    }
+    const toolCtx: SessionToolContext = {
+      sessions,
+      workspaces: deps.workspaces,
+      titles: deps.titles,
+      settings: deps.settings,
+      signal,
+      ...(deps.now ? { now: deps.now } : {}),
+    };
+
+    /* 1. resolveAgent + re-validate whitelist/archived/origin/(blank optional) */
+    let resolved: Awaited<ReturnType<typeof sessions.resolveAgent>>;
+    try {
+      // Real rc.4 resolveAgent(sessionId) takes no AbortSignal.
+      resolved = await sessions.resolveAgent(sessionId);
+    } catch (error) {
+      if (this.disposed) return this.disposedResult();
+      if (signal.aborted || isCanceledError(error)) {
+        return preSubmitCancelled();
+      }
+      return { status: 'failed', uncertainty: `无法解析目标会话的 Agent：${describeError(error)}` };
+    }
+    if (this.disposed) return this.disposedResult();
+    if (signal.aborted) return preSubmitCancelled();
+    if (!resolved || !('agent' in resolved) || resolved.agent === null || typeof resolved.agent !== 'object') {
+      const detail = resolved && 'error' in resolved ? describeError((resolved as { error: unknown }).error) : '目标会话没有可用的 live Agent';
+      return { status: 'failed', uncertainty: `无法在目标会话执行：${detail}` };
+    }
+    let inventory: Awaited<ReturnType<typeof loadSessionInventory>>;
+    try {
+      inventory = await loadSessionInventory(toolCtx);
+    } catch (error) {
+      if (this.disposed) return this.disposedResult();
+      if (signal.aborted || isCanceledError(error)) {
+        return preSubmitCancelled();
+      }
+      return { status: 'failed', uncertainty: `无法校验目标会话权限：${describeError(error)}` };
+    }
+    if (this.disposed) return this.disposedResult();
+    if (signal.aborted) return preSubmitCancelled();
+    const eligibility = checkTargetEligible(inventory, sessionId, { allowBlank: deps.allowBlankTargets !== false });
+    if (!eligibility.ok) return { status: 'failed', uncertainty: `无法在目标会话执行：${eligibility.reason}。` };
+    const targetRow = eligibility.row;
+    let targetTitle = typeof task.targetTitle === 'string' && task.targetTitle.trim().length > 0 ? task.targetTitle.trim() : '';
+    if (targetTitle.length === 0) {
+      try {
+        targetTitle = await resolveSessionTitle({ ...toolCtx, signal }, targetRow);
+      } catch (error) {
+        // Never swallow AbortError: a cancelled title fallback aborts the run.
+        if (this.disposed) return this.disposedResult();
+        if (signal.aborted || isCanceledError(error)) return preSubmitCancelled();
+        targetTitle = '(未命名)';
+      }
+    }
+    if (this.disposed) return this.disposedResult();
+    if (signal.aborted) return preSubmitCancelled();
+    const resolvedAgent = resolved.agent;
+    void resolvedAgent; // identity is confirmed again by the claim signal / agents.get.
+
+    /* 2. subscribe observeEvent before submitting, consume to ready */
+    const makeRequestId = deps.randomUUID ?? nodeRandomUUID;
+    const requestId = `voice-${makeRequestId()}`;
+    const tracker = new TurnTracker(requestId);
+    const activeRun: ActiveRun = {
+      rpcId: requestId,
+      taskId: task.taskId,
+      sessionId,
+      targetTitle,
+      state: 'submitting',
+      reportProgress,
+      progressCalls: 0,
+    };
+    this.active.set(requestId, activeRun);
+    const watchAbort = new AbortController();
+    let pumpError: unknown;
+    let pump: Promise<void> | undefined;
+    let iterator: AsyncIterator<SessionObserveFrame> | undefined;
+    let claimDisposer: (() => void) | undefined;
+    let sessionEventDisposer: (() => void) | undefined;
+    let runStillActive = true;
+    let ready = false;
+    let resolveReady: () => void = () => {};
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    // The pump pauses after `ready` until the ready-time state and the open
+    // turn's baseline history have been folded (M17c), so history events and
+    // live frames are applied in a single consistent order.
+    let releasePumpGate: () => void = () => {};
+    const pumpGate = new Promise<void>((resolve) => {
+      releasePumpGate = resolve;
+    });
+    let pumpGateReleased = false;
+    const releasePump = (): void => {
+      if (pumpGateReleased) return;
+      pumpGateReleased = true;
+      releasePumpGate();
+    };
+    let submitted = false;
+    let inWaiting = false;
+    let waitingNoticeKey: string | undefined;
+    const sleepFn = deps.sleep ?? defaultSleep;
+    const pollMs = deps.pollIntervalMs ?? 1000;
+    const pickupGraceMs = deps.pickupGraceMs ?? 1500;
+    const catchUpMs = deps.catchUpTimeoutMs ?? 1000;
+    const cancelGraceMs = deps.cancelGraceMs ?? 5000;
+
+    try {
+      let iterable: AsyncIterable<SessionObserveFrame>;
+      try {
+        iterable = sessions.observeEvent({ address: { kind: 'session', sessionId } }, watchAbort.signal);
+        iterator = iterable[Symbol.asyncIterator]();
+      } catch (error) {
+        return { status: 'failed', uncertainty: `无法订阅目标会话事件：${describeError(error)}` };
+      }
+      // M17a: synchronous `session/event` hook — revoke the progress tool on
+      // turn/end in the same tick (before the next turn's ToolStep.capture),
+      // not merely when the async observeEvent pump gets around to it.
+      if (deps.agents && typeof deps.agents.onSessionEvent === 'function') {
+        try {
+          const maybeDispose = deps.agents.onSessionEvent((session, event) => {
+            this.handleSessionEvent(session, event, activeRun);
+          });
+          if (typeof maybeDispose === 'function') sessionEventDisposer = maybeDispose;
+        } catch {
+          // Optional fast path; the pump below still revokes on turn/end.
+        }
+      }
+      if (deps.agents) {
+        try {
+          const maybeDispose = deps.agents.on('agent/inbox/claimed', (payload) => {
+            // A hook that could not be disposed must not act after the run ended.
+            if (!runStillActive) return;
+            this.handleClaim(payload, activeRun, tracker, task);
+          });
+          if (typeof maybeDispose === 'function') claimDisposer = maybeDispose;
+        } catch {
+          // Optional dynamic-tool wiring; attribution also works via user/message rpcId.
+        }
+      }
+      pump = (async () => {
+        try {
+          while (true) {
+            const next = await iterator!.next();
+            if (next.done) break;
+            const frame = next.value;
+            if (!frame || typeof frame !== 'object') continue;
+            if (frame.type === 'ready') {
+              ready = true;
+              resolveReady();
+              await pumpGate;
+              continue;
+            }
+            if (frame.type === 'event') {
+              tracker.handleEvent(frame.event);
+              // turn/end 立即回收动态工具（撤销对本 Agent 下一步生效）。
+              if (frame.event?.type === 'turn/end' && activeRun.turn !== undefined && activeRun.agent) {
+                const endedTurn = (frame.event.data as { turn?: unknown } | undefined)?.turn;
+                if (endedTurn === activeRun.turn) this.hideProgressTool(activeRun.agent);
+              }
+            }
+          }
+        } catch (error) {
+          if (!watchAbort.signal.aborted) pumpError = error;
+        } finally {
+          releasePump();
+          if (!ready) {
+            ready = true;
+            resolveReady();
+          }
+          if (!watchAbort.signal.aborted && pumpError === undefined) {
+            pumpError = new Error('事件订阅意外结束');
+            tracker.notify();
+          }
+        }
+      })();
+      const readyOk = await awaitReady(readyPromise, signal);
+      if (!readyOk || signal.aborted) throw new RunAborted();
+      if (pumpError !== undefined) {
+        releasePump();
+        return { status: 'ambiguous', uncertainty: `无法订阅目标会话事件，无法确认结果归属：${describeError(pumpError)}` };
+      }
+
+      /* baseline from state.cursor after ready, before prompt */
+      let baseline = -1;
+      let initialState: SessionState | undefined;
+      try {
+        initialState = await sessions.state({ sessionId }, signal);
+        baseline = typeof initialState?.cursor === 'number' ? initialState.cursor : -1;
+      } catch (error) {
+        if (signal.aborted || isCanceledError(error)) throw new RunAborted();
+        throw new Error(`读取目标会话基线失败：${describeError(error)}`);
+      }
+      if (signal.aborted) throw new RunAborted();
+      // M17c: observeEvent delivers only events after `ready`. A turn that was
+      // already open at ready has its turn/start and early (possibly foreign)
+      // inputs outside the stream; back-fill that open turn's durable history
+      // before prompting. Failure to read it is not fatal: any own input later
+      // landing in a turn whose start we never saw is flagged unverified and
+      // fails closed as ambiguous in classifyTurn.
+      const boundaryAtReady = this.turnBoundaryStatus(undefined, undefined, sessionId);
+      const openAtReady = initialState?.running === true || boundaryAtReady === 'open';
+      if (openAtReady) {
+        try {
+          await this.foldOpenTurnBaseline(sessionId, baseline, tracker, signal);
+        } catch (error) {
+          if (signal.aborted || isCanceledError(error)) throw new RunAborted();
+          // fall through: tracker's unverified-input flag is the safety net
+        }
+        if (signal.aborted) throw new RunAborted();
+      }
+      releasePump();
+
+      /* 3. prompt in queue mode only; accepted only means enqueued */
+      task.rpcId = requestId;
+      const clientTimeZone = deps.clientTimeZone ?? resolveClientTimeZone();
+      const promptText = buildTaskPrompt(task);
+      let promptResult: { accepted?: unknown } | undefined;
+      try {
+        promptResult = await sessions.prompt(
+          { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }], clientTimeZone },
+          signal,
+        );
+      } catch (error) {
+        if (signal.aborted || isCanceledError(error)) throw new RunAborted();
+        throw new Error(`提交任务失败：${describeError(error)}`);
+      }
+      // Once prompt() returned, the input may already sit in DSH's inbox even if the
+      // signal aborted in the same tick: cancellation must still clean it up.
+      submitted = true;
+      if (signal.aborted) throw new RunAborted();
+      if (!promptResult || promptResult.accepted !== true) {
+        throw new Error('提交任务失败：DSH 未确认 accepted:true');
+      }
+      if (activeRun.state === 'submitting') activeRun.state = 'active';
+
+      /* 4./5. wait loop */
+      while (true) {
+        if (signal.aborted) throw new RunAborted();
+        if (pumpError !== undefined) {
+          const ended = this.tryClassify(tracker, false);
+          if (ended) return ended;
+          return { status: 'ambiguous', uncertainty: `会话事件订阅中断，无法确认结果归属：${describeError(pumpError)}` };
+        }
+        let res: WaitResult;
+        try {
+          res = await sessions.wait(
+            { sessionId, timeoutMs: deps.waitTimeoutMs ?? 30000, afterSeq: baseline, maxMessages: deps.maxMessages ?? 50 },
+            signal,
+          );
+        } catch (error) {
+          if (signal.aborted || isCanceledError(error)) throw new RunAborted();
+          if (isTransientWaitError(error)) {
+            // wait-timeout / observation-ended: only the wait ended; the task did not.
+            // If we were waiting for a user, a timeout means re-arm; stay in waiting state.
+            continue;
+          }
+          throw new Error(`等待目标会话失败：${describeError(error)}`);
+        }
+        if (signal.aborted) throw new RunAborted();
+        if (!res || typeof res.reason !== 'string') continue;
+        const state = res.state;
+
+        if (res.reason === 'input-required') {
+          const pending = Array.isArray(state?.pendingInput) ? state.pendingInput : [];
+          const kinds = pending.length > 0 ? pending.join(',') : 'other';
+          if (!inWaiting) {
+            inWaiting = true;
+            safeOnStatus('waiting_user', kinds);
+          } else if (waitingNoticeKey !== kinds && waitingNoticeKey !== undefined) {
+            // pending category changed; let the delegation layer refresh the status detail.
+            safeOnStatus('waiting_user', kinds);
+          }
+          if (waitingNoticeKey !== kinds) {
+            waitingNoticeKey = kinds;
+            try {
+              reportProgress(buildWaitingUserNotice(task, pending.length > 0 ? pending : ['other']), {
+                spoken: true,
+                priority: true,
+                noticeKind: 'waiting_user',
+              });
+            } catch {
+              // progress failures are the delegation layer's drop semantics, never fatal here.
+            }
+          }
+          // Wait for a resolving durable event or a low-frequency re-check, then re-arm wait.
+          await tracker.waitForEvent(
+            (event) => event.type === 'approval/decided' || event.type === 'tool/result',
+            { timeoutMs: pollMs, signal },
+          );
+          if (signal.aborted) throw new RunAborted();
+          continue;
+        }
+
+        if (res.reason === 'timeout') {
+          // A timeout only ends the wait. If the state still reports a pending
+          // approval/question, stay in waiting_user instead of flapping status.
+          const stillPending = Array.isArray(state?.pendingInput) && state.pendingInput.length > 0;
+          if (inWaiting && stillPending) continue;
+          if (inWaiting) {
+            inWaiting = false;
+            waitingNoticeKey = undefined;
+            safeOnStatus('running');
+          }
+          continue;
+        }
+        // idle: any waiting_user block has cleared.
+        if (inWaiting) {
+          inWaiting = false;
+          waitingNoticeKey = undefined;
+          safeOnStatus('running');
+        }
+
+        // res.reason === 'idle'
+        const stateCursor = typeof state?.cursor === 'number' ? state.cursor : baseline;
+        const caughtUp = await tracker.waitFor(() => tracker.lastSeq >= stateCursor, { timeoutMs: catchUpMs, signal });
+        if (signal.aborted) throw new RunAborted();
+        if (pumpError !== undefined) continue;
+        const located = tracker.targetTurn();
+        if (located !== undefined) {
+          const outcome = classifyTurn(tracker.facts(located), { cancelRequested: false });
+          if (outcome) return outcome;
+          if (!caughtUp) continue;
+          // Located but not ended although the session reports idle: brief backoff, then re-arm wait.
+          await sleepFn(pollMs, signal);
+          if (signal.aborted) throw new RunAborted();
+          continue;
+        }
+        // H4: only `running` says a turn is active. A live Agent is always
+        // `active:true`, even when idle (`{active:true, running:false}`).
+        const running = state?.running === true;
+        const queuedOwn = Array.isArray(state?.queue) && state.queue.some((item) => item && item.rpcId === requestId);
+        if (running) continue;
+        if (queuedOwn) {
+          // Still in the inbox: give the Agent a moment to claim it (claim is a Cordis emit, not in the stream).
+          await tracker.waitFor(() => tracker.targetTurn() !== undefined, { timeoutMs: pickupGraceMs, signal });
+          if (signal.aborted) throw new RunAborted();
+          if (tracker.targetTurn() !== undefined) continue;
+          let again: SessionState | undefined;
+          try {
+            again = await sessions.state({ sessionId }, signal);
+          } catch (error) {
+            if (signal.aborted || isCanceledError(error)) throw new RunAborted();
+            again = undefined;
+          }
+          if (signal.aborted) throw new RunAborted();
+          if (again?.running === true) continue;
+          if (Array.isArray(again?.queue) && again.queue.some((item) => item && item.rpcId === requestId)) {
+            await sleepFn(Math.min(pollMs, 100), signal);
+            if (signal.aborted) throw new RunAborted();
+            continue;
+          }
+          return { status: 'failed', uncertainty: '任务输入仍留在目标会话的队列中但会话处于空闲，任务未能开始执行。' };
+        }
+        // Idle, not queued and not yet located: prompt may not have been picked up yet.
+        await tracker.waitFor(() => tracker.targetTurn() !== undefined, { timeoutMs: pickupGraceMs, signal });
+        if (signal.aborted) throw new RunAborted();
+        if (tracker.targetTurn() !== undefined) continue;
+        if (pumpError !== undefined) continue;
+        let again: SessionState | undefined;
+        try {
+          again = await sessions.state({ sessionId }, signal);
+        } catch (error) {
+          if (signal.aborted || isCanceledError(error)) throw new RunAborted();
+          again = undefined;
+        }
+        if (signal.aborted) throw new RunAborted();
+        if (again?.running === true) continue;
+        if (Array.isArray(again?.queue) && again.queue.some((item) => item && item.rpcId === requestId)) continue;
+        if (tracker.targetTurn() !== undefined) continue;
+        return { status: 'failed', uncertainty: '任务输入未被目标会话接收或已被丢弃（未观察到归属于本任务的 turn）。' };
+      }
+    } catch (error) {
+      if (error instanceof RunAborted || signal.aborted || isCanceledError(error)) {
+        activeRun.state = 'cancelling';
+        return await this.finishCancellation({
+          task,
+          sessionId,
+          signal,
+          tracker,
+          activeRun,
+          requestId,
+          submitted,
+          sleepFn,
+          pollMs,
+          pickupGraceMs,
+          catchUpMs,
+          cancelGraceMs,
+          safeOnStatus,
+        });
+      }
+      const ended = this.tryClassify(tracker, false);
+      if (ended) return ended;
+      return { status: 'failed', uncertainty: `任务执行异常：${describeError(error)}` };
+    } finally {
+      activeRun.state = 'finishing';
+      runStillActive = false;
+      releasePump();
+      try {
+        sessionEventDisposer?.();
+      } catch {
+        // ignore
+      }
+      try {
+        claimDisposer?.();
+      } catch {
+        // ignore
+      }
+      if (activeRun.agent) this.hideProgressTool(activeRun.agent);
+      try {
+        watchAbort.abort();
+      } catch {
+        // ignore
+      }
+      try {
+        if (iterator && typeof iterator.return === 'function') await iterator.return();
+      } catch {
+        // ignore
+      }
+      try {
+        if (pump) await pump;
+      } catch {
+        // ignore
+      }
+      this.active.delete(requestId);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* helpers                                                                 */
+  /* ---------------------------------------------------------------------- */
+
+  private hideProgressTool(agent: AgentHandle): void {
+    try {
+      this.deps.tools?.set(agent, []);
+    } catch {
+      // revocation is best effort here; the agents.get/turnBoundary guard still denies execution.
+    }
+  }
+
+  /**
+   * M17c: back-fill the durable history of the turn already open at `ready`.
+   * `observeEvent` has no snapshot, so a turn opened before subscription would
+   * otherwise miss its turn/start and early (possibly foreign) inputs. Reads
+   * bounded `events()` pages backwards until the open turn's turn/start is
+   * found, then folds from that turn/start onward into the tracker. Returns
+   * true only when the open turn's start was found and folded.
+   */
+  private async foldOpenTurnBaseline(
+    sessionId: string,
+    cursor: number,
+    tracker: TurnTracker,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const sessions = this.deps.sessions;
+    if (typeof sessions.events !== 'function') return false;
+    const MAX_PAGES = 8;
+    const MAX_RECORDS = 2000;
+    const collected: SessionEvent[] = [];
+    let beforeSeq: number | undefined;
+    let foundStart = false;
+    for (let page = 0; page < MAX_PAGES && !foundStart; page++) {
+      if (signal.aborted) return false;
+      let res: Awaited<ReturnType<NonNullable<typeof sessions.events>>>;
+      try {
+        res = await sessions.events.call(
+          sessions,
+          {
+            address: { kind: 'session', sessionId },
+            throughSeq: cursor,
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            maxMessages: 200,
+            ...(page === 0 ? { turnWindow: { minMessages: 1, minTurns: 1 } } : {}),
+          },
+          signal,
+        );
+      } catch (error) {
+        if (signal.aborted || isCanceledError(error)) return false;
+        return false;
+      }
+      if (signal.aborted) return false;
+      const records: readonly unknown[] = Array.isArray(res?.records) ? res.records : [];
+      const pageEvents: SessionEvent[] = [];
+      for (const record of records) {
+        if (!record || typeof record !== 'object') continue;
+        const r = record as { type?: unknown; event?: unknown };
+        const ev = r.type === 'event' ? r.event : undefined;
+        if (ev && typeof ev === 'object' && typeof (ev as { type?: unknown }).type === 'string') {
+          pageEvents.push(ev as SessionEvent);
+        }
+      }
+      if (pageEvents.length === 0) break;
+      collected.unshift(...pageEvents);
+      if (collected.length > MAX_RECORDS) return false;
+      if (collected.some((event) => event.type === 'turn/start')) {
+        foundStart = true;
+        break;
+      }
+      const seqs = pageEvents
+        .map((event) => (typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : undefined))
+        .filter((seq): seq is number => seq !== undefined);
+      if (seqs.length === 0 || res?.hasMore !== true) break;
+      const earliest = Math.min(...seqs);
+      if (beforeSeq !== undefined && earliest >= beforeSeq) break;
+      beforeSeq = earliest;
+    }
+    if (!foundStart) return false;
+    // Stable chronological order by seq when available (records are already
+    // chronological within each page; pages were prepended in order).
+    const seqOf = (event: SessionEvent): number => (typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : -1);
+    collected.sort((a, b) => seqOf(a) - seqOf(b));
+    let lastTurnStart = -1;
+    for (let index = collected.length - 1; index >= 0; index--) {
+      if (collected[index]!.type === 'turn/start') {
+        lastTurnStart = index;
+        break;
+      }
+    }
+    if (lastTurnStart < 0) return false;
+    for (let index = lastTurnStart; index < collected.length; index++) {
+      if (signal.aborted) return false;
+      tracker.handleEvent(collected[index]!);
+    }
+    return true;
+  }
+
+  /**
+   * Synchronous `session/event` handler (M17a). `turn/end` of our claimed turn
+   * — or the next `turn/start` of the same session — revokes the progress tool
+   * immediately, so the following turn's ToolStep.capture never sees it.
+   */
+  private handleSessionEvent(session: unknown, event: SessionEvent, run: ActiveRun): void {
+    if (!event || typeof event !== 'object') return;
+    if (event.type !== 'turn/end' && event.type !== 'turn/start') return;
+    const agent = run.agent;
+    if (agent === undefined || agent === null || typeof agent !== 'object') return;
+    if (this.disposed || run.state === 'finishing') return;
+    if (!sessionMatchesAgent(session, agent, run.sessionId)) return;
+    const data = event.data !== null && typeof event.data === 'object' && !Array.isArray(event.data)
+      ? (event.data as { turn?: unknown })
+      : {};
+    const eventTurn = typeof data.turn === 'number' && Number.isFinite(data.turn) ? data.turn : undefined;
+    if (event.type === 'turn/end') {
+      if (run.turn !== undefined && eventTurn !== undefined && eventTurn !== run.turn) return;
+      this.hideProgressTool(agent);
+      return;
+    }
+    // A new turn opening for this session means our turn is over (even if its
+    // turn/end frame was missed): hide before the new turn captures tools.
+    if (run.turn !== undefined && (eventTurn === undefined || eventTurn !== run.turn)) {
+      this.hideProgressTool(agent);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Cancellation gate (cancel accepted != turn ended)                       */
+  /* ---------------------------------------------------------------------- */
+
+  private cancelGateMaxMs(): number {
+    const raw = this.deps.cancelGateMaxMs ?? 300_000;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 300_000;
+  }
+
+  /** Real `Session` object of a live Agent (never a sessionId string). */
+  private sessionObjectOf(agent: unknown): object | undefined {
+    if (agent === null || agent === undefined || typeof agent !== 'object') return undefined;
+    const session = (agent as { session?: unknown }).session;
+    return session !== null && session !== undefined && typeof session === 'object' ? (session as object) : undefined;
+  }
+
+  /**
+   * State of the turn boundary for a gated/cancelled turn:
+   *  - 'open': our turn (or, when turn is unknown, some turn) is still open;
+   *  - 'closed': no turn is open, or the open turn is a different (newer) turn;
+   *  - 'unknown': the boundary could not be read (read failure / no Session).
+   * Callers fail safe on 'unknown' (keep the gate / treat as still active).
+   */
+  private turnBoundaryStatus(turn: number | undefined, sessionHint: unknown, sessionId: string): 'open' | 'closed' | 'unknown' {
+    const agents = this.deps.agents;
+    if (!agents) return 'closed';
+    let session: object | undefined = sessionHint !== null && sessionHint !== undefined && typeof sessionHint === 'object'
+      ? (sessionHint as object)
+      : this.sessionObjectOf(agents.get(sessionId));
+    if (session === undefined) {
+      // No live Agent -> no live turn boundary exists.
+      return 'closed';
+    }
+    let boundary: TurnBoundary;
+    try {
+      boundary = agents.turnBoundaryOf(session);
+    } catch {
+      return 'unknown';
+    }
+    if (!boundary || typeof boundary !== 'object') return 'unknown';
+    const open = boundary.openTurnStartSeq !== null && boundary.openTurnStartSeq !== undefined;
+    if (!open) return 'closed';
+    if (turn !== undefined && typeof boundary.lastTurn === 'number' && boundary.lastTurn !== turn) return 'closed';
+    return 'open';
+  }
+
+  private armCancelGate(sessionId: string, turn: number | undefined, agent: AgentHandle | undefined, rpcId: string): void {
+    const agents = this.deps.agents;
+    let liveAgent: unknown = agent;
+    if ((liveAgent === undefined || liveAgent === null) && agents) {
+      try {
+        liveAgent = agents.get(sessionId);
+      } catch {
+        liveAgent = undefined;
+      }
+    }
+    this.cancelGates.set(sessionId, {
+      sessionId,
+      turn,
+      rpcId,
+      session: this.sessionObjectOf(liveAgent),
+      armedAt: this.now(),
+      state: 'cancelling',
+    });
+  }
+
+  /**
+   * Re-read the live state and the turn boundary for a gated session.
+   * H4: only `running` means a turn is active — a live Agent is always
+   * `active:true` (idle live Agent is `{active:true, running:false}`).
+   * The gate clears only when the session is NOT running, our own prompt is
+   * NOT still pending in its queue, AND the turn boundary proves our cancelled
+   * turn is closed. Any read failure keeps the gate (fail safe: never enqueue
+   * work behind an unconfirmed cancel).
+   */
+  private async refreshCancelGate(sessionId: string): Promise<boolean> {
+    const gate = this.cancelGates.get(sessionId);
+    if (!gate) return false;
+    let stateBlocked = true;
+    let ownStillQueued = false;
+    try {
+      const st = await this.deps.sessions.state({ sessionId }, this.disposeController.signal);
+      if (st) {
+        stateBlocked = st.running === true;
+        ownStillQueued = Array.isArray(st.queue) && st.queue.some((item) => item && item.rpcId === gate.rpcId);
+      }
+    } catch {
+      stateBlocked = true;
+    }
+    if (stateBlocked || ownStillQueued) return true;
+    // 'open' or 'unknown' both keep the gate (read failures fail safe).
+    const boundary = this.turnBoundaryStatus(gate.turn, gate.session, sessionId);
+    if (boundary !== 'closed') return true;
+    this.cancelGates.delete(sessionId);
+    return false;
+  }
+
+  /**
+   * Hold a new run on a gated session until the gate clears or the run is
+   * aborted. H5: the safety bound is measured from `gate.armedAt` (when the
+   * gate was created), NOT from when this next task started waiting. Reaching
+   * it returns 'timeout' and NEVER deletes/releases the gate.
+   */
+  private async waitForCancelGate(sessionId: string, signal?: AbortSignal): Promise<'cleared' | 'aborted' | 'timeout'> {
+    const pollRaw = this.deps.cancelGatePollMs ?? Math.min(this.deps.pollIntervalMs ?? 1000, 1000);
+    const pollMs = typeof pollRaw === 'number' && Number.isFinite(pollRaw) && pollRaw > 0 ? pollRaw : 10;
+    const maxMs = this.cancelGateMaxMs();
+    const sleepFn = this.deps.sleep ?? defaultSleep;
+    while (true) {
+      const gate = this.cancelGates.get(sessionId);
+      if (!gate) return 'cleared';
+      if (signal?.aborted || this.disposed) return 'aborted';
+      const stillBlocked = await this.refreshCancelGate(sessionId);
+      if (!this.cancelGates.has(sessionId)) return 'cleared';
+      if (!stillBlocked) return 'cleared';
+      if (signal?.aborted || this.disposed) return 'aborted';
+      const elapsed = this.now() - gate.armedAt;
+      if (Number.isFinite(elapsed) && elapsed >= maxMs) return 'timeout';
+      try {
+        const remaining = Number.isFinite(elapsed) ? Math.max(1, maxMs - elapsed) : pollMs;
+        await sleepFn(Math.min(pollMs, remaining), signal);
+      } catch {
+        return 'aborted';
+      }
+    }
+  }
+
+  private handleClaim(payload: AgentClaimPayload, run: ActiveRun, tracker: TurnTracker, task: TaskRecord): void {
+    if (!payload || typeof payload !== 'object') return;
+    // A claim racing with cancellation must still be recorded (it locates the
+    // turn the cancellation cleanup has to wait for); only a finished run or a
+    // disposed executor ignores claims.
+    if (run.state === 'finishing' || this.disposed) return;
+    let record: { matched: boolean; turn?: number };
+    try {
+      record = tracker.recordClaim(payload);
+    } catch {
+      return;
+    }
+    if (!record.matched || record.turn === undefined) return;
+    if (run.agent === undefined) run.agent = payload.agent;
+    if (run.turn === undefined) run.turn = record.turn;
+    if (task.turn === undefined) task.turn = record.turn;
+    if (run.state === 'submitting' || run.state === 'active') {
+      // Only the exact Agent claimed for this request sees the progress tool.
+      if (run.agent === payload.agent) {
+        try {
+          this.deps.tools?.set(payload.agent, [VOICE_PROGRESS_TOOL_NAME]);
+        } catch {
+          // ignore: visibility best effort, execution still hard-guarded.
+        }
+      }
+    }
+  }
+
+  private tryClassify(tracker: TurnTracker, cancelRequested: boolean): ExecutorResult | undefined {
+    const turn = tracker.targetTurn();
+    if (turn === undefined) return undefined;
+    const facts: AttributionFacts = tracker.facts(turn);
+    return classifyTurn(facts, { cancelRequested });
+  }
+
+  private async finishCancellation(input: {
+    readonly task: TaskRecord;
+    readonly sessionId: string;
+    readonly signal: AbortSignal;
+    readonly tracker: TurnTracker;
+    readonly activeRun: ActiveRun;
+    readonly requestId: string;
+    readonly submitted: boolean;
+    readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+    readonly pollMs: number;
+    readonly pickupGraceMs: number;
+    readonly catchUpMs: number;
+    readonly cancelGraceMs: number;
+    readonly safeOnStatus: (status: 'running' | 'waiting_user' | 'waiting_credential', detail?: string) => void;
+  }): Promise<ExecutorResult> {
+    const { tracker, sessionId, signal, requestId, submitted, pollMs, pickupGraceMs, catchUpMs, cancelGraceMs, activeRun, sleepFn } = input;
+    // M17f: Host unload must stop all target access, even when the run was
+    // first aborted by MOSS (the task signal reason is then not MANAGER_DISPOSED).
+    const unloaded = (): boolean => this.disposed || isManagerDisposedReason(signal.reason);
+    if (unloaded()) return this.disposedResult();
+    if (!submitted) {
+      return { status: 'cancelled', uncertainty: '任务在提交前已取消，未向目标会话写入任何内容。' };
+    }
+    const sessions = this.deps.sessions;
+    // Cleanup must survive the task signal (already aborted) but wake instantly
+    // when the Host begins unloading the plugin.
+    const cleanup = this.disposeController.signal;
+    const retryDelayMs = Math.max(0, Math.min(pollMs, 100));
+
+    let st: SessionState | undefined;
+    let stateError: unknown;
+    try {
+      st = await sessions.state({ sessionId }, cleanup);
+    } catch (error) {
+      stateError = error;
+    }
+    if (unloaded()) return this.disposedResult();
+    if (st && typeof st.cursor === 'number') {
+      await tracker.waitFor(() => tracker.lastSeq >= st!.cursor, { timeoutMs: catchUpMs, signal: cleanup });
+    }
+    if (unloaded()) return this.disposedResult();
+
+    // 1. Remove our own still-pending queue items by item.rpcId === requestId → item.id.
+    //    H6: bounded retries; a persistent failure means the cancellation is
+    //    UNCONFIRMED (our input may still run later) -> ambiguous + gate.
+    let removedCount = 0;
+    const removeErrors: string[] = [];
+    let ownPendingSeen = 0;
+    const queue = Array.isArray(st?.queue) ? st!.queue : [];
+    for (const item of queue) {
+      if (!item || item.rpcId !== requestId) continue;
+      ownPendingSeen += 1;
+      let removed = false;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < CANCEL_RETRY_ATTEMPTS; attempt++) {
+        if (unloaded()) return this.disposedResult();
+        try {
+          // Real rc.4 updateQueue(request) takes no AbortSignal.
+          await sessions.updateQueue({ sessionId, itemId: item.id, action: { kind: 'remove' } });
+          removed = true;
+          break;
+        } catch (error) {
+          if (isQueueItemNotFound(error)) {
+            // Already claimed/removed: fall through to the active-turn check.
+            lastError = undefined;
+            break;
+          }
+          lastError = error;
+          if (attempt < CANCEL_RETRY_ATTEMPTS - 1) {
+            try {
+              await sleepFn(retryDelayMs, cleanup);
+            } catch {
+              // abort/dispose: re-checked below
+            }
+            if (unloaded()) return this.disposedResult();
+          }
+        }
+      }
+      if (removed) removedCount += 1;
+      else if (lastError !== undefined) removeErrors.push(describeError(lastError));
+    }
+    if (unloaded()) return this.disposedResult();
+
+    // 1b. If a removal failed, re-read state to see whether our input is in
+    //     fact still pending in the queue.
+    let ownStillQueued = false;
+    if (removeErrors.length > 0) {
+      let queueStateAfter: SessionState | undefined;
+      try {
+        queueStateAfter = await sessions.state({ sessionId }, cleanup);
+      } catch {
+        queueStateAfter = undefined;
+      }
+      if (unloaded()) return this.disposedResult();
+      if (queueStateAfter === undefined) {
+        // Cannot prove the queue item is gone -> treat removal as failed.
+        ownStillQueued = true;
+      } else {
+        st = queueStateAfter;
+        ownStillQueued = Array.isArray(queueStateAfter.queue) && queueStateAfter.queue.some((item) => item && item.rpcId === requestId);
+        if (!ownStillQueued) removeErrors.length = 0;
+      }
+    }
+    const removeNote = removeErrors.length > 0 ? `（移除排队输入时有错误：${removeErrors.join('；')}）` : '';
+    const classifyOurTurn = (turn: number): ExecutorResult | undefined =>
+      classifyTurn(tracker.facts(turn), { cancelRequested: true });
+
+    // 2. Our turn already ended (possibly completed before the cancel took effect).
+    let turn = tracker.targetTurn();
+    if (turn !== undefined && tracker.isEnded(turn)) {
+      const done = classifyOurTurn(turn);
+      if (done) return done;
+    }
+
+    // H4: only `running` marks an active turn (`active` just means a live Agent exists).
+    const activeNow = st !== undefined && st.running === true;
+
+    // If no turn is attributed yet but the session is running, the claim may be racing with the abort.
+    // Wait briefly for the claim/user message, unless we just proved our item was still queued and removed.
+    let t = turn;
+    if (t === undefined && activeNow && !(removedCount > 0 && ownPendingSeen > 0)) {
+      await tracker.waitFor(() => tracker.targetTurn() !== undefined, { timeoutMs: pickupGraceMs, signal: cleanup });
+      if (unloaded()) return this.disposedResult();
+      t = tracker.targetTurn();
+      if (t !== undefined && tracker.isEnded(t)) {
+        const done = classifyOurTurn(t);
+        if (done) return done;
+      }
+    }
+
+    // 3. An open turn is ours → cancel the session (accepted is not completion; observe turn/end).
+    if (t !== undefined) {
+      let open = !tracker.isEnded(t);
+      if (open) {
+        // If the state snapshot says the session is already idle, give turn/end a brief moment to arrive.
+        if (!activeNow) {
+          await tracker.waitFor(() => tracker.isEnded(t!), { timeoutMs: Math.min(pollMs, 150), signal: cleanup });
+          if (unloaded()) return this.disposedResult();
+          open = !tracker.isEnded(t);
+        }
+        if (!open) {
+          const done = classifyOurTurn(t);
+          if (done) return done;
+        }
+      }
+      if (open) {
+        // H6: bounded retries for a rejected/throwing cancel(); a rejection is
+        // never treated as a confirmed cancellation by itself.
+        let cancelError: unknown;
+        let cancelAccepted = false;
+        for (let attempt = 0; attempt < CANCEL_RETRY_ATTEMPTS && !cancelAccepted; attempt++) {
+          if (unloaded()) return this.disposedResult();
+          if (tracker.isEnded(t)) break;
+          try {
+            // Real rc.4 cancel(request) takes no AbortSignal.
+            await sessions.cancel({ sessionId });
+            cancelAccepted = true;
+            break;
+          } catch (error) {
+            cancelError = error;
+            if (attempt < CANCEL_RETRY_ATTEMPTS - 1) {
+              try {
+                await sleepFn(retryDelayMs, cleanup);
+              } catch {
+                // abort/dispose: re-checked below
+              }
+              if (unloaded()) return this.disposedResult();
+            }
+          }
+        }
+        if (unloaded()) return this.disposedResult();
+        if (tracker.isEnded(t)) {
+          const done = classifyOurTurn(t);
+          if (done) return done;
+        }
+        if (cancelAccepted) {
+          await tracker.waitFor(() => tracker.isEnded(t!), { timeoutMs: cancelGraceMs, signal: cleanup });
+          if (unloaded()) return this.disposedResult();
+          if (tracker.isEnded(t)) {
+            const done = classifyOurTurn(t);
+            if (done) return done;
+          }
+          const facts = tracker.facts(t);
+          const partial = facts.partialText;
+          // Grace expired without turn/end. "accepted" is NOT completion:
+          // re-read state + turnBoundary and decide whether the turn is still
+          // running. If it is (or a read fails), keep the task explicitly in
+          // the cancelling state (ambiguous, never "cancelled/completed") and
+          // hold the same-target queue gate until the turn really ends.
+          let stateAfter: SessionState | undefined;
+          try {
+            stateAfter = await sessions.state({ sessionId }, cleanup);
+          } catch {
+            stateAfter = undefined;
+          }
+          if (unloaded()) return this.disposedResult();
+          const boundaryAfter = this.turnBoundaryStatus(t, this.sessionObjectOf(activeRun.agent), sessionId);
+          const stateActive = stateAfter === undefined ? true : stateAfter.running === true;
+          const pendingOwnAfter = stateAfter !== undefined
+            && Array.isArray(stateAfter.queue)
+            && stateAfter.queue.some((item) => item && item.rpcId === requestId);
+          const stillActive = stateActive || pendingOwnAfter || boundaryAfter !== 'closed';
+          if (stillActive) {
+            this.armCancelGate(sessionId, t, activeRun.agent, requestId);
+            const text = '已向目标会话发出取消请求且被接受，但宽限期满后该 turn 仍在运行（cancelling）或无法确认已终止；取消请求被接受不等于任务已终止，结果尚未确认，已暂缓发往该会话的下一任务，请到目标会话确认。';
+            return partial !== undefined
+              ? { status: 'ambiguous', result: partial, uncertainty: `${text}（仅保留已输出的部分内容。）` }
+              : { status: 'ambiguous', uncertainty: text };
+          }
+          // The turn is demonstrably over even though turn/end never arrived.
+          return partial !== undefined
+            ? { status: 'cancelled', result: partial, uncertainty: '已请求取消；宽限期满后目标会话已不再运行本任务的 turn（未观察到 turn/end 事件），仅保留已输出的部分内容，结果可能不完整。' }
+            : { status: 'cancelled', uncertainty: '已请求取消；宽限期满后目标会话已不再运行本任务的 turn（未观察到 turn/end 事件），结果不确定。' };
+        }
+        // cancel() threw on every bounded attempt. Re-read state + boundary:
+        // if the turn is demonstrably over, the cancellation is confirmed;
+        // otherwise it is UNCONFIRMED -> ambiguous + gate (never "cancelled").
+        const facts = tracker.facts(t);
+        const partial = facts.partialText;
+        let stateAfter: SessionState | undefined;
+        try {
+          stateAfter = await sessions.state({ sessionId }, cleanup);
+        } catch {
+          stateAfter = undefined;
+        }
+        if (unloaded()) return this.disposedResult();
+        const boundaryAfter = this.turnBoundaryStatus(t, this.sessionObjectOf(activeRun.agent), sessionId);
+        const stateActive = stateAfter === undefined ? true : stateAfter.running === true;
+        const pendingOwnAfter = stateAfter !== undefined
+          && Array.isArray(stateAfter.queue)
+          && stateAfter.queue.some((item) => item && item.rpcId === requestId);
+        const stillActive = stateActive || pendingOwnAfter || boundaryAfter !== 'closed';
+        const detail = `取消请求未被接受：${describeError(cancelError)}${removeNote}`;
+        if (!stillActive) {
+          return partial !== undefined
+            ? { status: 'cancelled', result: partial, uncertainty: `${detail}；随后确认目标会话已不再运行本任务的 turn，任务已取消，仅保留已输出的部分内容。` }
+            : { status: 'cancelled', uncertainty: `${detail}；随后确认目标会话已不再运行本任务的 turn，任务已取消。` };
+        }
+        this.armCancelGate(sessionId, t, activeRun.agent, requestId);
+        const text = `${detail}；取消未被确认，无法确认任务已终止，结果不确定，已暂缓发往该会话的下一任务并保留取消门禁，请到目标会话确认后再处理。`;
+        return partial !== undefined
+          ? { status: 'ambiguous', result: partial, uncertainty: `${text}（仅保留已输出的部分内容。）` }
+          : { status: 'ambiguous', uncertainty: text };
+      }
+    }
+
+    // 4. Active turn (if any) is not ours, or there is no open turn: never cancel a foreign turn.
+    //    H6: if our own queued input is still pending (queue removal failed
+    //    persistently), the cancellation is unconfirmed -> ambiguous + gate.
+    if (ownStillQueued) {
+      this.armCancelGate(sessionId, undefined, activeRun.agent, requestId);
+      const text = `取消未被确认：移除本任务尚未开始的排队输入失败${removeNote}；本任务的输入可能仍留在目标会话队列中，结果不确定，已暂缓发往该会话的下一任务并保留取消门禁，请到目标会话确认后再处理。`;
+      return { status: 'ambiguous', uncertainty: text };
+    }
+    let uncertainty: string;
+    if (removedCount > 0) {
+      uncertainty = `任务已取消：已移除本任务尚未开始的排队输入，未打断会话中其他来源的 turn。${removeNote}`;
+    } else if (activeNow) {
+      uncertainty = '任务已取消：当前活跃 turn 不属于本任务，未打断它。';
+    } else if (stateError !== undefined || st === undefined) {
+      // Could not read the session state and have no other confirmation: fail
+      // closed rather than releasing the serial queue on an unconfirmed cancel.
+      this.armCancelGate(sessionId, undefined, activeRun.agent, requestId);
+      const reason = stateError !== undefined
+        ? `读取会话状态失败（${describeError(stateError)}）`
+        : '读取会话状态失败（无状态快照）';
+      return {
+        status: 'ambiguous',
+        uncertainty: `取消未被确认：${reason}，且未观察到属于本任务的 turn 终态；已保留取消门禁，需人工到目标会话确认后再处理。`,
+      };
+    } else {
+      uncertainty = '任务已取消：未发现本任务待执行或进行中的 turn。';
+    }
+    return { status: 'cancelled', uncertainty };
+  }
+}
+
+/** Resolve true once ready is signalled, false when the signal aborts first. */
+function awaitReady(ready: Promise<void>, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    const onAbort = (): void => done(false);
+    signal.addEventListener('abort', onAbort, { once: true });
+    ready.then(() => done(!signal.aborted));
+  });
+}
+
+/** Combine two abort signals into one that aborts with the first reason. */
+function combineSignals(primary: AbortSignal, secondary: AbortSignal): AbortSignal {
+  if (primary.aborted) return primary;
+  if (secondary.aborted) return secondary;
+  const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  if (typeof anyFn === 'function') {
+    try {
+      return anyFn.call(AbortSignal, [primary, secondary]);
+    } catch {
+      // fall through to the manual combiner
+    }
+  }
+  const controller = new AbortController();
+  const cleanup = (): void => {
+    primary.removeEventListener('abort', onPrimary);
+    secondary.removeEventListener('abort', onSecondary);
+  };
+  const onPrimary = (): void => {
+    cleanup();
+    controller.abort(primary.reason);
+  };
+  const onSecondary = (): void => {
+    cleanup();
+    controller.abort(secondary.reason);
+  };
+  primary.addEventListener('abort', onPrimary, { once: true });
+  secondary.addEventListener('abort', onSecondary, { once: true });
+  return controller.signal;
+}
+
+/** True when a Cordis `session/event` Session object is the given Agent's session. */
+function sessionMatchesAgent(session: unknown, agent: AgentHandle, sessionId: string): boolean {
+  if (session === null || session === undefined || typeof session !== 'object') return false;
+  const agentSession = (agent as { session?: unknown }).session;
+  if (agentSession !== undefined && agentSession !== null && typeof agentSession === 'object' && session === agentSession) {
+    return true;
+  }
+  const id = (session as { id?: unknown }).id;
+  return typeof id === 'string' && id === sessionId;
+}
+
+/** Re-exported for tests that want to drive the tracker directly. */
+export { TurnTracker, classifyTurn, RESULT_ATTRIBUTION_WARNING } from './turn-tracker.js';
+export type { SessionEvent };
