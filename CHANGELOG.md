@@ -1,5 +1,15 @@
 # 更新记录
 
+## v0.0.2 — 2026-12-25
+
+### 修复
+
+- **续接旧 MOSS 会话被拒导致通话立即失败**：MOSS 会话与 attach 时的 `user` 身份双向绑定；当默认 `user` 变化（例如改名或设置了新的稳定 userId）后，插件仍会拿旧 `user` 的会话 id 去续接，被服务端以 `1008 Session request rejected` 直接关闭。现在首次 attach 与通话中重连的"续接"被拒时，会自动新开一条连接用全新会话重试一次（最多一次、不循环），并且只在 `user` 与记录一致时才自动续接（`manager-state.json` 新增 `lastMossUserId`；没有该字段的旧状态视为不可信，走全新会话）。
+
+### 安装
+
+- **`@mossai/mosslive` 改为可选依赖**：它只被 `scripts/probe/` 的探针脚本使用，而其平台限制（仅 darwin/linux）会让 Windows 上 `npm install` 直接失败。改为可选依赖后 Windows 可正常安装与构建；缺少该 SDK 时构建与全部测试均通过。在 Windows 上运行探针需先执行 `npm install --force --os=linux`，跑完用 `npm ci` 恢复。
+
 ## v0.0.1 — 2026-12-25
 
 **首个公开版本。** 此前为私有开发，git 历史未公开；本版本起的仓库历史可供追溯。

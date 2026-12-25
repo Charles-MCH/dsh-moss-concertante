@@ -4,8 +4,10 @@
 
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE) [![Node](https://img.shields.io/badge/Node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933?logo=nodedotjs&logoColor=white) ![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--alpha.1-4D6BFE) [![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)](./android/README.md) ![MOSS-Live](https://img.shields.io/badge/Voice-MOSS--Live-0B7285) ![Tailscale](https://img.shields.io/badge/Remote-Tailscale-242424?logo=tailscale&logoColor=white)
 
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+
 ## 简介
-MOSS 协奏（MOSS Concertante）是 DeepSeek Harness 的全局语音前台：整个 DSH 同时只保持一通 MOSS-Live 全双工语音通话，你用语音下达的任务会被派发到你选定的 DSH 会话里执行。桌面端是一个浮层面板，手机端是原生 Android 客户端，经 Tailscale 私网接入。当前版本 0.0.1，MIT 许可。
+MOSS 协奏（MOSS Concertante）是 DeepSeek Harness 的全局语音前台：整个 DSH 同时只保持一通 MOSS-Live 全双工语音通话，你用语音下达的任务会被派发到你选定的 DSH 会话里执行。桌面端是一个浮层面板，手机端是原生 Android 客户端，经 Tailscale 私网接入。当前版本 0.0.2，MIT 许可。
 
 ## 功能介绍
 - **一通全局通话**：整个 DSH 同时只有一通 MOSS-Live 全双工通话，不随当前对话切换；任务经 MOSS 官方委派进入你选定的白名单会话，由该会话的主代理执行。未送达的回执本地排队，下次通话取回摘要。
@@ -24,11 +26,7 @@ MOSS 协奏（MOSS Concertante）是 DeepSeek Harness 的全局语音前台：�
 3. 在 DSH 中添加该本地目录的插件并启用。
 4. 在 DSH 设置中完成 MOSS 凭据等配置，即可开始通话。
 
-> **Windows 说明**：`@mossai/mosslive` 是可选依赖，Windows 上 `npm install` 会自动跳过它，插件的构建、测试与运行都不需要它；只有 `scripts/probe/` 的探针脚本需要，届时在仓库根目录执行 `npm install --force --os=linux` 安装，探针跑完可用 `npm ci` 恢复默认跳过状态。
-
-## 使用
-### 桌面端
-启用插件后，桌面右下角会出现全局语音胶囊，展开即浮层面板。在面板里可以开始/加入全局通话、静音、打断播报、挂断，查看任务状态、结果与实时字幕，并直接处理审批卡片、提问与凭据提醒；只有你本人能明确批准或拒绝审批，意图审批只能由人处理。本机通话使用电脑的麦克风和扬声器，首次使用需在浏览器中允许麦克风权限，浏览器也需支持现代 Web Audio 能力。
+> **Windows 说明**：`scripts/probe/` 的探针脚本需要是可选依赖`@mossai/mosslive`，届时在仓库根目录执行 `npm install --force --os=linux` 安装，探针跑完可用 `npm ci` 恢复默认跳过状态。
 
 ### Android 端
 1. 安装 Android 客户端 APK，构建与安装方法见 [`android/README.md`](./android/README.md)。
@@ -36,7 +34,7 @@ MOSS 协奏（MOSS Concertante）是 DeepSeek Harness 的全局语音前台：�
 3. 用手机扫码完成配对。
 4. 开始通话。
 
-手机与桌面共享同一通全局通话；手机端挂断会结束这通通话并同步到桌面端。远程使用需电脑与手机处于同一 Tailscale tailnet，并在 DSH 设置中开启 Tailscale 绑定。
+手机与桌面共享同一全局通话，需电脑与手机处于同一局域网或 Tailscale tailnet 下。
 
 ## 注意事项
 - **网络边界**：网关默认只监听本机回环 `127.0.0.1:17862`，Tailscale 绑定默认关闭；需要远程时只绑定本机 Tailscale 地址，**不要把端口暴露到公网**。修改端口或绑定后需重载插件或重启 DSH。
@@ -52,7 +50,7 @@ MOSS 协奏（MOSS Concertante）是 DeepSeek Harness 的全局语音前台：�
 
 | 项目（链接 + 版本） | 功能定位 | 适合谁 |
 | --- | --- | --- |
-| **[dsh-moss-concertante](https://github.com/Charles-MCH/dsh-moss-concertante)**（本项目，v0.0.1） | DSH 全局语音前台：整个 DSH 共用一通 MOSS-Live 全双工通话，任务派发到选定会话；桌面浮层面板，原生 Android 客户端经 Tailscale 私网接入 | 要全局长听、在手机上处理审批与凭据，并希望只走私网远程接入的人 |
+| **[dsh-moss-concertante](https://github.com/Charles-MCH/dsh-moss-concertante)**（本项目，v0.0.2） | DSH 全局语音前台：整个 DSH 共用一通 MOSS-Live 全双工通话，任务派发到选定会话；桌面浮层面板，原生 Android 客户端经 Tailscale 私网接入 | 要全局长听、在手机上处理审批与凭据，并希望只走私网远程接入的人 |
 | [dsh-moss-live](https://github.com/HudsonHuang/dsh-moss-live)（npm 0.1.5 · 2026-12-02） | DSH 会话内的全双工语音面板，任务交给子代理；无原生 App、无远程入口 | 只在 DSH 会话内用语音、想走最短接入链路的人 |
 | [dsh-realtime-assistant](https://github.com/776138506/dsh-realtime-assistant)（npm 0.2.1 · 2026-12-17） | MOSS Live / OpenAI Realtime 双协议，复用 DSH Go 原生电话按钮与通话页 | 已用 DSH Go、需要双协议实时语音的人 |
 | [Jev-Interaction](https://github.com/native-bond-lab/Jev-Interaction)（v0.5.2 · 2026-12-16） | 可编程话轮的全双工语音层，支持 Claude Code / DSH，语音栈可替换 | 想自行调整话轮策略或替换语音栈的开发者 |

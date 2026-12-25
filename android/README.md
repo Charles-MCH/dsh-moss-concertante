@@ -2,7 +2,7 @@
 
 原生 Kotlin + Jetpack Compose 的远程通话客户端，对接仓库根目录 [`docs/client-protocol.md`](../docs/client-protocol.md) 定义的 `moss-concertante.v1` 网关（`dsh-moss-concertante` 插件自有的 `node:http` + `ws` 服务器）。不使用 WebView / Capacitor；音频采集、播放、WebSocket、前台服务均为 Android 原生实现。
 
-- 版本：`versionName 0.0.1`（`versionCode 1`）；插件与 Android 客户端版本号统一。
+- 版本：`versionName 0.0.2`（`versionCode 1`）；插件与 Android 客户端版本号统一。
 - 包名 / applicationId：`com.mossconcertante`；debug 与 release 都自签，不上架应用商店。
 - `minSdk 26`（Android 8.0）、`targetSdk 35`、`compileSdk 35`。
 - Kotlin 2.0.21、AGP 8.7.3、Gradle 8.11.1（wrapper）、Compose BOM 2024.12.01（Material3）。

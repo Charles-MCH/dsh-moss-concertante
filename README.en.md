@@ -4,8 +4,10 @@
 
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE) [![Node](https://img.shields.io/badge/Node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933?logo=nodedotjs&logoColor=white) ![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--alpha.1-4D6BFE) [![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)](./android/README.md) ![MOSS-Live](https://img.shields.io/badge/Voice-MOSS--Live-0B7285) ![Tailscale](https://img.shields.io/badge/Remote-Tailscale-242424?logo=tailscale&logoColor=white)
 
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+
 ## Introduction
-MOSS Concertante is a global voice foreground for DeepSeek Harness: the entire DSH keeps only one MOSS-Live full-duplex voice call at a time, and the tasks you issue by voice are dispatched to the DSH session you select. On the desktop it is a floating panel; on the phone it is a native Android client that connects over a private Tailscale network. Current version: 0.0.1, MIT licensed.
+MOSS Concertante is a global voice foreground for DeepSeek Harness: the entire DSH keeps only one MOSS-Live full-duplex voice call at a time, and the tasks you issue by voice are dispatched to the DSH session you select. On the desktop it is a floating panel; on the phone it is a native Android client that connects over a private Tailscale network. Current version: 0.0.2, MIT licensed.
 
 ## Features
 - **One global call**: the entire DSH has only one MOSS-Live full-duplex call at a time, and the entry point does not follow the current conversation. Tasks are delivered through MOSS's official client delegation into the whitelisted session you select and executed by that session's main agent. Undelivered receipts are queued locally and recovered as a summary on the next call.
