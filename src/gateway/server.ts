@@ -57,6 +57,9 @@ import type {
   TranscriptLine,
 } from './ports.js';
 import type { CredentialRequestNotice } from '../credentials/tools.js';
+import { GatewayVoiceEventStreams } from './events.js';
+import { VOICE_EVENTS_HEARTBEAT_MS, VOICE_EVENTS_MAX_QUEUE } from '../voice-activity-sse.js';
+import type { VoiceActivitySource } from '../voice-activity-sse.js';
 
 // ---------------------------------------------------------------------------
 // ws (loaded via createRequire so the module runs from TS source and dist/)
@@ -908,6 +911,16 @@ export interface RemoteGatewayOptions {
   inboundTokenCheckIntervalMs?: number;
   maxWsPayloadBytes?: number;
   disposeGraceMs?: number;
+  /**
+   * Read-only voice activity SSE (`GET /events`) heartbeat interval in ms
+   * (default 15000). Test/advanced seam only; the contract fixes the default.
+   */
+  voiceEventsHeartbeatMs?: number;
+  /**
+   * Read-only voice activity SSE (`GET /events`) per-connection pending-delta
+   * queue bound (default 64). Test/advanced seam only.
+   */
+  voiceEventsMaxQueue?: number;
 }
 
 export interface GatewayAddress {
@@ -1717,6 +1730,8 @@ export class RemoteGateway {
   private readonly maxWsPayloadBytes: number;
   private readonly disposeGraceMs: number;
   private readonly allowTestAddresses: boolean;
+  /** Read-only voice activity SSE connections (`GET /events`, contract v1). */
+  private readonly voiceEvents: GatewayVoiceEventStreams;
 
   private readonly conns = new Set<ClientConnection>();
   private readonly listeners: HttpListener[] = [];
@@ -1872,6 +1887,10 @@ export class RemoteGateway {
     );
     this.maxWsPayloadBytes = numberOption(options.maxWsPayloadBytes, GATEWAY_DEFAULTS.maxWsPayloadBytes, 'maxWsPayloadBytes', 1024, 64 * 1024 * 1024);
     this.disposeGraceMs = numberOption(options.disposeGraceMs, GATEWAY_DEFAULTS.disposeGraceMs, 'disposeGraceMs', 0, 60_000);
+    this.voiceEvents = new GatewayVoiceEventStreams({
+      heartbeatMs: numberOption(options.voiceEventsHeartbeatMs, VOICE_EVENTS_HEARTBEAT_MS, 'voiceEventsHeartbeatMs', 1, 3_600_000),
+      maxQueue: numberOption(options.voiceEventsMaxQueue, VOICE_EVENTS_MAX_QUEUE, 'voiceEventsMaxQueue', 1, 100_000),
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -3625,6 +3644,12 @@ export class RemoteGateway {
       if (conn.closed) continue;
       if (conn.authKind === 'token' && conn.tokenHash === tokenHash) this.closeUnauthorized(conn);
     }
+    // Read-only /events responses bound to the same token end immediately.
+    try {
+      this.voiceEvents.closeByTokenHash(tokenHash);
+    } catch (error) {
+      this.logError('closing revoked voice event streams failed', error);
+    }
   }
 
   private currentRevocationEpoch(): number | null {
@@ -3744,6 +3769,10 @@ export class RemoteGateway {
       clearInterval(this.livenessTimer);
       this.livenessTimer = null;
     }
+    // End every read-only voice activity SSE response before tearing down the
+    // host subscriptions / HTTP listeners. Each close unsubscribes its tracker
+    // listener and clears its heartbeat timer synchronously.
+    this.voiceEvents.closeAll();
     // Stop host events first so no new audio/state is queued during shutdown.
     const disposers = this.hostDisposers.splice(0);
     for (const dispose of disposers) {
@@ -4118,6 +4147,12 @@ export class RemoteGateway {
         return;
       }
 
+      if (path === '/events') {
+        if (method !== 'GET') return this.methodNotAllowed(res, 'GET');
+        this.handleVoiceEventsRequest(res, presented);
+        return;
+      }
+
       this.sendError(res, 404, 'not-found', '未知端点');
     } catch (error) {
       if (error instanceof HttpError) {
@@ -4139,6 +4174,43 @@ export class RemoteGateway {
   /** Throw a 503 HttpError when the gateway started disposing while a handler awaited. */
   private assertNotDisposed(): void {
     if (this.disposed) throw new HttpError(503, 'service-unavailable', '网关正在关闭');
+  }
+
+  /**
+   * GET /events — read-only voice activity SSE (contract v1).
+   *
+   * Reached only after handleRequest's normal device-Bearer gate (and the
+   * source/Origin allowlists + per-source auth-failure throttling, in that
+   * order): there is no loopback exemption and audio tickets are never
+   * considered here. Frames, the bounded queue/resync and the heartbeat are
+   * owned by GatewayVoiceEventStreams (docs/voice-status.md §4.2); the
+   * response never gets `Connection: close` or a `Content-Length`. Periodic
+   * re-check, immediate revocation and dispose close these connections via
+   * recheckConnections(), handleTokenRevoked() and doDispose().
+   */
+  private handleVoiceEventsRequest(res: ServerResponse, token: string | null): void {
+    if (token === null) {
+      this.sendError(res, 401, 'unauthorized', '缺少或无效的 Bearer 令牌');
+      return;
+    }
+    const host = this.host;
+    if (typeof host.onVoiceActivity !== 'function' || typeof host.getVoiceActivitySnapshot !== 'function') {
+      this.sendError(res, 501, 'voice-events-unavailable', '当前宿主未提供只读语音状态流');
+      return;
+    }
+    try {
+      this.voiceEvents.open(host as unknown as VoiceActivitySource, res, { token, tokenHash: sha256Hex(token) });
+    } catch (error) {
+      this.logError('voice events stream failed', error);
+      if (!res.headersSent) this.sendError(res, 500, 'internal', '网关内部错误');
+      else {
+        try {
+          res.destroy();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   }
 
   /**
@@ -4990,6 +5062,16 @@ export class RemoteGateway {
         if (conn.authKind !== 'token') continue;
         const result = await this.verifyTokenForRequest(conn.token);
         if (result === 'invalid' && !conn.closed) this.closeUnauthorized(conn);
+      }
+      // Read-only /events responses are device-token authenticated as well:
+      // end them as soon as the periodic re-check (or an expired cache entry)
+      // reports the token invalid — the same 'invalid' rule as established
+      // WebSockets; a transient verification 'error' does not cut healthy
+      // streams.
+      for (const eventConn of this.voiceEvents.list()) {
+        if (eventConn.closed || this.disposed) continue;
+        const result = await this.verifyTokenForRequest(eventConn.token);
+        if (result === 'invalid' && !eventConn.closed) eventConn.close();
       }
       // Fallback reconcile for host-side reminder expiry (TTL prune) that may
       // not emit a state change: pendingCredentialRequests() prunes on read,

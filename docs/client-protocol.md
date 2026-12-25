@@ -8,6 +8,7 @@
 - 网关是插件自己的 `node:http` + `ws` 服务器，**不经过 DSH WebServer**，也不直接连接 MOSS；它只通过一组 Host 侧端口与管理器交互。
 - 接入方式是 **Tailscale WireGuard 加密链路 + 插件令牌**；网关不提供 HTML 页面、不启用 CORS、不使用 Cookie，也不接受 URL 查询参数里的长期令牌（唯一例外是仅回环可用的 `?ticket=`，见 §2.3）。
 - 桌面端的状态、设置、会话选择、凭据管理等控制面走 DSH `connection.rpc` 的 owner-only 通道 `/moss-concertante`，不经过本网关。网关只承担远程音频、远程通话控制与交互/凭据推送。
+- 只读语音状态流（语义 `phase`、进程内订阅、本机 owner-only SSE `/api/moss-concertante/events` 与网关只读 `GET /events`）另有独立契约，见 [voice-status.md](./voice-status.md)；它不改变本文的 RPC 与 `/audio` 协议。
 
 ### 三端职责边界
 
@@ -173,12 +174,12 @@ Content-Type: application/json   # 仅在带 body 时需要；无 body 时可省
 通用约定：
 
 - 基础 URL：`http://<tailscale-ip>:17862` 或 `http://127.0.0.1:17862`（桌面本机）。
-- 所有响应均为 `application/json; charset=utf-8`，并带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`。**不发送任何 CORS 响应头**；浏览器跨源直接调用 HTTP API 会被预检拦截。
+- 除只读 SSE `GET /events`（见 §3.1 与 [voice-status.md](./voice-status.md) §4.2）外，所有响应均为 `application/json; charset=utf-8`，并带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`。**不发送任何 CORS 响应头**；浏览器跨源直接调用 HTTP API 会被预检拦截。
 - 除 `POST /pairing/redeem` 外，所有 `POST` 必须带 `Content-Type: application/json`（可带 `; charset=utf-8` 参数）；否则在读取 body 前直接 `415 unsupported-media-type` 并关闭连接。`POST /pairing/redeem` 的请求体可完全省略（不要求 Content-Type）；带 body 时须为 `application/json` 的 JSON 对象（`{}` 或 `{"label":"..."}`），非 JSON 对象/非法 label → `400 bad-request` 且**不消费**配对令牌；Content-Type 明确非 JSON → `415`，超长 → `413`。
 - 请求体上限：`POST /credentials` 为 **64 KiB（65536 字节）**；其余 POST 为 **1 MiB（1048576 字节）**。超过返回 `413 payload-too-large` 并关闭连接（不读取/不回显 body）。body 为空时，`/control/interrupt`、`/control/call.start`、`/control/call.stop` 与 `POST /pairing/redeem` 按空对象处理，其余 POST 按 JSON 解析失败/请求无效处理。
 - `GET` 请求不应带 body，也不需要 Content-Type。
 - 方法不匹配返回 `405 method-not-allowed` 并带 `Allow` 头；未知端点（已认证后）返回 `404 not-found`。
-- **HTTP 连接语义**：所有响应默认带 `Connection: close`，服务器在响应后真正关闭连接；**唯一例外是成功的 `GET /state`（200）**保留 keep-alive（供诊断/外部轮询；Android 与桌面浮层均不用它轮询）。客户端不得复用已关闭的连接。
+- **HTTP 连接语义**：所有一次性响应默认带 `Connection: close`，服务器在响应后真正关闭连接；**例外是成功的 `GET /state`（200）**保留 keep-alive（供诊断/外部轮询；Android 与桌面浮层均不用它轮询），以及 **`GET /events`（200）**这一 SSE 长连接（`Connection: keep-alive`、无 `Content-Length`，在连接/吊销/网关 dispose 前持续发送帧）。客户端不得复用已关闭的连接。
 - 网关无状态；所有 HTTP 结果都实时读写 host 端口。
 
 ### 3.1 端点表
@@ -186,6 +187,7 @@ Content-Type: application/json   # 仅在带 body 时需要；无 body 时可省
 | 方法与路径 | 认证 | 请求体 | 成功响应 |
 | --- | --- | --- | --- |
 | `GET /state` | Bearer | 无 | `200 {"state": CallState, "globalMuted": boolean, "mutedConnections": {"<connectionId>": boolean}}`（`mutedConnections` 为**有效**静音汇总，仅此显式查询/诊断返回） |
+| `GET /events` | Bearer（设备令牌；无回环豁免，不接受 audio ticket） | 无 | `200 text/event-stream; charset=utf-8`：只读语音状态 SSE（首帧 `snapshot`，之后 `delta`；`event: voice` + `id: <seq>` + `data: VoiceActivityEvent`；每 15 s 心跳 `: ping`；有界队列 64 + 溢出补最新快照；周期重验、吊销即关）。契约与生命周期见 [voice-status.md](./voice-status.md) §4.2 |
 | `GET /interactions` | Bearer | 无 | `200 {"interactions": InteractionRequest[]}` |
 | `POST /interactions/:id/answer` | Bearer | `InteractionAnswer`（见 3.3） | `200 {"ok":true,"requestId":"...","accepted":true}` |
 | `POST /credentials` | Bearer | `{"ref","value","allowBackendModelRead"?}` | `200 {"ok":true,"ref":"...","configured":true}` |

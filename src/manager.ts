@@ -122,6 +122,15 @@ import {
 } from './rpc.js';
 import type { MossVoicesPage, MossVoicePreview, MossVoicePreviewResult } from './rpc.js';
 import type { AudioUplinkResult, GatewayHostPort, GatewayMuteState, GatewayUplinkDiagnostics } from './gateway/ports.js';
+import { VoiceActivityTracker } from './voice-activity.js';
+import type {
+  VoiceActivityEvent,
+  VoiceActivitySample,
+  VoicePlaybackState,
+  VoiceRunKind,
+  VoiceRunIdSource,
+  VoiceRunEndReason,
+} from './voice-activity.js';
 
 /* -------------------------------------------------------------------------- */
 /* Constants, errors, small helpers                                            */
@@ -1152,6 +1161,8 @@ export class GlobalVoiceManager implements SettingsPort {
    * closing `audioEnd`).
    */
   private bufferedAudio: VoiceAudioChunk | null = null;
+  /** Call generation the held `bufferedAudio` chunk belongs to (voice activity epoch isolation). */
+  private bufferedAudioEpoch: number | null = null;
   /** Runs for which a true terminal was already signalled (duplicate terminals are ignored). Bounded. */
   private readonly endedAudioRuns = new Set<string>();
   /**
@@ -1163,7 +1174,7 @@ export class GlobalVoiceManager implements SettingsPort {
    */
   private readonly scopeEndedRuns = new Set<string>();
   /** H-1 receipt fallback timers: runId -> pending auto `playback.completed`. */
-  private readonly playbackCompletedTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; turnId?: string }>();
+  private readonly playbackCompletedTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; turnId?: string; callEpoch: number }>();
   /** Runs for which a client `playedRun` receipt was already forwarded. Bounded. */
   private readonly clientCompletedRuns = new Set<string>();
   /** Runs for which the Host auto-fallback already sent `playback.completed`. Bounded. */
@@ -1180,7 +1191,24 @@ export class GlobalVoiceManager implements SettingsPort {
   private readonly audioOutListeners = new Set<(chunk: VoiceAudioChunk) => void>();
   private readonly transcriptListeners = new Set<(line: TranscriptEvent) => void>();
   /** Listeners that want a standalone `audioEnd` signal (true terminal after the carrier was flushed with scopeEnd). */
-  private readonly runEndListeners = new Set<(info: { runId: string }) => void>();
+  private readonly runEndListeners = new Set<(info: { runId: string; callEpoch?: number }) => void>();
+  /**
+   * Read-only voice activity tracker (contract v1). It stores only ids, enums,
+   * counters and timestamps — never PCM, text, tool arguments or payloads.
+   * Every observer call is synchronous and guarded: it can never affect the
+   * voice hot path.
+   */
+  private readonly voiceActivity: VoiceActivityTracker;
+  /** Disposers of this manager's own state/audio/run-end subscriptions to the tracker. */
+  private readonly voiceObserverDisposers: Array<() => void> = [];
+  /**
+   * Runs whose upstream `response.interrupted` frame was seen by the voice
+   * funnel: the `barge-in(moss)` delta is emitted together with `run.end`
+   * AFTER `finishAudioRun` flushed the carried audio chunk. Value = call epoch.
+   */
+  private readonly voiceMossBargeInRuns = new Map<string, number>();
+  /** Recoverability classification of the current `lastError` (voice activity only; never exposes message). */
+  private lastErrorRecoverable = false;
   /**
    * P1: in-progress assistant captions from `output.transcript.updated`,
    * keyed by run id. A newer update REPLACES the cached draft of the same run
@@ -1390,6 +1418,9 @@ export class GlobalVoiceManager implements SettingsPort {
     this.ctx = options.ctx;
     this.logger = options.logger ?? {};
     this.now = typeof options.now === 'function' ? options.now : Date.now;
+    // Read-only voice activity tracker: follows the manager clock; its timers
+    // are unref'ed and it stores no audio/text/payload data.
+    this.voiceActivity = new VoiceActivityTracker({ now: () => this.now() });
     const configuredGap = options.autoReceiptSpokenGapMs
       ?? (isRecord(options.config) ? options.config.autoReceiptSpokenGapMs : undefined);
     this.autoReceiptSpokenGapMs = typeof configuredGap === 'number' && Number.isFinite(configuredGap) && configuredGap >= 0
@@ -1552,6 +1583,24 @@ export class GlobalVoiceManager implements SettingsPort {
     this.delegation.on('task-created', onTaskCreated);
     this.delegation.on('needs-summary', onNeedsSummary);
     this.delegationHandlers.push({ event: 'task-updated', handler: onTaskUpdated }, { event: 'task-created', handler: onTaskCreated }, { event: 'needs-summary', handler: onNeedsSummary });
+
+    // Voice activity observers: subscribe to the manager's own public signals.
+    // They are synchronous, try/catch-guarded and never awaited. Flushed audio
+    // is observed directly from `flushBufferedAudio` (so the chunk carries the
+    // call generation it was received in); state and standalone audio-end keep
+    // their public subscriptions.
+    try {
+      this.voiceObserverDisposers.push(
+        this.onStateChange(() => {
+          this.observeVoiceState();
+        }),
+        this.onRunAudioEnd((info) => {
+          this.observeVoiceRunAudioEnd(info);
+        }),
+      );
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: subscribing the voice activity tracker failed', error);
+    }
 
     this.initPromise = this.init();
     this.bindCredentialEvents();
@@ -2354,6 +2403,27 @@ export class GlobalVoiceManager implements SettingsPort {
         this.logger.debug?.('dsh-moss-concertante: state listener failed', error);
       }
     }
+  }
+
+  /**
+   * Read-only voice activity stream (contract v1). Each accepted change is
+   * published as one delta; a phase change is always published. Listeners are
+   * called synchronously inside try/catch and are never awaited, so a slow or
+   * throwing subscriber can never affect the voice hot path. Returns an
+   * unsubscribe function.
+   */
+  onVoiceActivity(listener: (event: VoiceActivityEvent) => void): () => void {
+    if (typeof listener !== 'function') return () => undefined;
+    try {
+      return this.voiceActivity.subscribe(listener);
+    } catch {
+      return () => undefined;
+    }
+  }
+
+  /** Authoritative current voice activity state (same shape as the SSE snapshot frame). */
+  getVoiceActivitySnapshot(): VoiceActivityEvent {
+    return this.voiceActivity.getSnapshot();
   }
 
   getCallSnapshot(): CallSnapshot {
@@ -3381,6 +3451,7 @@ export class GlobalVoiceManager implements SettingsPort {
       code,
       message: this.scrub(`所选音色不可用${detail}，已回退为官方默认音色；通话不受影响，可在设置中更换音色后重试。`),
     };
+    this.lastErrorRecoverable = true;
   }
 
   /**
@@ -3398,6 +3469,7 @@ export class GlobalVoiceManager implements SettingsPort {
       code,
       message: this.scrub(`语速/音量/提前量设置未能生效${detail}；通话不受影响，服务端仍按当前生效值继续，可在设置中调整后重试。`),
     };
+    this.lastErrorRecoverable = true;
   }
 
   /* ---------------------------------------------------------------------- */
@@ -3444,6 +3516,7 @@ export class GlobalVoiceManager implements SettingsPort {
         this.callState = 'error';
         this.stateRecoverable = false;
         this.lastError = { code: errorCode(error) ?? 'moss-concertante/connect-failed', message: this.scrub(errorMessage(error)) };
+        this.lastErrorRecoverable = false;
         this.notifyState();
       }
       throw error;
@@ -3485,6 +3558,7 @@ export class GlobalVoiceManager implements SettingsPort {
     // ring, gateway replay buffer, Android snapshot) missed a state change.
     this.transcriptSessionGen += 1;
     this.lastError = null;
+    this.lastErrorRecoverable = false;
     this.applyMuted(false, false);
     this.mossSessionId = null;
     this.configuredConn = null;
@@ -3580,6 +3654,7 @@ export class GlobalVoiceManager implements SettingsPort {
       const failedCall = this.call;
       const failedEpoch = this.callEpoch;
       this.lastError = { code, message };
+      this.lastErrorRecoverable = false;
       this.callState = 'error';
       this.stateRecoverable = false;
       this.configuredConn = null;
@@ -3674,6 +3749,7 @@ export class GlobalVoiceManager implements SettingsPort {
       // newer call generation somehow exists, leave its state untouched.
       if (!this.disposed && this.callEpoch === epochAtStart && this.call === null && this.hub.current === null) {
         this.lastError = null;
+        this.lastErrorRecoverable = false;
         this.callState = 'idle';
         this.stateRecoverable = false;
         this.configuredConn = null;
@@ -3723,7 +3799,11 @@ export class GlobalVoiceManager implements SettingsPort {
       this.flushBufferedAudio(true);
       this.diagnostics.audioTerminalFlushes += 1;
     }
-    for (const runId of [...this.scopeEndedRuns]) this.emitRunAudioEnd(runId);
+    // Voice activity: hang-up/teardown is a true terminal for every still-active run.
+    this.voiceActivitySafe(() => {
+      this.voiceActivity.observeEndActiveRuns('hangup', epochAtStart);
+    });
+    for (const runId of [...this.scopeEndedRuns]) this.emitRunAudioEnd(runId, epochAtStart);
     this.scopeEndedRuns.clear();
     this.finalizeAllLiveAssistantTranscripts('teardown');
     this.resetAudioRunState();
@@ -3787,6 +3867,7 @@ export class GlobalVoiceManager implements SettingsPort {
       this.clearReconfigureTimer();
       this.playbackQueue.length = 0;
       this.bufferedAudio = null;
+      this.bufferedAudioEpoch = null;
       this.lastAudio = null;
       // No newer generation exists at this point: nothing else can own this field.
       this.configuredConn = null;
@@ -3829,6 +3910,10 @@ export class GlobalVoiceManager implements SettingsPort {
   /* ---------------------------------------------------------------------- */
 
   private attachConnectionListeners(conn: MossConnection): void {
+    // Voice-activity signals are tagged with the call generation this
+    // connection belongs to. A late frame/audio from an older generation is
+    // ignored by the tracker even if it arrives after a new call started.
+    const voiceEpoch = this.callEpoch;
     const add = (event: string, handler: (payload: any) => void): void => {
       try {
         (conn as any).on(event, handler);
@@ -3844,15 +3929,15 @@ export class GlobalVoiceManager implements SettingsPort {
     add('session-changed', (info: any) => this.onSessionChanged(info));
     add('attached', (info: any) => this.onConnectionAttached(conn, info));
     add('reconnected', (info: any) => this.onReconnected(conn, info));
-    add('audio', (chunk: AudioChunkInfo) => this.onConnectionAudio(chunk));
+    add('audio', (chunk: AudioChunkInfo) => this.onConnectionAudio(chunk, voiceEpoch));
     // H-1: `response.audio.done` closes the current audio SCOPE. The held
     // chunk is flushed immediately with last:false + scopeEnd:true so clients
     // can report completion (playedRun) while MOSS is still waiting for its
     // own playback.completed before emitting the assistant transcript and
     // `response.ended`. The true terminal still owns `audioEnd`.
     add('audio-done', (info: any) => this.onAudioSegmentDone(info));
-    add('audio-stop', (info: any) => this.onAudioStop(info));
-    add('frame', (frame: any) => this.onConnectionFrame(frame));
+    add('audio-stop', (info: any) => this.onAudioStop(info, voiceEpoch));
+    add('frame', (frame: any) => this.onConnectionFrame(frame, voiceEpoch));
     add('function-call', (info: FunctionCallInfo) => this.onFunctionCall(conn, info));
     // fix-multi-call-count: the connection emits this only after a tool
     // continuation's ONE `response.create` was actually sent, carrying the
@@ -3922,6 +4007,7 @@ export class GlobalVoiceManager implements SettingsPort {
     // manager scrubs with the full active-secret set (MOSS key + user creds).
     const message = this.scrub(typeof info?.message === 'string' && info.message.length > 0 ? info.message : 'MOSS 连接错误');
     this.lastError = { ...(code !== undefined ? { code } : {}), message };
+    this.lastErrorRecoverable = info?.recoverable !== false;
     this.notifyState();
   }
 
@@ -3930,6 +4016,7 @@ export class GlobalVoiceManager implements SettingsPort {
     if (conn !== this.hub.current) return;
     const message = this.scrub(typeof info?.message === 'string' && info.message.length > 0 ? info.message : 'MOSS 连接发生致命错误');
     this.lastError = { ...(typeof info?.code === 'string' ? { code: info.code } : {}), message };
+    this.lastErrorRecoverable = false;
     this.callState = 'error';
     this.stateRecoverable = false;
     this.configuredConn = null;
@@ -4049,6 +4136,7 @@ export class GlobalVoiceManager implements SettingsPort {
       this.callState = conn.state === 'paused' ? 'paused' : 'attached';
       this.stateRecoverable = false;
       this.lastError = null;
+      this.lastErrorRecoverable = false;
       // P13: a rejected voice degrades to the official default (never retried
       // in a loop); keep a recoverable notice visible after the reconnect.
       this.applyConfigureVoiceOutcome(configureResult?.voice);
@@ -4073,6 +4161,7 @@ export class GlobalVoiceManager implements SettingsPort {
       this.callState = 'reconnecting';
       this.stateRecoverable = true;
       this.lastError = { code: errorCode(error) ?? 'moss-concertante/reconfigure-failed', message: `重连后重新配置 MOSS 会话失败：${message}` };
+      this.lastErrorRecoverable = true;
       this.notifyState();
       this.scheduleReconfigureRetry(conn);
     }
@@ -4094,7 +4183,7 @@ export class GlobalVoiceManager implements SettingsPort {
    * re-opens the scope; clients support re-opening after either signal and
    * `playedRun` stays once per run id.
    */
-  private onConnectionAudio(chunk: AudioChunkInfo): void {
+  private onConnectionAudio(chunk: AudioChunkInfo, voiceEpoch: number = this.callEpoch): void {
     if (this.disposed) return;
     const raw: unknown = chunk?.data;
     let data: Buffer;
@@ -4144,6 +4233,7 @@ export class GlobalVoiceManager implements SettingsPort {
     // of the run (it is flushed with last:false, even across a segment end).
     this.flushBufferedAudio(false);
     this.bufferedAudio = item;
+    this.bufferedAudioEpoch = voiceEpoch;
   }
 
   /**
@@ -4185,9 +4275,9 @@ export class GlobalVoiceManager implements SettingsPort {
   }
 
   /** H-1: `response.audio.stop` is a true terminal for its run. */
-  private onAudioStop(info: any): void {
+  private onAudioStop(info: any, voiceEpoch: number = this.callEpoch): void {
     const runId = typeof info?.runId === 'string' && info.runId.length > 0 ? info.runId : this.lastAudio?.runId;
-    this.handleRunTerminal(runId, 'audio-stop');
+    this.handleRunTerminal(runId, 'audio-stop', voiceEpoch);
   }
 
   /**
@@ -4196,7 +4286,12 @@ export class GlobalVoiceManager implements SettingsPort {
    * deferred until continuation audio arrives or a second terminal confirms
    * the end (with a short safety timer).
    */
-  private handleRunTerminal(runId: string | undefined, reason: string): void {
+  private handleRunTerminal(
+    runId: string | undefined,
+    reason: string,
+    voiceEpoch: number = this.callEpoch,
+    turnId: string | null = null,
+  ): void {
     const id = typeof runId === 'string' && runId.length > 0 ? runId : this.lastAudio?.runId;
     if (!id) return;
     if (this.toolPendingRuns.has(id)) {
@@ -4204,14 +4299,14 @@ export class GlobalVoiceManager implements SettingsPort {
         this.toolPendingRuns.delete(id);
         this.deferredRunEnds.delete(id);
         this.clearDeferredRunTimer(id);
-        this.finishAudioRun(id, reason);
+        this.finishAudioRun(id, reason, voiceEpoch, turnId);
       } else {
         this.deferredRunEnds.add(id);
-        this.scheduleDeferredRunFinish(id, reason);
+        this.scheduleDeferredRunFinish(id, reason, voiceEpoch, turnId);
       }
       return;
     }
-    this.finishAudioRun(id, reason);
+    this.finishAudioRun(id, reason, voiceEpoch, turnId);
   }
 
   /**
@@ -4224,7 +4319,12 @@ export class GlobalVoiceManager implements SettingsPort {
    * Remember the run so duplicate terminals never emit a second audioEnd.
    * Runs without any audio have no carrier and no scope end → no audioEnd.
    */
-  private finishAudioRun(runId: string, reason: string): void {
+  private finishAudioRun(
+    runId: string,
+    reason: string,
+    voiceEpoch: number = this.callEpoch,
+    turnId: string | null = null,
+  ): void {
     this.deferredRunEnds.delete(runId);
     this.toolPendingRuns.delete(runId);
     this.toolContinuedRuns.delete(runId);
@@ -4238,12 +4338,18 @@ export class GlobalVoiceManager implements SettingsPort {
       this.diagnostics.audioTerminalFlushes += 1;
       this.logger.debug?.('dsh-moss-concertante: audio run ended', { runId, reason });
     }
+    // Voice activity: every true terminal (frame-driven, no-audio run,
+    // deferred tool round, timeout, tool-continuation failure) reaches here
+    // AFTER the carried chunk was flushed, so a single flushed chunk still
+    // publishes audio.started + playback(host-sent) before run.end. Runs
+    // already ended by barge-in / teardown are ignored (idempotent per run).
+    this.observeVoiceFinishedRun(runId, reason, voiceEpoch, turnId);
     // (When held !== null && held.runId !== runId another, newer run's chunk
     // is still held: leave it untouched; the older run already had its last
     // chunk delivered at its scope end.)
     const hadScopeEnd = this.scopeEndedRuns.delete(runId);
     if (!flushedCarrier && hadScopeEnd) {
-      this.emitRunAudioEnd(runId);
+      this.emitRunAudioEnd(runId, voiceEpoch);
       this.diagnostics.independentAudioEnds += 1;
       this.logger.debug?.('dsh-moss-concertante: audio run ended; emitted independent audioEnd', { runId, reason });
     }
@@ -4267,19 +4373,24 @@ export class GlobalVoiceManager implements SettingsPort {
   }
 
   /** Notify gateway listeners that `runId` truly ended although its carrier chunk was already flushed. */
-  private emitRunAudioEnd(runId: string): void {
+  private emitRunAudioEnd(runId: string, voiceEpoch: number = this.callEpoch): void {
     if (typeof runId !== 'string' || runId.length === 0) return;
     this.rememberBoundedRun(this.independentAudioEndRuns, runId);
     for (const listener of [...this.runEndListeners]) {
       try {
-        listener({ runId });
+        listener({ runId, callEpoch: voiceEpoch });
       } catch (error) {
         this.logger.debug?.('dsh-moss-concertante: run audio-end listener failed', error);
       }
     }
   }
 
-  private scheduleDeferredRunFinish(runId: string, reason: string): void {
+  private scheduleDeferredRunFinish(
+    runId: string,
+    reason: string,
+    voiceEpoch: number = this.callEpoch,
+    turnId: string | null = null,
+  ): void {
     if (this.deferredRunTimers.has(runId)) return;
     const timer = setTimeout(() => {
       this.deferredRunTimers.delete(runId);
@@ -4289,7 +4400,7 @@ export class GlobalVoiceManager implements SettingsPort {
       // the run so the last segment still receives its audioEnd.
       this.toolPendingRuns.delete(runId);
       this.deferredRunEnds.delete(runId);
-      this.finishAudioRun(runId, `${reason}-timeout`);
+      this.finishAudioRun(runId, `${reason}-timeout`, voiceEpoch, turnId);
     }, 2000);
     (timer as unknown as { unref?: () => void }).unref?.();
     this.deferredRunTimers.set(runId, timer);
@@ -4346,6 +4457,7 @@ export class GlobalVoiceManager implements SettingsPort {
     this.scopeEndedRuns.clear();
     this.clientCompletedRuns.clear();
     this.autoCompletedRuns.clear();
+    this.voiceMossBargeInRuns.clear();
   }
 
   /**
@@ -4358,6 +4470,8 @@ export class GlobalVoiceManager implements SettingsPort {
     const item = this.bufferedAudio;
     if (!item) return;
     this.bufferedAudio = null;
+    const voiceEpoch = this.bufferedAudioEpoch ?? this.callEpoch;
+    this.bufferedAudioEpoch = null;
     const emitted: VoiceAudioChunk = {
       ...item,
       last: last === true,
@@ -4367,6 +4481,10 @@ export class GlobalVoiceManager implements SettingsPort {
       this.playbackQueue.splice(0, this.playbackQueue.length - AUDIO_QUEUE_MAX + 1);
     }
     this.playbackQueue.push(emitted);
+    // Read-only voice activity: the chunk was really flushed downstream (the
+    // gateway will forward it), so it may publish audio.started + playback
+    // (host-sent). Same timing as the audio-out listeners, before them.
+    this.observeVoiceAudioChunk(emitted, voiceEpoch);
     for (const listener of [...this.audioOutListeners]) {
       try {
         listener(emitted);
@@ -4396,7 +4514,7 @@ export class GlobalVoiceManager implements SettingsPort {
       this.onAutoPlaybackCompletedTimer(runId, timer);
     }, this.playbackCompletedGraceMs);
     (timer as unknown as { unref?: () => void }).unref?.();
-    this.playbackCompletedTimers.set(runId, { timer, ...(turnId !== undefined && turnId.length > 0 ? { turnId } : {}) });
+    this.playbackCompletedTimers.set(runId, { timer, callEpoch: this.callEpoch, ...(turnId !== undefined && turnId.length > 0 ? { turnId } : {}) });
   }
 
   private onAutoPlaybackCompletedTimer(runId: string, timer: ReturnType<typeof setTimeout>): void {
@@ -4418,6 +4536,8 @@ export class GlobalVoiceManager implements SettingsPort {
     if (sent) {
       this.rememberBoundedRun(this.autoCompletedRuns, runId);
       this.diagnostics.autoPlaybackCompletedSent += 1;
+      // Host fallback receipt: explicitly NOT real playback (never 'played-run').
+      this.observeVoicePlayback(runId, 'auto-completed', entry.callEpoch);
       this.logger.warn?.('dsh-moss-concertante: no client playedRun within grace; sent playback.completed on the clients\' behalf', {
         runId,
         graceMs: this.playbackCompletedGraceMs,
@@ -4477,6 +4597,9 @@ export class GlobalVoiceManager implements SettingsPort {
       }
       if (event.kind === 'playedRun') {
         if (typeof event.runId !== 'string' || event.runId.length === 0) return false;
+        // Voice activity: a real client `playedRun` (never the Host fallback).
+        // Published even when MOSS forwarding is suppressed as a late duplicate.
+        this.observeVoicePlayback(event.runId, 'played-run');
         this.clearPlaybackCompletedTimer(event.runId);
         this.rememberBoundedRun(this.clientCompletedRuns, event.runId);
         // H-1 fallback dedupe: the Host already reported this run as played on
@@ -4492,6 +4615,8 @@ export class GlobalVoiceManager implements SettingsPort {
       if (event.kind === 'interrupted') {
         const runId = typeof event.runId === 'string' && event.runId.length > 0 ? event.runId : this.lastAudio?.runId;
         if (!runId) return false;
+        // Voice activity: the client reported that real playback was interrupted.
+        this.observeVoicePlayback(runId, 'interrupted');
         this.clearPlaybackCompletedTimer(runId);
         const turnId = typeof event.turnId === 'string' && event.turnId.length > 0 ? event.turnId : this.lastAudio?.turnId;
         const playedAudioMs = typeof event.playedMs === 'number' && Number.isFinite(event.playedMs) && event.playedMs >= 0 ? event.playedMs : 0;
@@ -4509,11 +4634,14 @@ export class GlobalVoiceManager implements SettingsPort {
     return false;
   }
 
-  private onConnectionFrame(frame: any): void {
+  private onConnectionFrame(frame: any, voiceEpoch: number = this.callEpoch): void {
     if (this.disposed) return;
     const action = typeof frame?.action === 'string' ? frame.action : '';
     const rawData = frame?.data ?? (isRecord(frame?.raw) ? frame.raw.data : undefined);
     const data = isRecord(rawData) ? rawData : null;
+    // Read-only voice activity: one whitelisted funnel after action/data were
+    // parsed. It never changes or short-circuits the normal handling below.
+    this.observeVoiceFrame(action, data, frame, voiceEpoch);
     // Count every inbound MOSS action, including ones not handled below, so an
     // incident summary shows exactly which server frames this call received.
     if (action.length > 0) {
@@ -4534,7 +4662,7 @@ export class GlobalVoiceManager implements SettingsPort {
         return;
       case 'response.ended':
       case 'response.done':
-        this.onResponseTerminalFrame(action, data, frame);
+        this.onResponseTerminalFrame(action, data, frame, voiceEpoch);
         return;
       case 'response.interrupted': {
         // P2 diagnostics: barge-in / playback_timeout terminal. Log only the
@@ -4551,7 +4679,7 @@ export class GlobalVoiceManager implements SettingsPort {
           ...(reasonRaw !== undefined ? { reason: this.scrub(reasonRaw) } : {}),
           textLength,
         });
-        this.onResponseTerminalFrame(action, data, frame);
+        this.onResponseTerminalFrame(action, data, frame, voiceEpoch);
         return;
       }
       case 'response.audio.stop': {
@@ -5172,7 +5300,12 @@ export class GlobalVoiceManager implements SettingsPort {
    *    round is pending (see handleRunTerminal).
    *  - `response.interrupted` is a true terminal as well.
    */
-  private onResponseTerminalFrame(action: string, data: Record<string, unknown> | null, frame: any): void {
+  private onResponseTerminalFrame(
+    action: string,
+    data: Record<string, unknown> | null,
+    frame: any,
+    voiceEpoch: number = this.callEpoch,
+  ): void {
     const pickString = (value: unknown): string | undefined => (typeof value === 'string' && value.length > 0 ? value : undefined);
     const response = data !== null && isRecord(data.response) ? data.response : null;
     const rawData = isRecord(frame?.raw?.data) ? frame.raw.data : null;
@@ -5196,12 +5329,18 @@ export class GlobalVoiceManager implements SettingsPort {
         return;
       }
     }
+    const turnId = normalizeTranscriptTurn(data?.turn_id)
+      ?? normalizeTranscriptTurn(data?.turnId)
+      ?? normalizeTranscriptTurn(data?.turn)
+      ?? normalizeTranscriptTurn(response?.turn_id)
+      ?? normalizeTranscriptTurn(response?.turnId)
+      ?? null;
     const reason = action === 'response.ended' ? 'ended' : action === 'response.done' ? 'done' : 'interrupted';
     // P1: finalize the assistant caption from the interrupted frame text or
     // the buffered output.transcript.updated draft. Idempotent per run: when
     // output.transcript.done already finalized it this is a no-op.
     this.finalizeAssistantFallback(action === 'response.interrupted' ? 'interrupted' : 'ended', data, frame, runId);
-    this.handleRunTerminal(runId, reason);
+    this.handleRunTerminal(runId, reason, voiceEpoch, turnId);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -5267,6 +5406,8 @@ export class GlobalVoiceManager implements SettingsPort {
         this.pendingToolCalls.delete(oldest.value);
       }
     }
+    // Foreground tool call count changed: publish the coarse `tool` delta.
+    this.observeVoiceState();
     const run = (): Promise<void> => this.executeFunctionCall(conn, info).catch((error) => {
       this.logger.warn?.('dsh-moss-concertante: function-call routing failed', error);
     });
@@ -5449,6 +5590,8 @@ export class GlobalVoiceManager implements SettingsPort {
   private settlePendingToolCall(callId: string, fallbackRunId: string | undefined): string | undefined {
     const trackedRunId = this.pendingToolCalls.get(callId);
     this.pendingToolCalls.delete(callId);
+    // Foreground tool call count decreased (or was unchanged for an untracked call).
+    this.observeVoiceState();
     return trackedRunId ?? fallbackRunId;
   }
 
@@ -5528,6 +5671,270 @@ export class GlobalVoiceManager implements SettingsPort {
       } catch (error) {
         this.logger.warn?.('dsh-moss-concertante: marking a delivered receipt failed', error);
       }
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Voice activity (read-only, contract v1)                                */
+  /* ---------------------------------------------------------------------- */
+
+  /** Run a voice-activity observer without ever letting it disturb the voice path. */
+  private voiceActivitySafe(fn: () => void): void {
+    try {
+      fn();
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: voice activity observer failed', error);
+    }
+  }
+
+  /** Coarse, content-free sample of the manager state for the tracker. */
+  private voiceActivitySample(): VoiceActivitySample {
+    const pending = { interactions: 0, approvals: 0, questions: 0, credentials: 0 };
+    try {
+      const list = this.bridge.pendingForUi();
+      let approvals = 0;
+      let questions = 0;
+      for (const item of list) {
+        if (item.kind === 'approval') approvals += 1;
+        else questions += 1;
+      }
+      pending.interactions = approvals + questions;
+      pending.approvals = approvals;
+      pending.questions = questions;
+    } catch {
+      /* counters only; keep zeros when the bridge cannot be read */
+    }
+    try {
+      // Read the map directly: pendingCredentialRequests() prunes and may notify state.
+      pending.credentials = this.credentialRequests.size;
+    } catch {
+      /* ignore */
+    }
+    const lastError = this.lastError;
+    const error = lastError !== null
+      ? {
+          // Contract v1 exposes a code only (never the message). A legacy error
+          // without a code is normalised to the neutral machine code 'unknown'.
+          code: typeof lastError.code === 'string' && lastError.code.length > 0 ? lastError.code : 'unknown',
+          recoverable: this.lastErrorRecoverable === true,
+        }
+      : null;
+    return {
+      callState: this.callState,
+      callEpoch: this.callEpoch,
+      callId: this.call?.callId ?? null,
+      recoverable: this.stateRecoverable === true,
+      muted: this.muted === true,
+      pending,
+      toolActive: this.pendingToolCalls.size,
+      error,
+    };
+  }
+
+  /** onStateChange observer: diffed by the tracker, so repeated notifications are free. */
+  private observeVoiceState(): void {
+    this.voiceActivitySafe(() => {
+      this.voiceActivity.observeSample(this.voiceActivitySample());
+    });
+  }
+
+  /**
+   * Flushed-audio observer (called from `flushBufferedAudio`): flags only, no
+   * PCM, no chunk ids/text. `voiceEpoch` is the call generation the audio chunk
+   * was received in; a stale generation is ignored before it reaches the
+   * tracker.
+   */
+  private observeVoiceAudioChunk(chunk: VoiceAudioChunk, voiceEpoch: number = this.callEpoch): void {
+    this.voiceActivitySafe(() => {
+      if (voiceEpoch !== this.callEpoch) return;
+      if (chunk === null || typeof chunk !== 'object') return;
+      const runId = typeof chunk.runId === 'string' ? chunk.runId : '';
+      if (runId.length === 0) return;
+      const turnId = typeof chunk.turnId === 'string' && chunk.turnId.length > 0 ? chunk.turnId : null;
+      const last = chunk.last === true;
+      this.voiceActivity.observeAudioChunk({
+        runId,
+        turnId,
+        last,
+        scopeEnd: chunk.scopeEnd === true && !last,
+        callEpoch: voiceEpoch,
+      });
+    });
+  }
+
+  /**
+   * onRunAudioEnd observer: safety net for a scope-ended run's true terminal
+   * (the precise reason is normally ingested first by finishAudioRun/barge-in/
+   * teardown; duplicate terminals are ignored by the tracker).
+   */
+  private observeVoiceRunAudioEnd(info: { runId: string; callEpoch?: number }): void {
+    this.voiceActivitySafe(() => {
+      const runId = typeof info?.runId === 'string' ? info.runId : '';
+      if (runId.length === 0) return;
+      const epoch = typeof info?.callEpoch === 'number' ? info.callEpoch : this.callEpoch;
+      if (epoch !== this.callEpoch) return;
+      this.voiceActivity.observeRunEnd(runId, 'ended', epoch);
+    });
+  }
+
+  /** finishAudioRun backup: every true terminal path, including no-audio runs and deferred tool rounds. */
+  private observeVoiceFinishedRun(
+    runId: string,
+    reason: string,
+    voiceEpoch: number = this.callEpoch,
+    turnId: string | null = null,
+  ): void {
+    const mapped: VoiceRunEndReason = reason === 'done' || reason === 'interrupted' || reason === 'audio-stop'
+      ? reason
+      : 'ended';
+    this.voiceActivitySafe(() => {
+      if (voiceEpoch !== this.callEpoch) return;
+      const bargeEpoch = this.voiceMossBargeInRuns.get(runId);
+      if (bargeEpoch !== undefined) this.voiceMossBargeInRuns.delete(runId);
+      if (mapped === 'interrupted' && bargeEpoch !== undefined && bargeEpoch === voiceEpoch) {
+        // Upstream interruption: barge-in(moss) + run.end('interrupted').
+        this.voiceActivity.observeBargeIn('moss', runId, voiceEpoch, turnId);
+      } else {
+        this.voiceActivity.observeRunEnd(runId, mapped, voiceEpoch, turnId);
+      }
+    });
+  }
+
+  private observeVoicePlayback(runId: string, state: VoicePlaybackState, voiceEpoch: number = this.callEpoch): void {
+    this.voiceActivitySafe(() => {
+      if (voiceEpoch !== this.callEpoch) return;
+      this.voiceActivity.observePlayback(runId, state, voiceEpoch);
+    });
+  }
+
+  /**
+   * Whitelisted inbound-frame funnel. Only the actions below are translated to
+   * coarse voice-activity signals. Nothing else is read or forwarded: no text,
+   * no audio, no tool names/arguments, no raw payload or frame dump.
+   * Called from onConnectionFrame after action/data were parsed and before the
+   * normal handling; it never changes or short-circuits that handling.
+   */
+  private observeVoiceFrame(
+    action: string,
+    data: Record<string, unknown> | null,
+    frame: any,
+    voiceEpoch: number = this.callEpoch,
+  ): void {
+    this.voiceActivitySafe(() => {
+      // A late frame from an older connection generation is ignored.
+      if (voiceEpoch !== this.callEpoch) return;
+      switch (action) {
+        case 'input.speech.started':
+          this.voiceActivity.observeSpeechStarted(voiceEpoch);
+          return;
+        case 'input.speech.stopped':
+          this.voiceActivity.observeSpeechStopped(voiceEpoch);
+          return;
+        case 'input.completed': {
+          const outcomeRaw = this.pickString(data?.outcome);
+          // Content-free machine code only: the raw value is scrubbed and the
+          // tracker normalises anything outside ^[a-z0-9_.:-]{1,64}$ to
+          // 'unknown' (never a truncated free-text/secret fragment).
+          const outcome = outcomeRaw !== undefined ? this.scrub(outcomeRaw) : null;
+          const runIdRaw = this.pickString(data?.run_id) ?? this.pickString(data?.runId);
+          const runId = runIdRaw !== undefined ? this.scrub(runIdRaw).slice(0, 128) : null;
+          this.voiceActivity.observeInputCompleted(outcome, runId, voiceEpoch);
+          return;
+        }
+        case 'response.created': {
+          const kindRaw = this.pickString(data?.kind);
+          const kind: VoiceRunKind = kindRaw === 'speech' || kindRaw === 'backchannel' ? kindRaw : 'unknown';
+          const turnId = normalizeTranscriptTurn(data?.turn_id)
+            ?? normalizeTranscriptTurn(data?.turnId)
+            ?? normalizeTranscriptTurn(data?.turn)
+            ?? null;
+          const response = data !== null && isRecord(data.response) ? data.response : null;
+          const explicitRunId = this.pickString(data?.run_id)
+            ?? this.pickString(data?.runId)
+            ?? this.pickString(response?.id)
+            ?? this.pickString(data?.response_id)
+            ?? this.pickString(data?.responseId);
+          let runId: string;
+          let runIdSource: VoiceRunIdSource;
+          if (explicitRunId !== undefined) {
+            runId = this.scrub(explicitRunId).slice(0, 128);
+            runIdSource = 'moss';
+          } else {
+            // Mirror the manager's local audio-run synthesis: the next audio
+            // chunk without a run_id will receive exactly this id. It is only a
+            // placeholder: the tracker re-keys (or drops) it as soon as the
+            // real run id arrives via audio or a terminal, so it can never
+            // linger as a permanently pending ghost run.
+            runId = `local-run-${this.audioRunSeq + 1}`;
+            runIdSource = 'local';
+          }
+          this.voiceActivity.observeResponseCreated({
+            kind,
+            runId,
+            runIdSource,
+            turnId,
+            provisional: explicitRunId === undefined,
+            callEpoch: voiceEpoch,
+          });
+          return;
+        }
+        case 'response.done': {
+          const output = Array.isArray(data?.output)
+            ? data.output
+            : (data !== null && isRecord(data.response) && Array.isArray(data.response.output) ? data.response.output : []);
+          const hasFunctionCall = output.some((entry: unknown) => isRecord(entry) && entry.type === 'function_call');
+          // A tool round is not a true terminal: the continuation reuses the
+          // same run_id and the manager defers the first terminal.
+          if (hasFunctionCall) return;
+          this.observeVoiceTerminalFrame(action, data, frame, voiceEpoch);
+          return;
+        }
+        case 'response.ended':
+        case 'response.interrupted':
+        case 'response.audio.stop':
+          this.observeVoiceTerminalFrame(action, data, frame, voiceEpoch);
+          return;
+        default:
+          return;
+      }
+    });
+  }
+
+  private observeVoiceTerminalFrame(
+    action: string,
+    data: Record<string, unknown> | null,
+    frame: any,
+    voiceEpoch: number = this.callEpoch,
+  ): void {
+    const response = data !== null && isRecord(data.response) ? data.response : null;
+    const status = this.pickString(response?.status) ?? this.pickString(data?.status);
+    if (status === 'in_progress' || status === 'running' || status === 'queued') return;
+    const runId = this.pickFrameRunId(data, frame);
+    if (runId === undefined || runId.length === 0) return;
+    // A foreground tool round defers the first terminal; finishAudioRun reports
+    // the true terminal once confirmed (it also covers no-audio runs).
+    if (this.toolPendingRuns.has(runId)) return;
+    if (action === 'response.interrupted') {
+      // Upstream interruption: barge-in(moss) + run.end('interrupted') are
+      // reported by finishAudioRun AFTER the carrier chunk was flushed, so a
+      // single flushed chunk still yields audio.started + playback(host-sent)
+      // first. Remember the intent until that synchronous terminal arrives.
+      this.voiceMossBargeInRuns.delete(runId);
+      this.voiceMossBargeInRuns.set(runId, voiceEpoch);
+      while (this.voiceMossBargeInRuns.size > 256) {
+        const oldest = this.voiceMossBargeInRuns.keys().next();
+        if (oldest.done) break;
+        this.voiceMossBargeInRuns.delete(oldest.value);
+      }
+      return;
+    }
+    // response.ended / response.done / response.audio.stop are true terminals
+    // reported by finishAudioRun's observeVoiceFinishedRun after the flush
+    // (flush-before-terminal). A bare response.audio.stop frame without a
+    // paired 'audio-stop' event and without a held carrier has nothing to
+    // flush, so report it now so the run does not stay pending forever.
+    if (action === 'response.audio.stop' && (this.bufferedAudio === null || this.bufferedAudio.runId !== runId)) {
+      this.voiceActivity.observeRunEnd(runId, 'audio-stop', voiceEpoch);
     }
   }
 
@@ -5838,6 +6245,7 @@ export class GlobalVoiceManager implements SettingsPort {
    */
   interruptPlayback(): { interrupted: true; cleared: number; stopped: boolean } {
     const last = this.lastAudio;
+    const bargeRunId = last?.runId ?? this.bufferedAudio?.runId ?? null;
     // H-1: a user interrupt is a true run terminal. Flush a held chunk with
     // last:true first so the gateway emits audioEnd for the interrupted run
     // (clients settle/ignore it instead of waiting forever), then clear. If
@@ -5853,9 +6261,17 @@ export class GlobalVoiceManager implements SettingsPort {
       this.rememberEndedRun(last.runId);
     }
     if (!carrierFlushed && typeof last?.runId === 'string' && this.scopeEndedRuns.delete(last.runId)) {
-      this.emitRunAudioEnd(last.runId);
+      this.emitRunAudioEnd(last.runId, this.callEpoch);
       this.diagnostics.independentAudioEnds += 1;
     }
+    // Voice activity: local barge-in is a true terminal for the affected run.
+    // Ingested AFTER the carrier flush (same order as hangup): a single-chunk
+    // run whose only chunk was just flushed first publishes audio.started +
+    // playback(host-sent), then barge-in + run.end. A trailing last:true chunk
+    // arriving after the terminal still never reopens the ended run.
+    this.voiceActivitySafe(() => {
+      this.voiceActivity.observeBargeIn('local', bargeRunId, this.callEpoch);
+    });
     this.clearAllPlaybackCompletedTimers();
     for (const timer of this.deferredRunTimers.values()) {
       try {
@@ -6480,6 +6896,14 @@ export class GlobalVoiceManager implements SettingsPort {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // Stop observing our own signals first; the tracker is cleared below.
+    for (const disposeObserver of this.voiceObserverDisposers.splice(0)) {
+      try {
+        disposeObserver();
+      } catch {
+        /* ignore */
+      }
+    }
     this.voicePreviewCache.clear();
     this.stopping = true;
     // A concurrent startCall() observes `disposed` after each await, closes any
@@ -6642,6 +7066,7 @@ export class GlobalVoiceManager implements SettingsPort {
     this.stateRecoverable = false;
     this.playbackQueue.length = 0;
     this.bufferedAudio = null;
+    this.bufferedAudioEpoch = null;
     this.lastAudio = null;
     this.audioOutListeners.clear();
     this.runEndListeners.clear();
@@ -6649,6 +7074,11 @@ export class GlobalVoiceManager implements SettingsPort {
     this.liveAssistantTranscripts.clear();
     this.finalizedAssistantTranscripts.clear();
     this.stateListeners.clear();
+    try {
+      this.voiceActivity.dispose();
+    } catch {
+      /* ignore */
+    }
     this.interactionNewListeners.clear();
     this.interactionResolvedListeners.clear();
     this.interactionResolvedIdListeners.clear();

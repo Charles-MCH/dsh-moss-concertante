@@ -77,6 +77,8 @@ dsh-moss-concertante/
 
 更多细节与已知限制见 [`docs/DETAIL.md`](./docs/DETAIL.md)，远程协议与架构分别见 [`docs/client-protocol.md`](./docs/client-protocol.md) 和 [`docs/architecture.md`](./docs/architecture.md)，安全说明见 [`SECURITY.md`](./SECURITY.md)。
 
+只读语音状态流的对外接口见 [`docs/voice-status-interfaces.md`](./docs/voice-status-interfaces.md)（完整契约见 [`docs/voice-status.md`](./docs/voice-status.md)）。
+
 ## 技术栈
 MOSS 协奏是一个 TypeScript / Node.js 的 DSH 插件，实时语音由 MOSS-Live 与官方 SDK `@mossai/mosslive` 提供，桌面界面以浏览器浮层呈现。Android 端使用 Kotlin 与 Jetpack Compose，令牌保存在 Android Keystore。远程通话经插件自带网关与 Tailscale 私网传输，运行数据以 JSON 保存在 `~/.dsh/moss-concertante/`。
 

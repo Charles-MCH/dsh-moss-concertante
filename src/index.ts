@@ -24,6 +24,8 @@ import {
   setGatewayRuntime,
   setPendingAutoToken,
 } from './gateway/index.js';
+import { VoiceActivityStreamSet, VOICE_EVENTS_PATH } from './voice-activity-sse.js';
+import type { VoiceActivityEvent } from './voice-activity.js';
 
 export { GlobalVoiceManager, MOSS_KEY_REF, MOSS_DEFAULT_URL, MOSS_DEFAULT_MODEL, MOSS_VOICES_URL, buildInstructions } from './manager.js';
 export type { CallSnapshot, GlobalVoiceManagerOptions, ManagerStateFile, StopCallResult, VoiceAudioChunk } from './manager.js';
@@ -32,6 +34,55 @@ export { InteractionBridge } from './interaction.js';
 export { Summarizer } from './summarizer.js';
 export { TimelineReceipts } from './timeline.js';
 export { RemoteGateway } from './gateway/index.js';
+export {
+  VoiceActivityTracker,
+  deriveVoicePhase,
+  VOICE_ACTIVITY_VERSION,
+  VOICE_LISTENING_WATCHDOG_MS,
+  VOICE_THINKING_IDLE_MS,
+  VOICE_OFFLINE_MERGE_MS,
+  VOICE_ACTIVITY_MAX_RUNS,
+} from './voice-activity.js';
+export type {
+  VoicePhase,
+  VoicePending,
+  VoiceActivityDelta,
+  VoiceActivityEvent,
+  VoiceActivityRun,
+  VoiceActivityPlayback,
+  VoiceActivitySample,
+  VoiceActivityTrackerOptions,
+  VoiceRunKind,
+  VoiceRunIdSource,
+  VoiceRunAudio,
+  VoicePlaybackState,
+  VoiceRunEndReason,
+  VoiceBargeInSource,
+} from './voice-activity.js';
+export {
+  VoiceActivityStreamSet,
+  VOICE_EVENTS_PATH,
+  VOICE_EVENTS_HEARTBEAT_MS,
+  VOICE_EVENTS_MAX_QUEUE,
+  VOICE_EVENTS_HEARTBEAT_FRAME,
+  VOICE_EVENTS_HEADERS,
+  formatVoiceActivityFrame,
+} from './voice-activity-sse.js';
+export type { VoiceActivitySource, VoiceActivitySseOptions } from './voice-activity-sse.js';
+
+/**
+ * Cordis service key of the read-only in-process voice activity facade. A
+ * sibling Host plugin declares `inject: ['mossConcertanteVoice']` and reads
+ * `ctx.mossConcertanteVoice`; it must not rely on the legacy non-enumerable
+ * `ctx.mossConcertante` property.
+ */
+export const VOICE_SERVICE_KEY = 'mossConcertanteVoice';
+
+/** Read-only in-process fan-out facade provided as the `mossConcertanteVoice` Cordis service. */
+export interface MossConcertanteVoiceService {
+  onVoiceActivity(listener: (event: VoiceActivityEvent) => void): () => void;
+  getSnapshot(): VoiceActivityEvent;
+}
 
 /** Cordis plugin name (matches package.json and cordis.patch.yml). */
 export const name = PLUGIN_NAME;
@@ -143,6 +194,31 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
 
   const manager = new GlobalVoiceManager(options);
 
+  // Read-only voice activity (contract v1): in-process Cordis service facade
+  // and the owner-only SSE transport. Both are strictly read-only and own no
+  // call/audio state.
+  const voiceStreams = new VoiceActivityStreamSet();
+  let removeVoiceEventsRoute: (() => unknown) | null = null;
+  let removeVoiceService: (() => unknown) | null = null;
+  const voiceService: MossConcertanteVoiceService = Object.freeze({
+    onVoiceActivity: (listener: (event: VoiceActivityEvent) => void) => manager.onVoiceActivity(listener),
+    getSnapshot: () => manager.getVoiceActivitySnapshot(),
+  });
+  // Official Cordis service registration (`ctx.provide`, supported since
+  // Cordis 4; used by DSH plugins such as cua-macos). The provision is owned by
+  // this plugin fiber and is unregistered on unload (the explicit disposer is
+  // also invoked from the existing ctx.effect below).
+  try {
+    if (typeof ctx.provide === 'function') {
+      const remove = ctx.provide(VOICE_SERVICE_KEY, voiceService);
+      if (typeof remove === 'function') removeVoiceService = remove as () => unknown;
+    } else {
+      ctx.logger?.debug?.(`[${PLUGIN_NAME}] ctx.provide is unavailable; the in-process ${VOICE_SERVICE_KEY} facade was not registered`);
+    }
+  } catch (error) {
+    ctx.logger?.warn?.(`[${PLUGIN_NAME}] providing the in-process ${VOICE_SERVICE_KEY} facade failed`, error);
+  }
+
   // Plugin-owned remote gateway (loopback always; Tailscale bind is opt-in via
   // settings). Token auth is independent of DSH identity. Started async so a
   // bind failure degrades to desktop-only instead of breaking plugin load.
@@ -241,6 +317,21 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
         // returns) → dispose the gateway → dispose the manager (drain).
         disposed = true;
         manager.setHasRemoteClient(() => false);
+        // Read-only voice status: remove the SSE route FIRST (awaited), then
+        // close every connection (the stream set's permanent closed gate
+        // refuses any late open even when route removal threw), and withdraw
+        // the in-process facade before the manager goes away.
+        try {
+          const removeRoute = removeVoiceEventsRoute;
+          removeVoiceEventsRoute = null;
+          if (removeRoute) await removeRoute();
+        } catch { /* ignore */ }
+        try { voiceStreams.closeAll(); } catch { /* ignore */ }
+        try {
+          const removeService = removeVoiceService;
+          removeVoiceService = null;
+          if (removeService) await removeService();
+        } catch { /* ignore */ }
         try { await startPromise; } catch { /* ignore */ }
         try { await gateway?.dispose(); } catch { /* ignore */ }
         gateway = null;
@@ -273,6 +364,26 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
     }
   } catch (error) {
     ctx.logger?.warn?.('[dsh-moss-concertante] registering the RPC control plane failed', error);
+  }
+
+  // Owner-only read-only voice activity SSE: GET /api/moss-concertante/events.
+  // DSH 0.4.0-alpha.1 adds `ctx.connection.fetch.register`; older versions
+  // simply degrade (no route, one debug log) without affecting the plugin.
+  try {
+    const fetchService = ctx.connection?.fetch;
+    if (typeof fetchService?.register === 'function') {
+      const remove = fetchService.register({
+        path: VOICE_EVENTS_PATH,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: (request: Request) => voiceStreams.open(manager, request),
+      });
+      if (typeof remove === 'function') removeVoiceEventsRoute = remove as () => unknown;
+    } else {
+      ctx.logger?.debug?.(`[${PLUGIN_NAME}] ctx.connection.fetch.register is unavailable; the owner-only voice activity SSE route ${VOICE_EVENTS_PATH} was not registered`);
+    }
+  } catch (error) {
+    ctx.logger?.warn?.('[dsh-moss-concertante] registering the voice activity SSE route failed', error);
   }
 
   void hintMissingMossKey(ctx);

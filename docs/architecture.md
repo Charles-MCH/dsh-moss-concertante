@@ -40,6 +40,7 @@
 - **Host 插件**通过 DSH 的 `ctx.connection.rpc` 通道 `/moss-concertante` 为同一台机器上的 DSH Web UI 提供服务；每个端点都要求 owner 身份。桌面状态、设置、会话选择与交互应答都走这条既有 DSH 认证通道，不经过自建网关的令牌体系。
 - **远程网关**只接受插件令牌（设备令牌/一次性 audio ticket），与 DSH 登录态无关；它通过 `GatewayHostPort` 调用管理器，不直接连接 MOSS，也不直接读写 MOSS 凭据。
 - **MOSS 上游**：`src/moss/connection.ts` 用 `ws` 自管一条 WSS 连接并实现 MOSS-Live 实时协议（`attach_session`、`session.update`、`media.configure`、`media.output.configure`、`response.*`、`session.delegation.*`、`session.commentary.append` 等）。`@mossai/mosslive` 0.2.0 是 `package.json` 声明的官方 SDK 依赖；`scripts/probe/` 使用其 `connectLive`/`attachDelegation` 做协议探针。令牌只走 MOSS 上游的 `Authorization: Bearer` 头。
+- 只读语音状态流：`src/voice-activity.ts` 从 Manager 既有信号（`onStateChange`/`onAudioOut`/`onRunAudioEnd` 与白名单帧漏斗）派生 `phase` 与正交标志，不持有 PCM/文本/参数；经进程内 Cordis service `mossConcertanteVoice` 与 owner-only SSE `GET /api/moss-concertante/events` 只读发布，远程网关另由 `src/gateway/events.ts` 提供设备 Bearer 鉴权的只读 `GET /events`；完整契约见 [voice-status.md](./voice-status.md)。
 
 ## 2. 组件与源码索引
 

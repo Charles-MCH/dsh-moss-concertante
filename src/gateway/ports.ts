@@ -9,6 +9,7 @@
 import type { GatewayTokenRecord } from '../store.js';
 import type { CallState, InteractionRequest } from '../types.js';
 import type { CredentialRequestNotice } from '../credentials/tools.js';
+import type { VoiceActivityEvent } from '../voice-activity.js';
 
 /** One downstream PCM16 audio chunk emitted by the host for remote playback. */
 export interface AudioOutChunk {
@@ -562,4 +563,17 @@ export interface GatewayHostPort {
    * contains audio, transcript text, tokens or device names.
    */
   reportClientDiagnostics?(report: Record<string, unknown>): void;
+  /**
+   * Optional (voice-status contract v1): subscribe to the read-only voice
+   * activity stream; returns a disposer. Events are delivered synchronously and
+   * must never be awaited or turned into blocking socket writes by the
+   * observer. `GlobalVoiceManager` implements this verbatim; hosts without it
+   * keep every existing endpoint and make gateway `GET /events` answer 501.
+   */
+  onVoiceActivity?(cb: (event: VoiceActivityEvent) => void): () => void;
+  /**
+   * Optional (voice-status contract v1): current authoritative read-only
+   * snapshot for gateway `GET /events` (first frame and overflow resync).
+   */
+  getVoiceActivitySnapshot?(): VoiceActivityEvent;
 }
