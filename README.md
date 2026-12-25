@@ -2,7 +2,7 @@
 
 > 中文 | [English](./README.en.md)
 
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE) [![Node](https://img.shields.io/badge/Node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933?logo=nodedotjs&logoColor=white) ![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--alpha.1-4D6BFE) [![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)](./android/README.md) ![MOSS-Live](https://img.shields.io/badge/Voice-MOSS--Live-0B7285) ![Tailscale](https://img.shields.io/badge/Remote-Tailscale-242424?logo=tailscale&logoColor=white)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE) ![Node](https://img.shields.io/badge/Node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933?logo=nodedotjs&logoColor=white) ![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--alpha.1-4D6BFE) [![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)](./android/README.md) ![MOSS-Live](https://img.shields.io/badge/Voice-MOSS--Live-0B7285) ![Tailscale](https://img.shields.io/badge/Remote-Tailscale-242424?logo=tailscale&logoColor=white)
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
