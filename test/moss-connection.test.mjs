@@ -3124,3 +3124,216 @@ test('uplink diagnostics: wired logger emits info state/socket/attach/pause/resu
     'the post-close frame is attributed to one closed/fatal bucket',
   );
 });
+
+// ---------------------------------------------------------------------------
+// Resume rejected -> exactly one fresh-session (session_id:null) fallback
+// ---------------------------------------------------------------------------
+
+function makeCollectingLogger(logs) {
+  return {
+    debug: (message, meta) => logs.push(['debug', message, meta]),
+    info: (message, meta) => logs.push(['info', message, meta]),
+    warn: (message, meta) => logs.push(['warn', message, meta]),
+    error: (message, meta) => logs.push(['error', message, meta]),
+  };
+}
+
+test('resume rejected by bare 1008 close (no error frame) -> opens a new WS, retries once with session_id:null and attaches fresh', async (t) => {
+  const logs = [];
+  const { mock, conn, rec } = await setup(
+    t,
+    {
+      sessionId: 'sess-fresh-after-1008',
+      // The real service's cross-user resume rejection: NO error frame, only WS close 1008.
+      rejectAttach: { onlyWithSessionId: true, sendError: false, closeCode: 1008, closeReason: 'Session request rejected', closeDelayMs: 5 },
+    },
+    { logger: makeCollectingLogger(logs), initialBackoffMs: 20 },
+  );
+  const info = await conn.connect('sess-legacy-other-user');
+  assert.equal(info.sessionId, 'sess-fresh-after-1008');
+  assert.equal(info.requested, null, 'the successful fallback attach requested a brand-new session');
+  assert.equal(info.reconnected, false);
+  assert.equal(info.sameSession, null);
+  assert.equal(conn.sessionId, 'sess-fresh-after-1008');
+  assert.equal(conn.state, 'attached');
+
+  const attaches = mock.received('attach_session');
+  assert.deepEqual(attaches.map((a) => a.frame.session_id), ['sess-legacy-other-user', null]);
+  assert.equal(mock.state.upgrades.length, 2, 'fallback must open a second WS; the rejected socket is never reused');
+  assert.equal(mock.state.connections.length, 2);
+  assert.equal(rec.count('fatal'), 0);
+  assert.equal(rec.count('error'), 0, 'a recovered rejection is diagnostic (warn log), not an upper-layer error');
+  assert.equal(rec.count('reconnected'), 0);
+  assert.deepEqual(rec.last('session-changed'), { requested: 'sess-legacy-other-user', actual: 'sess-fresh-after-1008' });
+
+  const warn = logs.find(([level, message, meta]) => level === 'warn' && /fresh session/.test(message));
+  assert.ok(warn, 'fallback must be logged at warn level');
+  assert.equal(warn[2].fromSessionId, 'sess-legacy-other-user');
+  assert.equal(warn[2].code, 'invalid_attach_request');
+  assert.equal(warn[2].reconnecting, false);
+  assert.ok(
+    conn.getDiagnostics().timeline.some((e) => e.kind === 'attach_resume_rejected' && e.fromSessionId === 'sess-legacy-other-user' && e.retry === 'fresh_session'),
+    'fallback is recorded in the connection timeline',
+  );
+  await delay(150);
+  assert.equal(mock.state.upgrades.length, 2, 'no further retry after the fresh attach succeeded');
+  assert.equal(mock.received('attach_session').length, 2);
+});
+
+test('resume rejected by attach-stage error frame -> opens a new WS, retries once with session_id:null and attaches fresh', async (t) => {
+  const logs = [];
+  const { mock, conn, rec } = await setup(
+    t,
+    {
+      sessionId: 'sess-fresh-after-frame',
+      rejectAttach: {
+        onlyWithSessionId: true,
+        code: 'invalid_attach_request',
+        message: 'Session request rejected',
+        closeCode: 1008,
+        closeReason: 'Session request rejected',
+        closeDelayMs: 5,
+      },
+    },
+    { logger: makeCollectingLogger(logs), initialBackoffMs: 20 },
+  );
+  const info = await conn.connect('sess-legacy-other-user');
+  assert.equal(info.sessionId, 'sess-fresh-after-frame');
+  assert.equal(info.requested, null);
+  assert.equal(conn.state, 'attached');
+
+  assert.deepEqual(mock.received('attach_session').map((a) => a.frame.session_id), ['sess-legacy-other-user', null]);
+  assert.equal(mock.state.upgrades.length, 2);
+  assert.equal(rec.count('fatal'), 0);
+  assert.equal(rec.count('error'), 0);
+  const warn = logs.find(([level, message, meta]) => level === 'warn' && /fresh session/.test(message));
+  assert.ok(warn);
+  assert.equal(warn[2].kind, 'attach-rejected');
+  await delay(150);
+  assert.equal(mock.state.upgrades.length, 2);
+  assert.equal(rec.count('fatal'), 0);
+});
+
+test('resume rejected AND fresh retry rejected (bare 1008 both times) -> original fatal surfaced with both failures named, exactly two attempts', async (t) => {
+  const logs = [];
+  const { mock, conn, rec } = await setup(
+    t,
+    { rejectAttach: { sendError: false, closeCode: 1008, closeReason: 'Session request rejected', closeDelayMs: 5 } },
+    { logger: makeCollectingLogger(logs), initialBackoffMs: 20 },
+  );
+  const connectP = conn.connect('sess-legacy-other-user');
+  await assert.rejects(connectP, (err) => {
+    assert.ok(err instanceof MossConnectionError);
+    assert.equal(err.code, 'invalid_attach_request', 'the original resume rejection code is surfaced');
+    assert.equal(err.info?.kind, 'auth');
+    assert.equal(err.info?.closeCode, 1008, 'the original close code is surfaced');
+    assert.match(err.message, /resume rejected/);
+    assert.match(err.message, /invalid_attach_request/);
+    assert.match(err.message, /fresh session retry also failed/);
+    assert.match(err.message, /Session request rejected/);
+    return true;
+  });
+  const fatal = await rec.waitFor('fatal');
+  assert.equal(fatal.kind, 'auth');
+  assert.equal(fatal.code, 'invalid_attach_request');
+  assert.equal(fatal.closeCode, 1008);
+  assert.match(fatal.message, /resume rejected/);
+  assert.match(fatal.message, /fresh session retry also failed/);
+  assert.equal(conn.state, 'closed');
+  assert.equal(rec.count('fatal'), 1);
+
+  const attaches = mock.received('attach_session');
+  assert.deepEqual(attaches.map((a) => a.frame.session_id), ['sess-legacy-other-user', null]);
+  assert.equal(mock.state.upgrades.length, 2);
+  assert.equal(mock.state.connections.length, 2);
+  assert.equal(mock.state.sessions.size, 0, 'no session was allocated for either rejected attach');
+  const warns = logs.filter(([level, message]) => level === 'warn' && /fresh session/.test(message));
+  assert.equal(warns.length, 1, 'exactly one fallback was attempted');
+  await delay(250);
+  assert.equal(mock.state.upgrades.length, 2, 'must not loop into a third attempt');
+  assert.equal(mock.received('attach_session').length, 2);
+  assert.equal(rec.count('fatal'), 1);
+});
+
+test('resume rejected AND fresh retry rejected (attach-stage error frames) -> original attach-rejected fatal names both failures, exactly two attempts', async (t) => {
+  const { mock, conn, rec } = await setup(
+    t,
+    {
+      rejectAttach: {
+        code: 'invalid_attach_request',
+        message: 'Session request rejected',
+        closeCode: 1008,
+        closeReason: 'Invalid attach request',
+        closeDelayMs: 5,
+      },
+    },
+    { initialBackoffMs: 20, attachRejectGraceMs: 40 },
+  );
+  const connectP = conn.connect('sess-legacy-other-user');
+  await assert.rejects(connectP, (err) => {
+    assert.ok(err instanceof MossConnectionError);
+    assert.equal(err.info?.kind, 'attach-rejected', 'the original rejection kind is surfaced');
+    assert.equal(err.code, 'invalid_attach_request');
+    assert.equal(err.info?.closeCode, 1008);
+    assert.match(err.message, /resume rejected/);
+    assert.match(err.message, /fresh session retry also failed/);
+    return true;
+  });
+  const fatal = await rec.waitFor('fatal');
+  assert.equal(fatal.kind, 'attach-rejected');
+  assert.match(fatal.message, /resume rejected/);
+  assert.match(fatal.message, /fresh session retry also failed/);
+  assert.equal(conn.state, 'closed');
+  assert.equal(rec.count('fatal'), 1);
+  assert.deepEqual(mock.received('attach_session').map((a) => a.frame.session_id), ['sess-legacy-other-user', null]);
+  await delay(250);
+  assert.equal(mock.state.upgrades.length, 2);
+  assert.equal(mock.received('attach_session').length, 2);
+  assert.equal(rec.count('fatal'), 1);
+});
+
+test('in-call reconnect whose resume is rejected also falls back once to a fresh session; later reconnects target the NEW id', async (t) => {
+  const logs = [];
+  const { mock, conn, rec } = await setup(
+    t,
+    { sessionId: 'sess-call-original', pingIntervalMs: 0 },
+    { logger: makeCollectingLogger(logs), initialBackoffMs: 20, maxBackoffMs: 80, attachTimeoutMs: 1500 },
+  );
+  const first = await conn.connect();
+  assert.equal(first.sessionId, 'sess-call-original');
+
+  // From now on the server rejects any resume (as for a session that became unavailable).
+  mock.setAttachReject({ onlyWithSessionId: true, sendError: false, closeCode: 1008, closeReason: 'Session request rejected', closeDelayMs: 0 });
+  mock.dropActive();
+  const reconnected = await rec.waitFor('reconnected', { timeout: 4000 });
+  assert.equal(reconnected.sameSession, false, 'a fresh fallback session is never reported as the same session');
+  assert.notEqual(reconnected.sessionId, 'sess-call-original');
+  assert.equal(conn.state, 'attached');
+  assert.equal(conn.sessionId, reconnected.sessionId);
+  assert.deepEqual(
+    mock.received('attach_session').map((a) => a.frame.session_id),
+    [null, 'sess-call-original', null],
+    'reconnect tried the attached session id, was rejected, then asked for a fresh one',
+  );
+  assert.equal(rec.count('fatal'), 0);
+  assert.deepEqual(
+    rec.payloads('error').map((e) => e.code),
+    ['connection_lost'],
+    'only the recoverable network error of the dropped socket is reported; the recovered rejection adds no error',
+  );
+  const warn = logs.find(([level, message, meta]) => level === 'warn' && /fresh session/.test(message));
+  assert.ok(warn, 'in-call fallback is logged');
+  assert.equal(warn[2].reconnecting, true);
+  assert.equal(warn[2].fromSessionId, 'sess-call-original');
+
+  // Once attached to the fresh session, an ordinary reconnect resumes the NEW id.
+  const mark = rec.events.length;
+  mock.setAttachReject(null);
+  mock.dropActive();
+  const re2 = await rec.waitFor('reconnected', { after: mark, timeout: 4000 });
+  assert.equal(re2.sameSession, true, 'the newly assigned session is resumed normally on the next reconnect');
+  assert.equal(re2.sessionId, reconnected.sessionId);
+  await eventually(() => mock.received('attach_session').length === 4);
+  assert.equal(mock.received('attach_session')[3].frame.session_id, reconnected.sessionId);
+  assert.equal(rec.count('fatal'), 0);
+});

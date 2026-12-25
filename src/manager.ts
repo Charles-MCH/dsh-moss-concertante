@@ -586,6 +586,13 @@ export interface ManagerStateFile {
   version: 1;
   summarizerCloudConsent: boolean;
   lastMossSessionId: string | null;
+  /**
+   * The MOSS `user` identity that owned `lastMossSessionId`. A MOSS session is
+   * bound to the `user` that created it, so a recorded session may only be
+   * resumed when this matches the current effective userId. `null` (legacy
+   * state files written before this field existed) is untrusted: start fresh.
+   */
+  lastMossUserId: string | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1041,6 +1048,7 @@ export class GlobalVoiceManager implements SettingsPort {
   private readonly titleCache = new Map<string, string>();
   private summarizerCloudConsent = false;
   private lastMossSessionId: string | null = null;
+  private lastMossUserId: string | null = null;
   private readonly initPromise: Promise<void>;
   private settingsChain: Promise<void> = Promise.resolve();
   private stateChain: Promise<void> = Promise.resolve();
@@ -2103,6 +2111,12 @@ export class GlobalVoiceManager implements SettingsPort {
       ? fileState.lastMossSessionId
       : (typeof cfg.lastMossSessionId === 'string' && cfg.lastMossSessionId.length > 0 ? cfg.lastMossSessionId : null);
     this.lastMossSessionId = lastSession;
+    // Conservative: a legacy state file without an owner is untrusted, so the
+    // recorded session is never resumed (it may belong to a previous userId).
+    const recordedUserId = isRecord(fileState) && typeof fileState.lastMossUserId === 'string'
+      ? fileState.lastMossUserId.trim()
+      : '';
+    this.lastMossUserId = recordedUserId.length > 0 ? recordedUserId : null;
     // Load the active secret set (MOSS key + every saved user credential value)
     // into Host memory once settings are known.
     try {
@@ -2127,6 +2141,7 @@ export class GlobalVoiceManager implements SettingsPort {
       version: 1,
       summarizerCloudConsent: this.summarizerCloudConsent,
       lastMossSessionId: this.lastMossSessionId,
+      lastMossUserId: this.lastMossUserId,
     };
     this.stateChain = this.stateChain.then(async () => {
       try {
@@ -3437,6 +3452,12 @@ export class GlobalVoiceManager implements SettingsPort {
     }
   }
 
+  /** Effective MOSS `user` query identity for a profile (trimmed stableUserId, else the default). */
+  private effectiveMossUserId(profile: VoiceProfile | null | undefined): string {
+    const raw = profile?.stableUserId;
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : DEFAULT_STABLE_USER_ID;
+  }
+
   private async doStartCall(options: { sessionId?: string }): Promise<CallSnapshot> {
     const settings = await this.loadSettingsFresh();
     if (this.disposed) throw voiceError('disposed', '插件已卸载，无法开始通话。');
@@ -3494,9 +3515,7 @@ export class GlobalVoiceManager implements SettingsPort {
 
     let conn: MossConnection | null = null;
     try {
-      const userId = typeof profile.stableUserId === 'string' && profile.stableUserId.trim().length > 0
-        ? profile.stableUserId.trim()
-        : DEFAULT_STABLE_USER_ID;
+      const userId = this.effectiveMossUserId(profile);
       const connOptions: MossConnectionOptions = {
         url: this.mossUrl,
         apiKey,
@@ -3512,15 +3531,23 @@ export class GlobalVoiceManager implements SettingsPort {
       await this.refreshActiveSecrets();
       this.hub.attach(conn);
       this.attachConnectionListeners(conn);
+      // Explicitly requested session ids (call.start / gateway sessionId) are
+      // always honoured. The automatically remembered session is resumed ONLY
+      // when it was created under the same MOSS user identity: sessions are
+      // bound to `user`, and resuming another user's session is rejected (1008).
+      // A legacy state file with no recorded owner is untrusted -> fresh session.
       const previousSession = typeof options.sessionId === 'string' && options.sessionId.trim().length > 0
         ? options.sessionId.trim()
-        : (this.lastMossSessionId ?? undefined);
+        : this.lastMossSessionId !== null && this.lastMossUserId === userId
+          ? this.lastMossSessionId
+          : undefined;
       const attached = await conn.connect(previousSession);
       if (this.disposed) throw voiceError('disposed', '插件已卸载，通话已取消。');
       const sessionId = typeof attached?.sessionId === 'string' && attached.sessionId.length > 0 ? attached.sessionId : conn.sessionId;
       this.mossSessionId = sessionId ?? null;
       if (sessionId) {
         this.lastMossSessionId = sessionId;
+        this.lastMossUserId = userId;
         this.persistState();
       }
       const configureResult = await conn.configure(this.buildConfigureOptions(profile));
@@ -3923,6 +3950,9 @@ export class GlobalVoiceManager implements SettingsPort {
       else if (sameSession === false) this.transcriptSessionGen += 1;
       this.mossSessionId = sessionId;
       this.lastMossSessionId = sessionId;
+      // Record the owning MOSS user alongside the session id. `null` when the
+      // call profile is gone: the next call then conservatively starts fresh.
+      this.lastMossUserId = this.callProfile !== null ? this.effectiveMossUserId(this.callProfile) : null;
       return true;
     }
     return false;

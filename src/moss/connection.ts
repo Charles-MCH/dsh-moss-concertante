@@ -1223,6 +1223,12 @@ export class MossConnection {
   private requestedSessionId: string | null = null;
   private connectRequestedSessionId: string | null = null;
   private sessionExpiredFrom: string | null = null;
+  /**
+   * The attach rejection that triggered the one-shot fresh-session fallback for
+   * the current connect/reconnect cycle. Cleared by a successful attach; used to
+   * report "resume rejected + fresh session also failed" when both attempts die.
+   */
+  private resumeRejection: MossErrorInfo | null = null;
   private hasAttachedOnce = false;
   private lastAttachInfoValue: AttachInfo | null = null;
   private lastUsageValue: SessionUsage | null = null;
@@ -1816,6 +1822,96 @@ export class MossConnection {
     deferred.reject(err);
   }
 
+  /**
+   * A new call resumes the session recorded in manager-state. The service binds
+   * a session to the `user` query identity that created it, and answers a
+   * resume under a different `user` with WS close 1008 and NO error frame. A
+   * rejected resume is therefore not immediately fatal: abandon the rejected
+   * socket, forget the rejected session id and open ONE new socket that asks
+   * for a brand-new session (`session_id: null`).
+   *
+   * The fresh attempt is the last resort. Once a socket sends
+   * `session_id: null` (`sentSessionId === null`) a rejection is fatal, so this
+   * fallback can never loop: each connect/reconnect cycle falls back at most
+   * once, and a fallback that succeeds is followed by ordinary reconnects to
+   * the newly assigned session id.
+   *
+   * Returns true when the fallback socket was started (the rejected attempt is
+   * NOT fatal and nothing must be emitted for it besides the warn log/timeline).
+   */
+  private tryFreshSessionFallback(sock: SocketState, rejection: MossErrorInfo): boolean {
+    // Called from the close handler after it has already cleared currentSocket;
+    // there the socket is marked closed and no replacement socket exists yet.
+    const fromCloseHandler = sock.closed && this.currentSocket === null;
+    if (sock !== this.currentSocket && !fromCloseHandler) return false;
+    if (this.explicitClosing || this.closedFlag || this.fatalInfo || this.closePromise) return false;
+    if (sock.attached) return false;
+    const rejectedSessionId = sock.sentSessionId;
+    // Already a fresh-session attempt: never fall back from the fallback itself.
+    if (rejectedSessionId === null) return false;
+    const safe = this.scrubErrorInfo(rejection);
+    this.resumeRejection = safe;
+    this.sessionExpiredFrom = rejectedSessionId;
+    // Forget the rejected id: the fallback socket below, and any ordinary
+    // reconnect before a successful attach, must ask for a fresh session too.
+    this.currentSessionId = null;
+    this.requestedSessionId = null;
+    this.connectRequestedSessionId = null;
+    this.resetOutputSampleRate();
+    sock.abandoned = true;
+    this.clearSocketTimers(sock);
+    this.currentSocket = null;
+    try {
+      sock.ws.terminate();
+    } catch {
+      /* ignore */
+    }
+    this.pushTimeline('attach_resume_rejected', {
+      socketId: sock.id,
+      fromSessionId: rejectedSessionId,
+      retry: 'fresh_session',
+      kind: safe.kind,
+      code: safe.code ?? null,
+      closeCode: safe.closeCode ?? null,
+      message: safe.message,
+      reconnecting: this.hasAttachedOnce,
+    });
+    this.log('warn', 'MossConnection resume of existing session rejected; retrying once with a fresh session (session_id: null)', {
+      socketId: sock.id,
+      fromSessionId: rejectedSessionId,
+      kind: safe.kind,
+      code: safe.code ?? null,
+      closeCode: safe.closeCode ?? null,
+      message: safe.message,
+      reconnecting: this.hasAttachedOnce,
+    });
+    this.startSocketAttempt();
+    return true;
+  }
+
+  /**
+   * When the one-shot fresh-session retry is rejected as well, surface the
+   * ORIGINAL resume rejection (kind/code/close details) to the caller and make
+   * the message name both failures. A socket that never asked to resume (a
+   * first fresh attach, or a rejection with no prior fallback) is unchanged.
+   */
+  private withResumeRejection(info: MossErrorInfo, sock: SocketState): MossErrorInfo {
+    const prior = this.resumeRejection;
+    if (prior === null || sock.sentSessionId !== null) return info;
+    const priorCode = prior.code ?? prior.kind;
+    const freshCode = info.code ?? info.kind;
+    return {
+      ...info,
+      kind: prior.kind,
+      code: prior.code ?? info.code,
+      closeCode: prior.closeCode ?? info.closeCode,
+      closeReason: prior.closeReason ?? info.closeReason,
+      raw: prior.raw ?? info.raw,
+      recoverable: false,
+      message: `resume rejected (${priorCode}: ${prior.message || 'attach rejected'}); fresh session retry also failed (${freshCode}: ${info.message || 'attach rejected'})`,
+    };
+  }
+
   private startSocketAttempt(): void {
     if (this.closedFlag || this.fatalInfo || this.explicitClosing || this.closePromise) return;
     if (this.currentSocket && !this.currentSocket.closed) return;
@@ -2141,7 +2237,7 @@ export class MossConnection {
     this.failToolWaiters('disconnected');
     if (sock.attachRejected) {
       const rejected = sock.attachRejected;
-      const info: MossErrorInfo =
+      const base: MossErrorInfo =
         code === 1008
           ? {
               kind: 'auth',
@@ -2161,11 +2257,13 @@ export class MossConnection {
               recoverable: false,
               raw: { code: rejected.code, message: rejected.message },
             };
-      this.emitFatal(info);
+      // Rejected resume: try ONE brand-new session before surfacing a fatal error.
+      if (this.tryFreshSessionFallback(sock, base)) return;
+      this.emitFatal(this.withResumeRejection(base, sock));
       return;
     }
     if (code === 1008) {
-      const info: MossErrorInfo = {
+      const base: MossErrorInfo = {
         kind: 'auth',
         code: 'invalid_attach_request',
         message: reason ? `WebSocket closed (1008 ${reason})` : 'WebSocket closed (1008)',
@@ -2173,6 +2271,10 @@ export class MossConnection {
         closeReason: reason || undefined,
         recoverable: false,
       };
+      // The real service rejects a cross-user resume with this bare 1008 close
+      // and NO attach-stage error frame: fall back to a fresh session here too.
+      if (this.tryFreshSessionFallback(sock, base)) return;
+      const info = this.withResumeRejection(base, sock);
       this.emitError(info);
       this.emitFatal(info);
       return;
@@ -2667,6 +2769,7 @@ export class MossConnection {
     this.requestedSessionId = actual;
     this.connectRequestedSessionId = actual;
     this.sessionExpiredFrom = null;
+    this.resumeRejection = null;
     this.resetOutputSampleRate();
     this.hasAttachedOnce = true;
     this.attempt = 0;
@@ -2764,19 +2867,28 @@ export class MossConnection {
       sock.attachTimer = undefined;
     }
     sock.attachRejected = { code, message };
-    this.emitError({ kind: 'attach-rejected', code, message, recoverable: false, raw: frame.raw });
+    const base: MossErrorInfo = { kind: 'attach-rejected', code, message, recoverable: false, raw: frame.raw };
+    // Rejected resume: try ONE brand-new session before surfacing a fatal error.
+    if (this.tryFreshSessionFallback(sock, base)) return;
+    const info = this.withResumeRejection(base, sock);
+    this.emitError(info);
     // The real service closes with 1008 shortly after the error frame; wait briefly for it so the
     // fatal error can carry the close code, then force the fatal outcome anyway.
     sock.attachRejectTimer = setTimeout(() => {
       sock.attachRejectTimer = undefined;
       if (sock !== this.currentSocket || sock.closed) return;
-      this.emitFatal({
-        kind: 'attach-rejected',
-        code,
-        message: message || 'attach rejected',
-        recoverable: false,
-        raw: frame.raw,
-      });
+      this.emitFatal(
+        this.withResumeRejection(
+          {
+            kind: 'attach-rejected',
+            code,
+            message: message || 'attach rejected',
+            recoverable: false,
+            raw: frame.raw,
+          },
+          sock,
+        ),
+      );
     }, this.timing.attachRejectGraceMs);
     unrefTimer(sock.attachRejectTimer);
   }

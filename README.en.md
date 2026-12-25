@@ -24,6 +24,8 @@ This plugin is not published to npm; install it from a local directory:
 3. In DSH, add the plugin from that local directory and enable it.
 4. Complete the MOSS credential and other configuration in DSH settings, then you can start a call.
 
+> **Windows note**: `@mossai/mosslive` is an optional dependency that `npm install` skips automatically on Windows; the plugin's build, tests and runtime do not need it, and only the probe scripts under `scripts/probe/` use it — to run them, install it from the repository root with `npm install --force --os=linux`, then restore the default skipped state with `npm ci`.
+
 ## Usage
 ### Desktop
 After enabling the plugin, a global voice pill appears in the bottom-right corner of the desktop; expand it for the floating panel. From the panel you can start/join the global call, mute, interrupt playback and hang up, see task status, results and live captions, and handle approval cards, questions and credential reminders directly; only you can explicitly approve or reject approvals, and intent approvals can only be handled by a human. Local calls use the computer's microphone and speakers; the first use requires microphone permission in the browser, and the browser must support modern Web Audio capabilities.

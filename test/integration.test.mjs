@@ -7,7 +7,7 @@
 // DelegationStateManager / TaskExecutor (through the mock DSH harness).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -23,6 +23,7 @@ const {
   TIMELINE_RECEIPT_DEDUPE_HINT,
   CONNECT_GREETING_COMMENTARY,
   greetingEnabledForProfile,
+  DEFAULT_STABLE_USER_ID,
 } = await import('../src/manager.ts');
 const {
   InteractionBridge,
@@ -5622,5 +5623,248 @@ test('P15 integration: server-rejected media.output.configure does NOT block the
     }
     await mock.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/* -------------------------------------------------------------------------- */
+/* MOSS session ownership: only resume a recorded session under the same user  */
+/* -------------------------------------------------------------------------- */
+
+const MANAGER_STATE_FILE = 'manager-state.json';
+
+async function readManagerState(dir) {
+  return JSON.parse(await readFile(path.join(dir, MANAGER_STATE_FILE), 'utf8'));
+}
+
+/** Real GlobalVoiceManager + real MossConnection + JsonStore on a temp dir, against the mock MOSS server. */
+async function newOwnershipManager(mock, dir, profileOverrides = {}) {
+  const dsh = createMockDsh({ allowed: [], sessions: [] });
+  const fake = createFakeCtx(dsh);
+  const store = new JsonStore({ dataDir: dir });
+  const manager = new GlobalVoiceManager({
+    ctx: fake.ctx,
+    store,
+    mossUrl: mock.url,
+    mossModel: 'moss-live-1.0',
+    mossTiming: FAST_TIMING,
+    createToolRegistry: () => dsh.tools,
+    executorOptions: FAST_EXECUTOR,
+    timeline: { minIntervalMs: 5000, burst: 2, selfCheckMs: 60000 },
+    now: Date.now,
+  });
+  await manager.ensureReady();
+  const res = await manager.updateSettings({ profile: { wakePolicy: 'none', greetingEnabled: false, ...profileOverrides } });
+  assert.equal(res.settings.profile.wakePolicy, 'none');
+  return manager;
+}
+
+async function closeOwnershipFixture(manager, mock, dir) {
+  if (manager) {
+    try {
+      await manager.dispose();
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    await mock.close();
+  } catch {
+    /* ignore */
+  }
+  await rm(dir, { recursive: true, force: true });
+}
+
+test('resume-owner guard: legacy manager-state.json without lastMossUserId is untrusted -> fresh session, then the new session id + current userId are persisted', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moss-concertante-owner-legacy-'));
+  const mock = await startMockMoss({ port: 0, apiKey: API_KEY, pingIntervalMs: 0 });
+  let manager = null;
+  try {
+    // Old state file from before lastMossUserId existed. Its session id equals the
+    // id a fresh attach would be allocated, so only the attach frame proves the
+    // manager did NOT try to resume it.
+    await writeFile(
+      path.join(dir, MANAGER_STATE_FILE),
+      JSON.stringify({ version: 1, summarizerCloudConsent: false, lastMossSessionId: 'sess-mock-0001' }),
+      'utf8',
+    );
+    manager = await newOwnershipManager(mock, dir, { stableUserId: 'user-new-owner' });
+    const snap = await manager.startCall();
+    assert.equal(snap.state, 'attached');
+    assert.equal(snap.sessionId, 'sess-mock-0001');
+    const frames = mock.received('attach_session');
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].frame.session_id, null, 'legacy state without an owner must never be resumed');
+    await waitUntil(async () => {
+      const state = await readManagerState(dir);
+      return state.lastMossSessionId === 'sess-mock-0001' && state.lastMossUserId === 'user-new-owner';
+    }, { timeoutMs: 3000, intervalMs: 10 });
+    const state = await readManagerState(dir);
+    assert.equal(state.lastMossSessionId, 'sess-mock-0001');
+    assert.equal(state.lastMossUserId, 'user-new-owner');
+    assert.equal(state.summarizerCloudConsent, false, 'existing state fields are preserved');
+    const stop = await manager.stopCall();
+    assert.equal(stop.stopped, true);
+  } finally {
+    await closeOwnershipFixture(manager, mock, dir);
+  }
+});
+
+test('resume-owner guard: recorded lastMossUserId differs from the current effective userId -> no lastMossSessionId is passed; record is updated; the next call by the new user resumes', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moss-concertante-owner-mismatch-'));
+  const mock = await startMockMoss({ port: 0, apiKey: API_KEY, pingIntervalMs: 0, sessionId: 'sess-fresh-for-new-owner' });
+  let manager = null;
+  try {
+    await writeFile(
+      path.join(dir, MANAGER_STATE_FILE),
+      JSON.stringify({
+        version: 1,
+        summarizerCloudConsent: false,
+        lastMossSessionId: 'sess-old-owner-session',
+        lastMossUserId: 'user-old-owner',
+      }),
+      'utf8',
+    );
+    manager = await newOwnershipManager(mock, dir, { stableUserId: 'user-new-owner' });
+    const snap = await manager.startCall();
+    assert.equal(snap.state, 'attached');
+    assert.equal(snap.sessionId, 'sess-fresh-for-new-owner');
+    let frames = mock.received('attach_session');
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].frame.session_id, null, 'a different user must not resume the old owner\'s session');
+    await waitUntil(async () => {
+      const state = await readManagerState(dir);
+      return state.lastMossSessionId === 'sess-fresh-for-new-owner' && state.lastMossUserId === 'user-new-owner';
+    }, { timeoutMs: 3000, intervalMs: 10 });
+    const persisted = await readManagerState(dir);
+    assert.equal(persisted.lastMossSessionId, 'sess-fresh-for-new-owner');
+    assert.equal(persisted.lastMossUserId, 'user-new-owner');
+    assert.equal((await manager.stopCall()).stopped, true);
+
+    // Same user again: the freshly recorded session id + owner now allow resuming.
+    const snap2 = await manager.startCall();
+    assert.equal(snap2.state, 'attached');
+    frames = mock.received('attach_session');
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1].frame.session_id, 'sess-fresh-for-new-owner', 'the next call by the same user resumes the recorded session');
+    assert.equal((await manager.stopCall()).stopped, true);
+  } finally {
+    await closeOwnershipFixture(manager, mock, dir);
+  }
+});
+
+test('resume-owner guard: recorded lastMossUserId equals the current userId -> lastMossSessionId is still resumed', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moss-concertante-owner-match-'));
+  const mock = await startMockMoss({ port: 0, apiKey: API_KEY, pingIntervalMs: 0, sessionId: 'sess-owned-by-same-user' });
+  let manager = null;
+  try {
+    await writeFile(
+      path.join(dir, MANAGER_STATE_FILE),
+      JSON.stringify({
+        version: 1,
+        summarizerCloudConsent: false,
+        lastMossSessionId: 'sess-owned-by-same-user',
+        lastMossUserId: 'user-same-owner',
+      }),
+      'utf8',
+    );
+    manager = await newOwnershipManager(mock, dir, { stableUserId: 'user-same-owner' });
+    const snap = await manager.startCall();
+    assert.equal(snap.state, 'attached');
+    assert.equal(snap.sessionId, 'sess-owned-by-same-user');
+    const frames = mock.received('attach_session');
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].frame.session_id, 'sess-owned-by-same-user', 'the same user keeps resuming the recorded session');
+    assert.equal((await manager.stopCall()).stopped, true);
+  } finally {
+    await closeOwnershipFixture(manager, mock, dir);
+  }
+});
+
+test('resume-owner guard: empty stableUserId uses the new default user; a state owned by the old default user (dsh-moss-live-glof-user) is not resumed, while the new default owner is', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moss-concertante-owner-default-'));
+  const mock = await startMockMoss({ port: 0, apiKey: API_KEY, pingIntervalMs: 0 });
+  let manager = null;
+  try {
+    await writeFile(
+      path.join(dir, MANAGER_STATE_FILE),
+      JSON.stringify({
+        version: 1,
+        summarizerCloudConsent: false,
+        lastMossSessionId: 'sess-mock-0001',
+        lastMossUserId: 'dsh-moss-live-glof-user',
+      }),
+      'utf8',
+    );
+    // stableUserId stays '' -> effective user is DEFAULT_STABLE_USER_ID.
+    manager = await newOwnershipManager(mock, dir, {});
+    const snap = await manager.startCall();
+    assert.equal(snap.state, 'attached');
+    let frames = mock.received('attach_session');
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].frame.session_id, null, 'the old project default user does not own the new default user\'s session');
+    await waitUntil(async () => {
+      const state = await readManagerState(dir);
+      return state.lastMossSessionId === 'sess-mock-0001' && state.lastMossUserId === DEFAULT_STABLE_USER_ID;
+    }, { timeoutMs: 3000, intervalMs: 10 });
+    assert.equal((await readManagerState(dir)).lastMossUserId, DEFAULT_STABLE_USER_ID);
+    assert.equal((await manager.stopCall()).stopped, true);
+
+    // Now the recorded owner IS the current effective (default) user -> resume.
+    const snap2 = await manager.startCall();
+    assert.equal(snap2.state, 'attached');
+    frames = mock.received('attach_session');
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1].frame.session_id, 'sess-mock-0001');
+    assert.equal((await manager.stopCall()).stopped, true);
+  } finally {
+    await closeOwnershipFixture(manager, mock, dir);
+  }
+});
+
+test('resume-owner guard E2E: same-owner resume is rejected by the server with a bare 1008 -> the call still attaches via the one-shot fresh-session fallback and persists the new session + owner', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moss-concertante-owner-fallback-'));
+  const mock = await startMockMoss({
+    port: 0,
+    apiKey: API_KEY,
+    pingIntervalMs: 0,
+    sessionId: 'sess-fresh-after-server-reject',
+    // Real-service behaviour: the resumed session is rejected with WS close 1008 and NO error frame.
+    rejectAttach: { onlyWithSessionId: true, sendError: false, closeCode: 1008, closeReason: 'Session request rejected', closeDelayMs: 5 },
+  });
+  let manager = null;
+  try {
+    await writeFile(
+      path.join(dir, MANAGER_STATE_FILE),
+      JSON.stringify({
+        version: 1,
+        summarizerCloudConsent: false,
+        lastMossSessionId: 'sess-stale-for-same-owner',
+        lastMossUserId: 'user-same-owner',
+      }),
+      'utf8',
+    );
+    manager = await newOwnershipManager(mock, dir, { stableUserId: 'user-same-owner' });
+    const snap = await manager.startCall();
+    assert.equal(snap.state, 'attached', 'the call must survive a rejected resume');
+    assert.equal(snap.sessionId, 'sess-fresh-after-server-reject');
+    assert.equal(snap.lastError, null, 'the recovered rejection must not linger as a call error');
+    assert.deepEqual(
+      mock.received('attach_session').map((a) => a.frame.session_id),
+      ['sess-stale-for-same-owner', null],
+      'resumed the recorded session once, then fell back to a brand-new session in a new WS',
+    );
+    assert.equal(mock.state.upgrades.length, 2);
+    await waitUntil(async () => {
+      const state = await readManagerState(dir);
+      return state.lastMossSessionId === 'sess-fresh-after-server-reject' && state.lastMossUserId === 'user-same-owner';
+    }, { timeoutMs: 3000, intervalMs: 10 });
+    const state = await readManagerState(dir);
+    assert.equal(state.lastMossSessionId, 'sess-fresh-after-server-reject');
+    assert.equal(state.lastMossUserId, 'user-same-owner');
+    assert.equal(manager.getCallState(), 'attached');
+    assert.equal((await manager.stopCall()).stopped, true);
+    assert.equal(mock.state.upgrades.length, 2, 'no retry loop after the fallback attach succeeded');
+  } finally {
+    await closeOwnershipFixture(manager, mock, dir);
   }
 });

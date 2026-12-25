@@ -292,7 +292,9 @@ export async function startMockMoss(options = {}) {
   function rejectAttachFrame(conn, config) {
     const cfg = config && typeof config === 'object' ? config : {};
     const code = cfg.code ?? 'invalid_public_request';
-    sendError(conn, code, { message: cfg.message ?? 'invalid or unsupported request' });
+    // `sendError:false` mirrors the real service's cross-user resume rejection:
+    // the socket is closed with 1008 without any attach-stage error frame.
+    if (cfg.sendError !== false) sendError(conn, code, { message: cfg.message ?? 'invalid or unsupported request' });
     later(conn, cfg.closeDelayMs ?? 5, () => {
       try {
         conn.ws.close(cfg.closeCode ?? 1008, cfg.closeReason ?? 'Invalid attach request');
@@ -306,9 +308,26 @@ export async function startMockMoss(options = {}) {
 
   const ATTACH_ALLOWED = new Set(['action', 'session_id', 'memory_scope', 'delegation']);
 
+  function resolveAttachReject(frame) {
+    const raw = settings.rejectAttach;
+    if (!raw) return null;
+    if (typeof raw === 'function') {
+      try {
+        return raw(frame) || null;
+      } catch {
+        return null;
+      }
+    }
+    // Selective mode: reject only resumes that carry a non-empty session_id;
+    // a fresh session (session_id:null) is still accepted.
+    if (raw.onlyWithSessionId === true && !(typeof frame.session_id === 'string' && frame.session_id !== '')) return null;
+    return raw;
+  }
+
   function handleAttach(conn, frame) {
-    if (settings.rejectAttach) {
-      rejectAttachFrame(conn, settings.rejectAttach);
+    const rejectCfg = resolveAttachReject(frame);
+    if (rejectCfg) {
+      rejectAttachFrame(conn, rejectCfg);
       return;
     }
     for (const key of Object.keys(frame)) {

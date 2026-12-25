@@ -10,11 +10,15 @@
 
 ## 安装
 
+`@mossai/mosslive@0.2.0` 在根 `package.json` 中是 `optionalDependencies`，声明 `"os": ["darwin","linux"]`、`"cpu": ["arm64","x64"]`。macOS/Linux 上普通 `npm install` 会安装它；Windows 上普通 `npm install` 会自动跳过它，插件的构建、测试与运行都不需要它，**只有本目录的探针脚本需要**。
+
+Windows 上运行探针前，需在仓库根目录强制安装 SDK（仅 `npm install --force` 或 `npm install @mossai/mosslive --force` 仍会被当作可选依赖跳过）：
+
 ```powershell
-npm install --force --no-audit --no-fund
+npm install --force --os=linux --no-audit --no-fund
 ```
 
-`@mossai/mosslive@0.2.0` 在 `package.json` 中声明 `"os": ["darwin","linux"]`、`"cpu": ["arm64","x64"]`，Windows 上普通 `npm install` 会报 `EBADPLATFORM`。实测其 Node 入口与 ws 协议栈是纯 JS ESM，`--force` 安装后在 Node 26.13.1 / Windows 可用；如果后续升级 SDK 含原生模块，需要重新评估。依赖锁定在 `package-lock.json`。
+实测其 Node 入口与 ws 协议栈是纯 JS ESM，按上述方式安装后在 Node 26.13.1 / Windows 可用；如果后续升级 SDK 含原生模块，需要重新评估。探针跑完可执行 `npm ci` 恢复到默认跳过可选 SDK 的干净状态。依赖锁定在 `package-lock.json`。
 
 ## 语音素材（离线 TTS）
 
