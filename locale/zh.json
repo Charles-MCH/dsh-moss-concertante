@@ -413,7 +413,7 @@
   "settings.directTools.source.plugin": "插件：{name}",
   "settings.directTools.source.mcp": "MCP：{server}",
   "settings.directTools.source.unknown": "其它",
-  "settings.directTools.source.unknownNamed": "其它：{name}",
+  "settings.directTools.source.unknownNamed": "插件（按名称前缀推测）：{name}",
   "settings.directTools.bulk.select": "一键全选",
   "settings.directTools.bulk.clear": "清空本组",
   "settings.directTools.groupCount": "已勾选 {checked} / 共 {total}",

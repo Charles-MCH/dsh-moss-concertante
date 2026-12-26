@@ -405,7 +405,8 @@ test('directToolGroupTitle renders the contracted Chinese and English titles', (
   assert.equal(directToolGroupTitle({ kind: 'plugin', sourceName: 'dsh-calendar-pro' }, tz), '插件：dsh-calendar-pro');
   assert.equal(directToolGroupTitle({ kind: 'mcp', sourceName: 'Horizon-news' }, tz), 'MCP：Horizon-news');
   assert.equal(directToolGroupTitle({ kind: 'unknown', sourceName: '' }, tz), '其它');
-  assert.equal(directToolGroupTitle({ kind: 'unknown', sourceName: 'custom' }, tz), '其它：custom');
+  assert.equal(directToolGroupTitle({ kind: 'unknown', sourceName: 'custom' }, tz), '插件（按名称前缀推测）：custom');
+  assert.equal(directToolGroupTitle({ kind: 'unknown', sourceName: 'custom' }, te), 'Plugin (guessed by name prefix): custom');
   assert.equal(directToolGroupTitle({ kind: 'plugin', sourceName: '' }, tz), '插件：未知');
   assert.equal(directToolGroupTitle({ kind: 'mcp', sourceName: '' }, tz), 'MCP：未知');
   assert.equal(directToolGroupTitle({ kind: 'dsh', sourceName: 'dsh' }, te), 'DSH built-in');

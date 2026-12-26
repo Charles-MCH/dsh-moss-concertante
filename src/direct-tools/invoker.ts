@@ -23,6 +23,7 @@
 import { randomUUID as nodeRandomUUID } from 'node:crypto';
 
 import { findDirectToolByName, isDirectToolSendable } from './catalog.js';
+import { readService } from './agent.js';
 import type {
   DirectToolCatalog,
   DirectToolCatalogEntry,
@@ -375,7 +376,7 @@ export class DirectToolsInvoker {
             };
           }
           usedAgent = agent;
-          const tools = this.ctx?.tools;
+          const tools = readService(this.ctx, 'tools');
           if (!tools || typeof tools.execute !== 'function') {
             return {
               status: 'agent-unavailable',
@@ -387,7 +388,7 @@ export class DirectToolsInvoker {
           if (typeof tools.get === 'function' && tools.get(entry.name, agent) === undefined) {
             return { status: 'stale', text: DIRECT_TOOLS_STALE_TEXT, mossName: reportedMoss, realName: reportedReal };
           }
-          const agents = this.ctx?.agents;
+          const agents = readService(this.ctx, 'agents');
           const toolName = entry.name;
           const toolArguments = JSON.stringify(parsed.value);
           const executeTask = async (maintenance?: AbortSignal): Promise<any> => {

@@ -91,6 +91,40 @@ function errorMessage(error: unknown): string {
   }
 }
 
+/**
+ * Optional service lookup that never throws. Cordis property access on a
+ * service the plugin did not `inject` throws (`cannot get property "X" without
+ * inject`), so prefer `ctx.get(name)` and guard the property fallback. Returns
+ * undefined when the service is unavailable.
+ */
+export function readService(ctx: any, name: string): any {
+  if (ctx === null || typeof ctx !== 'object') return undefined;
+  try {
+    if (typeof ctx.get === 'function') {
+      const value = ctx.get(name);
+      if (value !== undefined && value !== null) return value;
+    }
+  } catch {
+    /* fall through to the guarded property read */
+  }
+  try {
+    return ctx[name];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Best-effort group label for a tool of unknown origin: the leading name
+ * segment before the first `_` (`calendar_list` → `calendar`). DSH exposes no
+ * tool→plugin provenance, so this is a display heuristic only.
+ */
+export function inferNamePrefix(name: string): string {
+  if (typeof name !== 'string') return '';
+  const match = /^([a-z][a-z0-9]{1,31})_/.exec(name);
+  return match?.[1] ?? '';
+}
+
 /** True for the DSH on-demand MCP loader tool `mcp__<server>__load_tools`. */
 export function isMcpLoaderToolName(name: string): boolean {
   return typeof name === 'string' && MCP_LOADER_NAME_RE.test(name);
@@ -144,7 +178,7 @@ export function definitionToListerEntry(definition: any): DirectToolListerEntry 
     entry.sourceName = 'dsh';
   } else {
     entry.sourceKind = 'unknown';
-    entry.sourceName = '';
+    entry.sourceName = inferNamePrefix(name);
   }
   return entry;
 }
@@ -288,14 +322,14 @@ export class DirectToolsAgent implements DirectToolLister {
       // Fixed, empty dedicated workspace: create if missing, never write files into it.
       await fs.mkdir(cwd, { recursive: true });
       this.poisoned = false;
-      const presets = this.ctx?.agentPresets;
+      const presets = readService(this.ctx, 'agentPresets');
       if (!presets || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') {
-        throw new Error('ctx.agentPresets 不可用');
+        throw new Error('DSH 未提供 Agent preset 服务（agentPresets），无法创建直供专用会话');
       }
       const resolved = await presets.resolve();
       const agentPreset = typeof resolved?.id === 'string' && resolved.id.length > 0 ? resolved.id : undefined;
       if (agentPreset === undefined) throw new Error('解析默认 Agent preset 失败');
-      const agents = this.ctx?.agents;
+      const agents = readService(this.ctx, 'agents');
       if (!agents || typeof agents.create !== 'function') throw new Error('ctx.agents.create 不可用');
       const sessionId = `moss-direct-tools-${this.uuid()}`;
       let guardDisposer: (() => void) | null = null;
@@ -308,7 +342,7 @@ export class DirectToolsAgent implements DirectToolLister {
           meta,
           setup: async (agentCtx: any) => {
             await presets.mount(agentCtx, agentPreset);
-            const scopedTools = agentCtx?.tools;
+            const scopedTools = readService(agentCtx, 'tools');
             if (!scopedTools || typeof scopedTools.guard !== 'function') {
               throw new Error('专用 Agent 作用域的 tools.guard 不可用');
             }
@@ -343,7 +377,7 @@ export class DirectToolsAgent implements DirectToolLister {
       this.loadedServers.clear();
       this.activeLoaderNames.clear();
       // Self-check: only a successful `getAll(agent)` makes the Agent ready.
-      const tools = this.ctx?.tools;
+      const tools = readService(this.ctx, 'tools');
       if (!tools || typeof tools.getAll !== 'function') throw new Error('ctx.tools.getAll 不可用');
       const visible = tools.getAll(handle.agent);
       if (!Array.isArray(visible)) throw new Error('ctx.tools.getAll 返回异常');
@@ -523,7 +557,7 @@ export class DirectToolsAgent implements DirectToolLister {
 
   /** Map the current Agent's visible definitions to lister entries (loaders filtered). */
   private collectVisibleEntries(agent: any): DirectToolListerEntry[] {
-    const tools = this.ctx?.tools;
+    const tools = readService(this.ctx, 'tools');
     if (!tools || typeof tools.getAll !== 'function') throw new Error('ctx.tools.getAll 不可用');
     const definitions = tools.getAll(agent);
     if (!Array.isArray(definitions)) throw new Error('ctx.tools.getAll 返回异常');
@@ -554,7 +588,7 @@ export class DirectToolsAgent implements DirectToolLister {
   async loadOnDemandServers(): Promise<void> {
     try {
       if (!this.isReady() || this.agent === null) return;
-      const tools = this.ctx?.tools;
+      const tools = readService(this.ctx, 'tools');
       if (!tools || typeof tools.getAll !== 'function') return;
       const definitions = tools.getAll(this.agent);
       if (!Array.isArray(definitions)) return;
@@ -602,7 +636,7 @@ export class DirectToolsAgent implements DirectToolLister {
       if (typeof server !== 'string' || server.length === 0) return false;
       if (!this.isReady() || this.agent === null) return false;
       loaderName = `mcp__${server}__load_tools`;
-      const tools = this.ctx?.tools;
+      const tools = readService(this.ctx, 'tools');
       if (!tools || typeof tools.get !== 'function' || typeof tools.execute !== 'function') return false;
       const definition = tools.get(loaderName, this.agent);
       if (definition === undefined) return false;
@@ -636,7 +670,7 @@ export class DirectToolsAgent implements DirectToolLister {
       const settings = normalizeDirectToolSettings(this.getSettings());
       const timeoutMs = settings.timeoutMs > 0 ? settings.timeoutMs : 2500;
       const agent = this.agent;
-      const agents = this.ctx?.agents;
+      const agents = readService(this.ctx, 'agents');
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
       const task = async (maintenance: AbortSignal): Promise<any> => {
         const signal = AbortSignal.any([maintenance, timeoutSignal]);

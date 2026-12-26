@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import { createMockDsh, waitUntil } from './helpers/mock-dsh.mjs';
 import { startMockMoss } from './helpers/mock-moss-server.mjs';
 
-const { DirectToolsAgent } = await import('../src/direct-tools/agent.ts');
+const { DirectToolsAgent, inferNamePrefix, readService } = await import('../src/direct-tools/agent.ts');
 const {
   DirectToolsInvoker,
   DIRECT_TOOLS_AGENT_BUSY_TEXT,
@@ -391,7 +391,7 @@ test('direct-tools agent: lazy create in empty workspace, default preset, frozen
   const entries = await agent.listVisible();
   const byName = Object.fromEntries(entries.map((entry) => [entry.name, entry]));
   assert.equal(byName.demo_read.sourceKind, 'unknown');
-  assert.equal(byName.demo_read.sourceName, '');
+  assert.equal(byName.demo_read.sourceName, 'demo', 'unknown tools group by their leading name segment');
   assert.equal(byName.demo_read.parameters.type, 'object');
   assert.equal(byName.read.sourceKind, 'dsh');
   assert.equal(byName.read.sourceName, 'dsh');
@@ -399,6 +399,7 @@ test('direct-tools agent: lazy create in empty workspace, default preset, frozen
   assert.equal(byName.mcp__srv__lookup.sourceName, 'srv');
   assert.equal(byName.mcp__srv__lookup.presentCallKind, 'edit');
   assert.equal(byName.demo_present.presentCallKind, 'execute');
+  assert.equal(byName.demo_present.sourceName, 'demo');
 
   // hideDedicatedAgent change -> next ensure() rebuilds (origin omitted when not hidden).
   current.hideDedicatedAgent = false;
@@ -1640,4 +1641,103 @@ test('e2e direct tools: MOSS session.update offers the alias; function_call runs
   manager = null;
   assert.equal(record.disposed, true);
   assert.equal(dsh.tools.scopedGuardCount(record.agent), 0);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Optional service access / name-prefix grouping                              */
+/* -------------------------------------------------------------------------- */
+
+test('readService prefers ctx.get and never throws on a non-injected Cordis property', () => {
+  // Real Cordis: `ctx.agentPresets` on a context without `inject` throws.
+  const throwing = {
+    get(name) {
+      return name === 'tools' ? { ok: true } : undefined;
+    },
+    get agentPresets() {
+      throw new Error('cannot get property "agentPresets" without inject');
+    },
+    get agents() {
+      throw new Error('cannot get property "agents" without inject');
+    },
+  };
+  assert.deepEqual(readService(throwing, 'tools'), { ok: true });
+  assert.equal(readService(throwing, 'agentPresets'), undefined);
+  assert.equal(readService(throwing, 'agents'), undefined);
+  // Plain object without `get`: falls back to the property.
+  assert.deepEqual(readService({ agentPresets: { id: 1 } }, 'agentPresets'), { id: 1 });
+  assert.equal(readService({ agentPresets: { id: 1 } }, 'missing'), undefined);
+  // A throwing `get` falls back to the guarded property read.
+  const throwingGet = {
+    get() {
+      throw new Error('boom');
+    },
+    tools: { ok: 2 },
+  };
+  assert.deepEqual(readService(throwingGet, 'tools'), { ok: 2 });
+  assert.equal(readService(null, 'tools'), undefined);
+  assert.equal(readService(undefined, 'tools'), undefined);
+});
+
+test('inferNamePrefix derives a display group from the leading name segment', () => {
+  assert.equal(inferNamePrefix('calendar_list'), 'calendar');
+  assert.equal(inferNamePrefix('email_send'), 'email');
+  assert.equal(inferNamePrefix('a_b'), '', 'a one-letter segment is not a usable group label');
+  assert.equal(inferNamePrefix('ab_c'), 'ab');
+  assert.equal(inferNamePrefix('read'), '');
+  assert.equal(inferNamePrefix('_hidden'), '');
+  assert.equal(inferNamePrefix('X_tool'), '');
+  assert.equal(inferNamePrefix('mcp__srv__lookup'), 'mcp');
+  assert.equal(inferNamePrefix(''), '');
+});
+
+test('direct-tools agent: a context whose agentPresets property throws degrades to not-ready without crashing', async (t) => {
+  const dir = await makeTempDir(t);
+  const dsh = createMockDsh({ allowed: [], sessions: [] });
+  const { logger } = makeLogger();
+  const host = createHost(dsh, { loggerPair: { logger } });
+  // Real Cordis behaviour for a service the plugin did not inject: the property
+  // getter itself throws, and `ctx.get(name)` is the optional accessor.
+  const throwingHost = Object.create(host, {
+    agentPresets: {
+      get() {
+        throw new Error('cannot get property "agentPresets" without inject');
+      },
+    },
+  });
+  const agent = new DirectToolsAgent({
+    ctx: throwingHost,
+    dataDir: dir,
+    getSettings: () => onSettings(['demo_read']),
+    logger,
+  });
+  const status = await agent.ensure();
+  assert.equal(status.ready, false);
+  assert.match(status.error ?? '', /agentPresets/);
+  assert.doesNotMatch(status.error ?? '', /without inject/, 'the raw Cordis error is not surfaced');
+  assert.equal(dsh.createdAgents.length, 0, 'no Agent is created without a preset service');
+  await agent.dispose();
+
+  // The optional accessor path: `ctx.get('agentPresets')` returns the service
+  // even though the property getter throws.
+  const viaGet = Object.create(host, {
+    agentPresets: {
+      get() {
+        throw new Error('cannot get property "agentPresets" without inject');
+      },
+    },
+    get: {
+      value(name) {
+        return name === 'agentPresets' ? host.agentPresets : undefined;
+      },
+    },
+  });
+  const agent2 = new DirectToolsAgent({
+    ctx: viaGet,
+    dataDir: dir,
+    getSettings: () => onSettings([]),
+    logger,
+  });
+  const status2 = await agent2.ensure();
+  assert.equal(status2.ready, true, JSON.stringify(status2));
+  await agent2.dispose();
 });
