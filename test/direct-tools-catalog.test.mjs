@@ -169,15 +169,15 @@ test('catalog alias: hyphen / non-ASCII chars replaced, leading digit prefixed, 
 });
 
 test('catalog alias: control-tool and reserved-name conflicts get `_<sha256[0..8]>`', () => {
-  const names = ['dsh_sessions', 'run_code', 'dsh-tasks', 'dsh_session_select'];
+  const names = ['concertante_voice_sessions', 'run_code', 'concertante-voice-tasks', 'concertante_voice_session_select'];
   const catalog = buildDirectToolCatalog(names.map((name) => entry(name)), offSettings(), 1);
   const map = byName(catalog);
 
-  assert.equal(map.dsh_sessions.mossName, `dsh_sessions_${hash8('dsh_sessions')}`);
-  assert.equal(map.dsh_session_select.mossName, `dsh_session_select_${hash8('dsh_session_select')}`);
+  assert.equal(map.concertante_voice_sessions.mossName, `concertante_voice_sessions_${hash8('concertante_voice_sessions')}`);
+  assert.equal(map.concertante_voice_session_select.mossName, `concertante_voice_session_select_${hash8('concertante_voice_session_select')}`);
   assert.equal(map.run_code.mossName, `run_code_${hash8('run_code')}`);
   // `dsh-tasks` sanitises to the control name `dsh_tasks`, so it hashes too.
-  assert.equal(map['dsh-tasks'].mossName, `dsh_tasks_${hash8('dsh-tasks')}`);
+  assert.equal(map['concertante-voice-tasks'].mossName, `concertante_voice_tasks_${hash8('concertante-voice-tasks')}`);
 
   const forbidden = new Set([...MOSS_CONTROL_TOOL_NAMES, ...MOSS_RESERVED_TOOL_NAMES]);
   for (const item of catalog.entries) {
@@ -221,7 +221,7 @@ test('catalog risk hints: presentCallKind, write verbs, read verbs, both -> unkn
       entry('delete_item', { description: 'Delete one item.' }),
       entry('items_get', { description: 'Return one item.' }),
       entry('get_and_delete_items', { description: 'Fetch or delete items.' }),
-      entry('moss_announce', { description: 'Speak a notification.' }),
+      entry('concertante_backend_announce', { description: 'Speak a notification.' }),
       entry('read_status', { description: 'Return a status.', presentCallKind: 'edit' }),
       entry('moss_widget', { description: 'Create a new widget when asked.' }),
       entry('items_list', { presentCallKind: 'read' }),
@@ -243,8 +243,8 @@ test('catalog risk hints: presentCallKind, write verbs, read verbs, both -> unkn
   assert.ok(map.get_and_delete_items.riskReasons.some((reason) => reason.includes('delete')));
   assert.ok(map.get_and_delete_items.riskReasons.some((reason) => reason.includes('get')));
 
-  assert.equal(map.moss_announce.riskHint, 'unknown', 'no known verb -> unknown');
-  assert.ok(map.moss_announce.riskReasons.length > 0, 'unknown still explains itself');
+  assert.equal(map.concertante_backend_announce.riskHint, 'unknown', 'no known verb -> unknown');
+  assert.ok(map.concertante_backend_announce.riskReasons.length > 0, 'unknown still explains itself');
 
   // presentCallKind write kinds win over read verbs.
   assert.equal(map.read_status.riskHint, 'write');
@@ -593,13 +593,14 @@ test('catalog ghost rows: selected names missing from the lister stay listed, un
   assert.equal(dup.entries[0].description, 'First description.');
 });
 
-test('catalog ceiling: enabledCount + 6 <= 128; excess enabled rows are disabled with the fixed reason', () => {
+test('catalog ceiling: enabledCount + 8 <= 128; excess enabled rows are disabled with the fixed reason', () => {
   const names = Array.from({ length: 130 }, (_, index) => `tool_${String(index).padStart(3, '0')}`);
   const entries = names.map((name) => entry(name, { sourceKind: 'plugin', sourceName: 'bulk', description: 'Return a value.' }));
   const catalog = buildDirectToolCatalog(entries, onSettings(names), 5000);
   const maxDirect = MOSS_LIMITS.toolsMax - MOSS_CONTROL_TOOL_NAMES.length;
 
-  assert.equal(maxDirect, 122);
+  assert.equal(MOSS_CONTROL_TOOL_NAMES.length, 8);
+  assert.equal(maxDirect, 120);
   assert.equal(catalog.enabledCount, maxDirect);
   assert.equal(catalog.enabledCount + MOSS_CONTROL_TOOL_NAMES.length <= 128, true);
   assert.equal(catalog.totalCount, 130);
@@ -607,23 +608,23 @@ test('catalog ceiling: enabledCount + 6 <= 128; excess enabled rows are disabled
 
   const enabled = catalog.entries.filter((item) => item.enabled === true);
   const over = catalog.entries.filter((item) => item.enabled === false);
-  assert.equal(enabled.length, 122);
-  assert.equal(over.length, 8);
+  assert.equal(enabled.length, 120);
+  assert.equal(over.length, 10);
   for (const item of over) {
     assert.equal(item.unavailableReason, DIRECT_TOOL_OVER_LIMIT_REASON);
     assert.equal(item.unavailableReason, '超过 MOSS 工具上限 128');
   }
-  // Priority follows the allowlist order: the first 122 selected tools stay on.
-  assert.deepEqual(new Set(enabled.map((item) => item.name)), new Set(names.slice(0, 122)));
-  assert.equal(selectEnabledDirectTools(catalog).length, 122);
+  // Priority follows the allowlist order: the first 120 selected tools stay on.
+  assert.deepEqual(new Set(enabled.map((item) => item.name)), new Set(names.slice(0, 120)));
+  assert.equal(selectEnabledDirectTools(catalog).length, 120);
 
   // selected-but-unavailable ghost rows also count toward the ceiling and the overflow is marked.
   const ghostNames = Array.from({ length: 125 }, (_, index) => `ghost_${String(index).padStart(3, '0')}`);
   const ghostCatalog = buildDirectToolCatalog([], onSettings(ghostNames), 6000);
-  assert.equal(ghostCatalog.enabledCount, 122);
-  assert.equal(ghostCatalog.entries.filter((item) => item.enabled).length, 122);
+  assert.equal(ghostCatalog.enabledCount, 120);
+  assert.equal(ghostCatalog.entries.filter((item) => item.enabled).length, 120);
   const ghostOver = ghostCatalog.entries.filter((item) => !item.enabled);
-  assert.equal(ghostOver.length, 3);
+  assert.equal(ghostOver.length, 5);
   assert.ok(ghostOver.every((item) => item.unavailableReason === DIRECT_TOOL_OVER_LIMIT_REASON));
   assert.ok(ghostOver.every((item) => item.available === false));
   assert.equal(selectEnabledDirectTools(ghostCatalog).length, 0);
@@ -1260,8 +1261,8 @@ test('catalog newTool is advisory only: unreviewed new tools stay enabled/sendab
   assert.equal(isDirectToolSendable(byName(blocked).bash), false);
 });
 
-test('builtin policy: MOSS plugin own-tool prefixes voice_* and moss_* exclude all four source kinds; mcp__x__voice_y is not caught', () => {
-  for (const name of ['voice_future_tool', 'moss_future_tool']) {
+test('builtin policy: MOSS plugin own-tool prefix concertante_* excludes all four source kinds; mcp__x__concertante_y is not caught', () => {
+  for (const name of ['concertante_future_tool']) {
     for (const sourceKind of ['dsh', 'plugin', 'mcp', 'unknown']) {
       const verdict = evaluateBuiltinPolicy(name, sourceKind);
       assert.equal(verdict.builtinExcluded, true, `${name} (${sourceKind}) must be excluded`);
@@ -1281,20 +1282,20 @@ test('builtin policy: MOSS plugin own-tool prefixes voice_* and moss_* exclude a
     assert.deepEqual(selectEnabledDirectTools(viaCatalog), []);
   }
 
-  // MCP public names start with `mcp__`, so the voice_/moss_ prefixes never hit them.
-  for (const name of ['mcp__x__voice_y', 'mcp__x__moss_y']) {
+  // MCP public names start with `mcp__`, so the concertante_ prefix never hits them.
+  for (const name of ['mcp__x__concertante_y']) {
     for (const sourceKind of ['mcp', 'plugin', 'unknown']) {
       const verdict = evaluateBuiltinPolicy(name, sourceKind);
       assert.equal(
         verdict.builtinExcluded,
         false,
-        `${name} (${sourceKind}) must not be hit by the voice_/moss_ prefixes: ${verdict.builtinExcludedReason}`,
+        `${name} (${sourceKind}) must not be hit by the concertante_ prefix: ${verdict.builtinExcludedReason}`,
       );
     }
   }
   const mcpCatalog = buildDirectToolCatalog(
-    [entry('mcp__x__voice_y', { description: 'List values.' })],
-    onSettings(['mcp__x__voice_y']),
+    [entry('mcp__x__concertante_y', { description: 'List values.' })],
+    onSettings(['mcp__x__concertante_y']),
     1,
   );
   const row = mcpCatalog.entries[0];

@@ -580,13 +580,13 @@ test('createToolToggleHandler never patches a non-toggleable row or a null targe
 /* Counts / MOSS limit                                                         */
 /* -------------------------------------------------------------------------- */
 
-test('directToolLimitExceeded applies the 128-tool ceiling with the 6 control tools', () => {
+test('directToolLimitExceeded applies the 128-tool ceiling with the 8 control tools', () => {
   assert.equal(DIRECT_TOOL_MOSS_LIMIT, 128);
-  assert.equal(DIRECT_TOOL_CONTROL_TOOL_COUNT, 6);
-  assert.equal(DIRECT_TOOL_ENABLED_LIMIT, 122);
+  assert.equal(DIRECT_TOOL_CONTROL_TOOL_COUNT, 8);
+  assert.equal(DIRECT_TOOL_ENABLED_LIMIT, 120);
   assert.equal(directToolLimitExceeded(0), false);
-  assert.equal(directToolLimitExceeded(122), false, '122 + 6 === 128 is still allowed');
-  assert.equal(directToolLimitExceeded(123), true);
+  assert.equal(directToolLimitExceeded(120), false, '120 + 8 === 128 is still allowed');
+  assert.equal(directToolLimitExceeded(121), true);
   assert.equal(directToolLimitExceeded(128), true);
   assert.equal(directToolLimitExceeded(Number.NaN), false);
 });

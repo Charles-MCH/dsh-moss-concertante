@@ -53,7 +53,7 @@ function configureOptions(list, tag) {
 
 const runs = [
   { id: 'A_full_registration_order', label: '插件原样：6 个工具按注册顺序', list: tools },
-  { id: 'B_full_single_tool', label: '只发 1 个工具 [dsh_sessions]', list: [tools[0]] },
+  { id: 'B_full_single_tool', label: '只发 1 个工具 [concertante_voice_sessions]', list: [tools[0]] },
   { id: 'C_full_sorted_tools', label: '6 个工具按名称字母序（= 服务端回显顺序）', list: toolsSorted },
 ];
 

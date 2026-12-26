@@ -32,8 +32,8 @@
 import type { PluginSettings } from '../types.js';
 import type { ToolExec } from '../executor/ports.js';
 
-export const VOICE_GET_CREDENTIAL_TOOL_NAME = 'voice_get_credential';
-export const VOICE_REQUEST_CREDENTIAL_TOOL_NAME = 'voice_request_credential';
+export const VOICE_GET_CREDENTIAL_TOOL_NAME = 'concertante_backend_get_credential';
+export const VOICE_REQUEST_CREDENTIAL_TOOL_NAME = 'concertante_backend_request_credential';
 
 /** The MOSS upstream API key ref. Must stay identical to manager.MOSS_KEY_REF. */
 export const MOSS_KEY_CREDENTIAL_REF = 'MOSS_LIVE_API_KEY';
@@ -258,7 +258,7 @@ export function createCredentialTools(options: CredentialToolsOptions): Credenti
       '读取 owner 已保存的用户凭据明文（仅当 owner 在凭据设置中显式开启该 ref 的“后端模型可读”开关时才可用）。'
       + 'ref 是凭据引用名（例如 GITHUB_TOKEN）。未开启、未保存或未知的 ref 一律拒绝（不区分原因）。'
       + '拿到的明文只能用于用户授权、当前任务需要的填表/登录操作，绝不可写入进度播报、摘要、通话、MOSS 语音或回显给用户；'
-      + '若返回被拒绝且用户尚未录入，可先调用 voice_request_credential 提醒用户，再稍后重试本工具。',
+      + '若返回被拒绝且用户尚未录入，可先调用 concertante_backend_request_credential 提醒用户，再稍后重试本工具。',
     parameters: {
       type: 'object',
       properties: {
@@ -351,7 +351,7 @@ export function createCredentialTools(options: CredentialToolsOptions): Credenti
     name: VOICE_REQUEST_CREDENTIAL_TOOL_NAME,
     description:
       '当完成当前任务需要用户尚未录入的凭据时调用：请 Host 通知 owner 在手机或设置页录入该凭据（ref 为凭据引用名，reason 简要说明用途）。'
-      + '本工具立即返回固定等待状态，不会返回任何凭据值；之后请自行稍后重试 voice_get_credential({ref})（仅当 owner 已录入并开启“后端模型可读”时才会返回明文）。'
+      + '本工具立即返回固定等待状态，不会返回任何凭据值；之后请自行稍后重试 concertante_backend_get_credential({ref})（仅当 owner 已录入并开启“后端模型可读”时才会返回明文）。'
       + '不要编造、猜测或向用户索要明文。',
     parameters: {
       type: 'object',
@@ -394,7 +394,7 @@ export function createCredentialTools(options: CredentialToolsOptions): Credenti
       }
       if (rawReason.length === 0) {
         audit(requestTool.name, ref, 'refused', caller, { detail: 'reason-required' });
-        throw new Error('voice_request_credential.reason 必须是非空字符串（简要说明需要该凭据的用途）');
+        throw new Error('concertante_backend_request_credential.reason 必须是非空字符串（简要说明需要该凭据的用途）');
       }
       // Scrub + clamp BEFORE audit/reminder so a secret echoed into `reason` never lands in logs or UI.
       let reason = clampText(scrub(rawReason.trim()), CREDENTIAL_REASON_MAX_CHARS);

@@ -1,7 +1,7 @@
-# MOSS 协奏 · 语音直供工具与入站通知（`moss_announce`）
+# MOSS 协奏 · 语音直供工具与入站通知（`concertante_backend_announce`）
 
-> 本轮新增的两个能力：**语音直供工具**（用户在设置页勾选后，MOSS 语音前台可直接调用本机的 DSH / 插件 / MCP 工具）与**入站通知工具 `moss_announce`**（让其它会话的 Agent 请 MOSS 口播一条短消息）。
-> 结论先行：直供**默认关闭**，只下发你勾选的工具，执行走专用 Agent + 独立执行器，结果只回传脱敏后的纯文本；`moss_announce` 随插件注册，但每次调用都只放行 owner 白名单会话。
+> 本轮新增的两个能力：**语音直供工具**（用户在设置页勾选后，MOSS 语音前台可直接调用本机的 DSH / 插件 / MCP 工具）与**入站通知工具 `concertante_backend_announce`**（让其它会话的 Agent 请 MOSS 口播一条短消息）。
+> 结论先行：直供**默认关闭**，只下发你勾选的工具，执行走专用 Agent + 独立执行器，结果只回传脱敏后的纯文本；`concertante_backend_announce` 随插件注册，但每次调用都只放行 owner 白名单会话。
 > 风格对齐 [`voice-status-interfaces.md`](./voice-status-interfaces.md)：面向使用者与接入方，只写行为与边界，不展开内部函数名。
 
 ## 1. 两条能力速览
@@ -9,9 +9,9 @@
 | 能力 | 方向 | 入口 | 谁可以用 | 默认状态 |
 | --- | --- | --- | --- | --- |
 | 语音直供工具 | MOSS → 本机工具 | 设置页「语音直供工具」卡片 | 仅 MOSS 语音前台（经专用 Agent） | 关闭，不下发任何工具 |
-| 入站通知 `moss_announce` | 其它会话的 Agent → MOSS 语音前台 | DSH 全局 Host 工具 `moss_announce` | 仅 owner 白名单内的会话 | 工具随插件注册，每次调用校验白名单 |
+| 入站通知 `concertante_backend_announce` | 其它会话的 Agent → MOSS 语音前台 | DSH 全局 Host 工具 `concertante_backend_announce` | 仅 owner 白名单内的会话 | 工具随插件注册，每次调用校验白名单 |
 
-两条能力互不依赖：不开直供也能用 `moss_announce`；`moss_announce` 本身也在直供的内置排除表里，MOSS 不能通过直供调用它。
+两条能力互不依赖：不开直供也能用 `concertante_backend_announce`；`concertante_backend_announce` 本身也在直供的内置排除表里，MOSS 不能通过直供调用它。
 
 ## 2. 如何启用语音直供工具
 
@@ -33,7 +33,7 @@
   - 当目录里所有条目都是「新出现」或已评审清单为空时，卡片显示首次使用提示：「首次使用：所有工具都标为「新出现」。逐个勾选，或点「我已评审当前工具」后再用一键全选。」
   - 「**我已评审当前工具**」把当前目录全部真实工具名并入已评审清单并立即保存（`settings.set` 只提交 `{ reviewed }`，不影响其它未保存的草稿改动）；普通保存则把已评审清单与手动勾选的工具取并集。未触碰的新工具仍保持「新出现」。
 - 每行可能带提示标签：`疑似写入`、`风险未知`、`建议委派`、`新出现`、`不可用`、`内置排除`、`未生效`、`已改名`（附原名）。提示只是提示（见 §3.7）。总开关打开时，草稿里已勾选但 Host 目录条目 `enabled === false` 的行显示「未生效」，详情取 `unavailableReason` / `builtinExcludedReason`（都没有时显示「未生效」）；超限行会带 Host 的「超过 MOSS 工具上限 128」。
-- 卡片计数为「已勾选 N 个 / 目录共 M 个」；总开关关闭时改为「已勾选 N 个（总开关关闭，未生效）」。当 **N + 6 个语音控制工具 > 128** 时给出超限警告，需要先取消勾选。
+- 卡片计数为「已勾选 N 个 / 目录共 M 个」；总开关关闭时改为「已勾选 N 个（总开关关闭，未生效）」。当 **N + 8 个语音控制工具 > 128** 时给出超限警告，需要先取消勾选。
 - **何时生效**：保存后，在下一次通话开始或重连、重新配置 MOSS 时更新下发给 MOSS 的工具清单；通话中每次实际调用还会按最新设置与可见性实时复核（关掉开关或取消勾选后，旧工具名也会被拒）。
 
 ## 3. 直供的安全模型
@@ -84,7 +84,7 @@
 
 | 类别 | 命中示例 |
 | --- | --- |
-| MOSS 插件自身工具 | `voice_get_credential`、`voice_request_credential`、`voice_report_progress`、`moss_announce` |
+| MOSS 插件自身工具 | `concertante_backend_get_credential`、`concertante_backend_request_credential`、`concertante_backend_report_progress`、`concertante_backend_announce` |
 | 终端 / 命令执行 | `bash`、`pwsh`、`run_code`、`shell`、`exec`、`command`、`terminal_*`、`user_terminal_*`、`shell_*`、`exec_*` |
 | 文件写入 | `write`、`edit`、`apply_patch`、`str_replace_editor`、`document_*` |
 | 子代理 | `subagent`、`send_message`、`wait_agent`、`interrupt_agent`、`list_agents`、`list_subagent_models`、`subagent_*` |
@@ -106,8 +106,8 @@
 
 ### 3.6 名称别名与 128 上限
 
-- MOSS 函数名只接受 `[A-Za-z_][A-Za-z0-9_]{0,63}`，而 DSH 工具名可含连字符等字符。**非法字符改成 `_`**；数字开头前补 `_`；与 6 个控制工具名或保留名 `run_code` 冲突、超过 64 字符、或改写后重名时，**追加 `_` + 短哈希**（真实名 sha256 的前 8 位十六进制；仍冲突则加长哈希）。结果确定、与清单顺序无关。设置页对改名的工具同时显示 MOSS 名与「已改名」/「原名：…」。
-- MOSS 每次会话最多 **128** 个工具；6 个语音控制工具固定占位（`dsh_sessions`、`dsh_session_select`、`dsh_session_create`、`dsh_tasks`、`dsh_pending_receipts`、`dsh_answer_question`），所以直供最多 **122** 个。超出时按你勾选的顺序只保留前 122 个，其余标「超过 MOSS 工具上限 128」不下发（设置页也会提前警告）。总开关打开时，这些已勾选但 Host 条目 `enabled === false` 的超限行会**逐行**显示「未生效」徽标及原因「超过 MOSS 工具上限 128」，并可以逐行取消勾选，不必清空整组。
+- MOSS 函数名只接受 `[A-Za-z_][A-Za-z0-9_]{0,63}`，而 DSH 工具名可含连字符等字符。**非法字符改成 `_`**；数字开头前补 `_`；与 8 个控制工具名或保留名 `run_code` 冲突、超过 64 字符、或改写后重名时，**追加 `_` + 短哈希**（真实名 sha256 的前 8 位十六进制；仍冲突则加长哈希）。结果确定、与清单顺序无关。设置页对改名的工具同时显示 MOSS 名与「已改名」/「原名：…」。
+- MOSS 每次会话最多 **128** 个工具；8 个语音控制工具固定占位（`concertante_voice_sessions`、`concertante_voice_session_select`、`concertante_voice_session_create`、`concertante_voice_tasks`、`concertante_voice_pending_receipts`、`concertante_voice_answer_question`、`concertante_voice_task_cancel`、`concertante_voice_task_update`），所以直供最多 **120** 个。超出时按你勾选的顺序只保留前 120 个，其余标「超过 MOSS 工具上限 128」不下发（设置页也会提前警告）。总开关打开时，这些已勾选但 Host 条目 `enabled === false` 的超限行会**逐行**显示「未生效」徽标及原因「超过 MOSS 工具上限 128」，并可以逐行取消勾选，不必清空整组。
 - 单个工具的参数 schema 序列化后超过 **6000** 字符时本轮跳过（只记调试日志），不让整次下发失败。
 
 ### 3.7 风险 / 重工具 / 新出现提示只是提示，不是闸门
@@ -120,7 +120,7 @@
 
 | 环节 | 统一做什么 |
 | --- | --- |
-| 清单 | 枚举专用 Agent 当前可见的工具 → 按来源归类分组 → 生成 MOSS 别名 → 给出只读 / 写 / 未知与重工具提示 → 套用内置排除、可见性与 122 上限 → 结合你的勾选得到可下发集合 |
+| 清单 | 枚举专用 Agent 当前可见的工具 → 按来源归类分组 → 生成 MOSS 别名 → 给出只读 / 写 / 未知与重工具提示 → 套用内置排除、可见性与 120 上限 → 结合你的勾选得到可下发集合 |
 | 下发 | 每个可下发工具一条标准 function schema：MOSS 别名作函数名、目录描述（最多 300 码点）+「（语音直供：结果会被朗读，请简短转述）」、原 JSON Schema 原样透传。MOSS 的固定提示词同时说明：直供结果会进入上下文并被朗读，只简短转述；复杂、需要审批、可能超过几秒或多步的任务仍派后台会话 |
 | 执行 | 按 MOSS 别名路由 → 参数政策 → 在专用 Agent 作用域内执行 → 只取文本 → 截断 → 脱敏 → 作为 `function_call_output` 回给 MOSS，沿用既有应答回路 |
 | 生命周期 | 专用 Agent 懒创建 / 重建 / 销毁；调用时实时复核设置与可见性；并发、超时、打断、挂断取消；元数据诊断 |
@@ -158,11 +158,11 @@
 - 别名工具在真实 `session.update` 中被 MOSS 接受，并按别名回调 `function_call`。
 - 打断时取消只读调用的真实效果（底层是否响应中止信号、取消文案是否被正确收口）；上游 `response.interrupted` 的 `reason` 取值是否与 `playback_timeout` 分类一致，以及只读 / 写 / 未知启发式分类的误判概率。
 
-## 6. 入站通知 `moss_announce`
+## 6. 入站通知 `concertante_backend_announce`
 
-**用途**：让某个 DSH 会话里的 Agent 请 MOSS 语音前台向用户口播一条短消息（例如定时提醒、任务结果转达）。它**不是**给其它会话发消息，也不是任务派发；MOSS 自己不能用它（它在直供排除表里，也不是 6 个语音控制工具之一）。
+**用途**：让某个 DSH 会话里的 Agent 请 MOSS 语音前台向用户口播一条短消息（例如定时提醒、任务结果转达）。它**不是**给其它会话发消息，也不是任务派发；MOSS 自己不能用它（它在直供排除表里，也不是 8 个语音控制工具之一）。
 
-**注册与授权**：作为全局 Host 工具 `moss_announce` 随插件加载注册、卸载时注销。任何会话都可尝试调用。每次调用先过**就绪闸门**：插件初始化（设置加载 + 脱敏用的密钥/凭据集合解析）未在 **5 秒**内完成 → 报错「MOSS 尚未就绪，请稍后再试」，不授权、不校验、不落盘、不口播，也不消耗限流或去重预算；下次调用会重试（补播扫描同样在未就绪时跳过）。就绪后按调用方会话 id 校验 owner 白名单：不在白名单内（或白名单为空）→ 报错「当前会话不在 MOSS 白名单内，无法让 MOSS 口播」，什么都不做。
+**注册与授权**：作为全局 Host 工具 `concertante_backend_announce` 随插件加载注册、卸载时注销。任何会话都可尝试调用。每次调用先过**就绪闸门**：插件初始化（设置加载 + 脱敏用的密钥/凭据集合解析）未在 **5 秒**内完成 → 报错「MOSS 尚未就绪，请稍后再试」，不授权、不校验、不落盘、不口播，也不消耗限流或去重预算；下次调用会重试（补播扫描同样在未就绪时跳过）。就绪后按调用方会话 id 校验 owner 白名单：不在白名单内（或白名单为空）→ 报错「当前会话不在 MOSS 白名单内，无法让 MOSS 口播」，什么都不做。
 
 ### 6.1 参数
 
@@ -212,22 +212,22 @@
 
 - 诊断日志只含元数据：固定前缀 `dsh-moss-concertante announce audit`，以及结果标签（outcome）、记录 id、会话 id、字符数、状态、尝试次数；**绝不含正文、标题、`dedupeKey`、密钥或原始错误文本**。工具返回值也只有状态与固定提示。
 - 队列文件在磁盘上是**明文 JSON**：正文已完成脱敏并是最终口播文本，最多保留 **24 小时**、最多 **50 条**；它不是加密存储，能读该数据目录的本机用户/进程都能看到内容。
-- 不改动委派 Outbox 与既有存储集合（用独立的队列文件）；`moss_announce` 本身不新增 RPC 端点，也不改网关。
+- 不改动委派 Outbox 与既有存储集合（用独立的队列文件）；`concertante_backend_announce` 本身不新增 RPC 端点，也不改网关。
 
 ## 7. 改动索引
 
 **新增**
 
 - `src/direct-tools/`：`types.ts`（契约与数值常量）、`settings.ts`（设置归一）、`catalog.ts`（目录、别名、提示、上限与可下发判定）、`builtin-policy.ts`（内置排除表）、`agent.ts`（专用 Agent、guard、on-demand MCP 加载）、`invoker.ts`（独立执行器）。
-- `src/announce/`：`ports.ts`、`store.ts`（独立队列文件）、`service.ts`（管线、限流、去重、补播）、`tool.ts`（`moss_announce` 工具定义）。
+- `src/announce/`：`ports.ts`、`store.ts`（独立队列文件）、`service.ts`（管线、限流、去重、补播）、`tool.ts`（`concertante_backend_announce` 工具定义）。
 - `client/direct-tools.ts`（卡片纯逻辑）、`client/__tests__/direct-tools.test.mjs`。
 - `test/direct-tools-catalog.test.mjs`、`test/direct-tools-executor.test.mjs`、`test/announce.test.mjs`。
 - 本文 `docs/direct-tools.md`。
 
 **修改（本轮相关）**
 
-- `src/manager.ts`：直供接线（准备 / 下发 / 路由 / 打断取消 / 销毁）、`moss_announce` 服务与端口、补播、提示词里的「语音直供」规则。
-- `src/index.ts`：注入 `directTools.catalog` provider；注册 / 注销 `moss_announce`。
+- `src/manager.ts`：直供接线（准备 / 下发 / 路由 / 打断取消 / 销毁）、`concertante_backend_announce` 服务与端口、补播、提示词里的「语音直供」规则。
+- `src/index.ts`：注入 `directTools.catalog` provider；注册 / 注销 `concertante_backend_announce`。
 - `src/rpc.ts`：新增只读 RPC `directTools.catalog`（owner only，供设置页读取工具目录）。
 - `src/store.ts`：`settings.directTools` 的默认值、校验与持久化。
 - `src/types.ts`：`directTools` 设置、`directTools.catalog` 端点类型、默认设置。

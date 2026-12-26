@@ -603,12 +603,12 @@ try {
         const agent = dsh.agent(sessionId);
         let progressToolVisible = false;
         try {
-          await waitUntil(() => dsh.tools.isVisible(agent, 'voice_report_progress'), { timeoutMs: 1500, intervalMs: 10 });
+          await waitUntil(() => dsh.tools.isVisible(agent, 'concertante_backend_report_progress'), { timeoutMs: 1500, intervalMs: 10 });
           progressToolVisible = true;
         } catch { progressToolVisible = false; }
         if (progressToolVisible) {
-          const pr = await dsh.tools.invoke(agent, 'voice_report_progress', { text: PROGRESS_TEXT });
-          dshScript.push({ ms: ms(), kind: 'voice_report_progress', ok: pr?.ok === true, valuePreview: previewString(JSON.stringify(pr?.value ?? pr?.error ?? null), 200) });
+          const pr = await dsh.tools.invoke(agent, 'concertante_backend_report_progress', { text: PROGRESS_TEXT });
+          dshScript.push({ ms: ms(), kind: 'concertante_backend_report_progress', ok: pr?.ok === true, valuePreview: previewString(JSON.stringify(pr?.value ?? pr?.error ?? null), 200) });
         }
         await delay(120);
         dsh.assistantMessage(sessionId, { turn, text: ASSISTANT_TEXT });
@@ -665,19 +665,19 @@ try {
       settings: { allowedSessionIds: manager.getAllowedSessionIds(), target: manager.getCurrentTarget(), targetInfo: manager.getTargetInfo(), profile: { ...manager.settings.profile } },
       timelineReceipts: manager.settings.timelineReceipts,
       credentialToolsRegistered: registered.includes(VOICE_GET_CREDENTIAL_TOOL_NAME) && registered.includes(VOICE_REQUEST_CREDENTIAL_TOOL_NAME),
-      progressToolRegistered: registered.includes('voice_report_progress'),
+      progressToolRegistered: registered.includes('concertante_backend_report_progress'),
     };
     ensure(info.instanceofChecks.managerIsGlobalVoiceManager, 'manager must be a GlobalVoiceManager');
     ensure(info.instanceofChecks.executorIsTaskExecutor, 'executor must be the real dist TaskExecutor');
     ensure(info.instanceofChecks.delegationIsDelegationStateManager, 'delegation must be the real dist DelegationStateManager');
     ensure(info.instanceofChecks.storeIsJsonStore, 'store must be the real dist JsonStore');
     ensure(registered.includes(VOICE_GET_CREDENTIAL_TOOL_NAME) && registered.includes(VOICE_REQUEST_CREDENTIAL_TOOL_NAME), 'credential tools must be registered on ctx.tools');
-    ensure(registered.includes('voice_report_progress'), 'voice_report_progress must be registered by the executor');
+    ensure(registered.includes('concertante_backend_report_progress'), 'concertante_backend_report_progress must be registered by the executor');
     ensure(FOREGROUND_TOOLS.length === 6, 'expected 6 foreground tools');
     ensure(manager.getCurrentTarget() === 's1', 'target session s1 must be selected');
     check('init.real-dist-classes', info.instanceofChecks.executorIsTaskExecutor && info.instanceofChecks.delegationIsDelegationStateManager && info.instanceofChecks.storeIsJsonStore, 'GlobalVoiceManager/TaskExecutor/DelegationStateManager/JsonStore');
     check('init.foreground-tools-6', FOREGROUND_TOOLS.length === 6, FOREGROUND_TOOLS.map((t) => t.name).join(','));
-    check('init.credential-tools-registered', info.credentialToolsRegistered, 'voice_get_credential + voice_request_credential on ctx.tools');
+    check('init.credential-tools-registered', info.credentialToolsRegistered, 'concertante_backend_get_credential + concertante_backend_request_credential on ctx.tools');
     check('init.target-selected', manager.getCurrentTarget() === 's1', JSON.stringify(info.settings.targetInfo));
     return info;
   });
@@ -741,7 +741,7 @@ try {
   });
 
   /* --------------------------- P11-2 delegation -------------------------- */
-  await step('P11-2', '注入 session.delegation.created(objective="列出会话") → 真实 TaskExecutor 跑 fake 目标会话 → voice_report_progress → final append → 观察真实 MOSS ack', async () => {
+  await step('P11-2', '注入 session.delegation.created(objective="列出会话") → 真实 TaskExecutor 跑 fake 目标会话 → concertante_backend_report_progress → final append → 观察真实 MOSS ack', async () => {
     ensure(state.conn && state.conn.state !== 'closed', 'connection must be alive');
     injectServerFrame('delegation-created(dlg1)', makeDelegationFrame(D1, OBJECTIVE_1, `evt_p11_dlg1_${randomUUID().slice(0, 8)}`));
     const task = await waitForTask(D1, 15000);
@@ -765,7 +765,7 @@ try {
     check('delegation.created-emitted', events.some((e) => e.kind === 'delegation-created' && e.delegationId === D1), `delegationId=${D1}`);
     check('delegation.executor.completed', task.status === 'completed', `task.status=${task.status}`);
     check('delegation.result-from-fake-target', typeof task.result === 'string' && task.result.includes('p11-fake-result'), previewString(String(task.result ?? ''), 120));
-    check('delegation.voice_report_progress-recorded', Array.isArray(task.progress) && task.progress.some((p) => String(p.text).includes(PROGRESS_TEXT)), `progress entries=${task.progress?.length ?? 0}`);
+    check('delegation.concertante_backend_report_progress-recorded', Array.isArray(task.progress) && task.progress.some((p) => String(p.text).includes(PROGRESS_TEXT)), `progress entries=${task.progress?.length ?? 0}`);
     check('delegation.append.progress-sent', Boolean(progressAppend), progressAppend ? `action=${progressAppend.action} ms=${progressAppend.ms}` : 'no progress append outbound');
     check('delegation.append.final-sent', Boolean(finalAppend), finalAppend ? `action=${finalAppend.action} ms=${finalAppend.ms}` : 'no final append outbound');
     const ackedAll = appends.length > 0 && appends.every((a) => a.outcome === 'acked');
@@ -775,12 +775,12 @@ try {
   });
 
   /* --------------------------- P11-3 foreground tool --------------------- */
-  await step('P11-3', '前台工具往返：注入 response.function_call_arguments.done(dsh_sessions) → 真实 handler 执行 → conversation.item.create(function_call_output) → 等真实 MOSS 回显 → response.create', async () => {
+  await step('P11-3', '前台工具往返：注入 response.function_call_arguments.done(concertante_voice_sessions) → 真实 handler 执行 → conversation.item.create(function_call_output) → 等真实 MOSS 回显 → response.create', async () => {
     const callId = `call_p11_list_${randomUUID().slice(0, 8)}`;
     const injectedAt = ms();
-    injectServerFrame('function_call(dsh_sessions)', {
+    injectServerFrame('function_call(concertante_voice_sessions)', {
       action: 'response.function_call_arguments.done',
-      data: { call_id: callId, name: 'dsh_sessions', arguments: '{}', output_index: 0, response_id: 'run-p11-synthetic', item_id: `item_${callId}` },
+      data: { call_id: callId, name: 'concertante_voice_sessions', arguments: '{}', output_index: 0, response_id: 'run-p11-synthetic', item_id: `item_${callId}` },
     });
     const itemCreateSeen = await waitFor(() => outbound.some((o) => o.action === 'conversation.item.create' && o.item?.call_id === callId), 6000);
     const echoSeen = await waitFor(() => frames.some((f) => f.action === 'conversation.item.created' && f.data?.item?.call_id === callId), 4000);
@@ -802,12 +802,12 @@ try {
       errorFramesAfterInjection: frames.filter((f) => f.ms > injectedAt && f.action === 'error'),
     };
     out.evidence.tool = details;
-    check('tool.dsh_sessions.executed', Boolean(submission) && /"sessionId"\s*:\s*"s1"/.test(output), submission ? `outputChars=${submission.outputChars}` : 'no submitToolResult call');
+    check('tool.concertante_voice_sessions.executed', Boolean(submission) && /"sessionId"\s*:\s*"s1"/.test(output), submission ? `outputChars=${submission.outputChars}` : 'no submitToolResult call');
     check('tool.output-whitelisted-only', /"sessionId"\s*:\s*"s1"/.test(output) && !/"sessionId"\s*:\s*"s2"/.test(output), 's1 present, s2 absent');
     check('tool.function_call_output-sent', Boolean(itemCreate) && itemCreate.item?.type === 'function_call_output', itemCreate ? `sentMs=${itemCreate.ms}` : 'missing');
     check('tool.conversation.item.created-echo', echoSeen && Boolean(echoFrame), echoFrame ? `echoMs=${echoFrame.ms} item.type=${echoFrame.data?.item?.type}` : 'real MOSS did not echo conversation.item.created for this call_id within 4000ms');
     check('tool.response.create-sent', responseCreateSeen && Boolean(responseCreate), responseCreate ? `sentMs=${responseCreate.ms} call_ids=${JSON.stringify(responseCreate.response?.call_ids)}` : 'submitToolResult did not reach response.create');
-    ensure(itemCreateSeen, 'dsh_sessions output was not submitted to MOSS (conversation.item.create missing)');
+    ensure(itemCreateSeen, 'concertante_voice_sessions output was not submitted to MOSS (conversation.item.create missing)');
     ensure(echoSeen, 'real MOSS did not echo conversation.item.created(function_call_output) for the injected call_id');
     ensure(responseCreateSeen, 'response.create was not sent after the echo');
     return details;
@@ -951,11 +951,11 @@ try {
   });
 
   /* --------------------------- P11-6 credentials ------------------------- */
-  await step('P11-6', '凭据工具：voice_get_credential 开关关→统一拒绝；voice_request_credential→固定 waiting；toggle 开→返回 fake 明文；MOSS key 永不可读', async () => {
+  await step('P11-6', '凭据工具：concertante_backend_get_credential 开关关→统一拒绝；concertante_backend_request_credential→固定 waiting；toggle 开→返回 fake 明文；MOSS key 永不可读', async () => {
     const getTool = dsh.tools.definitions.get(VOICE_GET_CREDENTIAL_TOOL_NAME);
     const requestTool = dsh.tools.definitions.get(VOICE_REQUEST_CREDENTIAL_TOOL_NAME);
-    ensure(getTool && typeof getTool.execute === 'function', 'voice_get_credential tool definition missing');
-    ensure(requestTool && typeof requestTool.execute === 'function', 'voice_request_credential tool definition missing');
+    ensure(getTool && typeof getTool.execute === 'function', 'concertante_backend_get_credential tool definition missing');
+    ensure(requestTool && typeof requestTool.execute === 'function', 'concertante_backend_request_credential tool definition missing');
     const execFor = (callId) => ({ agent: dsh.agent('s1'), callId, rootCallId: callId });
     await manager.setCredential(FAKE_CRED_REF, FAKE_CRED_VALUE, false);
     // (1) switch OFF -> uniform refusal

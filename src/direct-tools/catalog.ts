@@ -469,7 +469,7 @@ export function buildDirectToolCatalog(
     return entry;
   });
 
-  // MOSS ceiling: six control tools are always present, so at most 122 direct
+  // MOSS ceiling: eight control tools are always present, so at most 120 direct
   // tools may be enabled. Priority follows the user's allowlist order.
   const maxEnabledDirect = MOSS_LIMITS.toolsMax - MOSS_CONTROL_TOOL_NAMES.length;
   const enabledInOrder = entries
@@ -526,7 +526,7 @@ export function isDirectToolSendable(entry: DirectToolCatalogEntry): boolean {
   return entry.enabled === true && entry.available === true && entry.builtinExcluded !== true;
 }
 
-/** The exact entries an executor may expose to MOSS (never exceeds 122). */
+/** The exact entries an executor may expose to MOSS (never exceeds 120). */
 export function selectEnabledDirectTools(catalog: DirectToolCatalog): DirectToolCatalogEntry[] {
   return catalog.entries.filter((entry) => isDirectToolSendable(entry));
 }

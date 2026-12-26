@@ -211,7 +211,7 @@ test('A1 tool shapes: DSH ToolDefinition-compatible (name/description/parameters
 /* voice_get_credential                                                       */
 /* -------------------------------------------------------------------------- */
 
-test('A1 voice_get_credential refuses with ONE uniform text when the opt-in switch is off, ref unknown/unconfigured/invalid, or resolver fails — never leaks value or existence', async () => {
+test('A1 concertante_backend_get_credential refuses with ONE uniform text when the opt-in switch is off, ref unknown/unconfigured/invalid, or resolver fails — never leaks value or existence', async () => {
   const agent = { id: 'agent:s1', sessionId: 's1', session: { id: 's1', sessionId: 's1' } };
   const exec = execFor(agent, 'call-deny-1');
 
@@ -312,7 +312,7 @@ test('A1 voice_get_credential refuses with ONE uniform text when the opt-in swit
   }
 });
 
-test('A1 voice_get_credential returns {value} only when allowBackendModelRead===true and a value is stored; toggling applies live; audit has ref+caller+time but never the value', async () => {
+test('A1 concertante_backend_get_credential returns {value} only when allowBackendModelRead===true and a value is stored; toggling applies live; audit has ref+caller+time but never the value', async () => {
   const settings = { credentials: { [REF]: { allowBackendModelRead: true } } };
   const h = makeDirect({ settings });
   // Real rc.4 Agent shape: Agent.id IS the session id; session.id is the Session.
@@ -334,7 +334,7 @@ test('A1 voice_get_credential returns {value} only when allowBackendModelRead===
   assert.equal(info[0].meta.outcome, 'allowed');
   assert.equal(info[0].meta.at, h.now());
   assert.deepEqual(info[0].meta.caller, { agentId: 'sess-42', sessionId: 'sess-42', callId: 'call-allow-1', rootCallId: 'call-allow-1' });
-  assert.match(info[0].message, /tool=voice_get_credential/);
+  assert.match(info[0].message, /tool=concertante_backend_get_credential/);
   assert.match(info[0].message, /ref=GITHUB_TOKEN/);
   assert.match(info[0].message, /agent=sess-42/);
   assert.match(info[0].message, /session=sess-42/);
@@ -372,7 +372,7 @@ test('A1 voice_get_credential returns {value} only when allowBackendModelRead===
 /* voice_request_credential                                                   */
 /* -------------------------------------------------------------------------- */
 
-test('A1 voice_request_credential returns the fixed waiting shape, pushes a scrubbed reminder+caller and audits ref+reason+caller without any value', async () => {
+test('A1 concertante_backend_request_credential returns the fixed waiting shape, pushes a scrubbed reminder+caller and audits ref+reason+caller without any value', async () => {
   const agent = { id: 'agent:s1', sessionId: 's1', session: { id: 's1', sessionId: 's1' } };
   const scrub = (text) => text.split(SECRET).join('<redacted>');
   const h = makeDirect({
@@ -407,7 +407,7 @@ test('A1 voice_request_credential returns the fixed waiting shape, pushes a scru
   assert.equal(info[0].meta.reason, '登录 GitHub 需要密码 <redacted>');
   assert.equal(info[0].meta.at, h.now());
   assert.deepEqual(info[0].meta.caller, { agentId: 'agent:s1', sessionId: 's1', callId: 'call-req-1', rootCallId: 'call-req-1' });
-  assert.match(info[0].message, /tool=voice_request_credential/);
+  assert.match(info[0].message, /tool=concertante_backend_request_credential/);
   assert.match(info[0].message, /ref=GITHUB_TOKEN/);
   assert.match(info[0].message, /reason=登录 GitHub 需要密码 <redacted>/);
   assert.equal(JSON.stringify(h.audit.logs).includes(SECRET), false);

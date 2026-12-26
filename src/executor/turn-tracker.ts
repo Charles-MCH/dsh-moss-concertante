@@ -182,6 +182,15 @@ export function extractAssistantTextData(eventData: unknown): string {
 }
 
 /**
+ * Dedicated source kind for a mid-turn user supplement delivered by the
+ * foreground `dsh_task_update` tool. A `user/message` carrying this kind
+ * belongs to the task whose turn is already open, so it is neither foreign
+ * input nor a second claim. It is also declared in the DSH `MessageSourceMap`
+ * extension vocabulary at runtime (unknown kinds simply fall through).
+ */
+export const VOICE_UPDATE_SOURCE_KIND = 'concertante-voice-update';
+
+/**
  * Allowlist of harness-injected context sources (DSH `MessageSourceMap`
  * producers declared by the rc.4 plugins). These are not human/agent input
  * and therefore do not contaminate turn ownership.
@@ -222,6 +231,10 @@ export const INTERNAL_CONTEXT_SOURCE_KINDS: ReadonlySet<string> = new Set([
   'user-approval',
   'working-directory',
   'goal',
+  // Voice foreground task supplement (dsh_task_update) — own-task input, not foreign.
+  VOICE_UPDATE_SOURCE_KIND,
+  // Pre-rename source kind kept for historical sessions that already carry it.
+  'moss-voice-update',
 ]);
 
 /**

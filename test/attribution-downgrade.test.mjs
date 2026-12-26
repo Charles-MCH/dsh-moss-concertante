@@ -109,7 +109,7 @@ function finalFrameFor(sent, delegationId) {
   );
 }
 
-test('E2E soft downgrade: completed foreign relay turn delivers warning + original final text to the final commentary and outbox; task/dsh_tasks/store keep raw result + warning', async () => {
+test('E2E soft downgrade: completed foreign relay turn delivers warning + original final text to the final commentary and outbox; task/concertante_voice_tasks/store keep raw result + warning', async () => {
   const h = createChainHarness();
   try {
     h.dsh.onPrompt(({ sessionId, requestId }) => {

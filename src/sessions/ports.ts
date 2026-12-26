@@ -215,6 +215,35 @@ export interface ReceiptsPort {
   markSummaryDelivered(delegationId: string, deliveredAt?: number): unknown;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Task control port (dsh_task_cancel / dsh_task_update)                       */
+/* -------------------------------------------------------------------------- */
+
+/** Local result classification of a cancellation request. */
+export type TaskControlCancelOutcome = 'cancelled-active' | 'cancelled-queued' | 'terminal' | 'ambiguous' | 'not-found';
+
+/** Result classification of a supplement delivery request. */
+export type TaskControlUpdateOutcome =
+  | 'steered'
+  | 'no-open-turn'
+  | 'queued-amended'
+  | 'terminal'
+  | 'ambiguous'
+  | 'not-found';
+
+/**
+ * Host-side task control actions behind the two foreground control tools.
+ * The tools themselves own lookup/whitelist/terminal/ambiguous wording; this
+ * port only performs the action and classifies what happened locally.
+ */
+export interface TaskControlPort {
+  cancel(taskId: string, reason: string | undefined, signal?: AbortSignal): Promise<TaskControlCancelOutcome>;
+  /** 'steered' | 'no-open-turn' | 'queued-amended' | 'terminal' | 'ambiguous' | 'not-found' */
+  update(taskId: string, message: string, signal?: AbortSignal): Promise<TaskControlUpdateOutcome>;
+  /** Poll until the task reaches a terminal status; false on timeout. */
+  waitForTerminal?(taskId: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
+}
+
 /** Mirrors DSH `AskUserQuestionItem` (original payload, never a MOSS paraphrase). */
 export interface AskUserQuestionOption {
   readonly label: string;
@@ -288,6 +317,8 @@ export interface SessionToolContext {
   readonly tasks?: TasksPort;
   readonly summaries?: ReceiptsPort;
   readonly questions?: QuestionResolutionPort;
+  /** Immediate local task cancellation / in-flight supplement delivery. */
+  readonly taskControl?: TaskControlPort;
   /** Per-call cancellation; forwarded to DSH controller calls. */
   readonly signal?: AbortSignal;
   /** Injectable clock for deterministic tests; epoch ms. */

@@ -452,9 +452,22 @@ export function createMockDsh(options = {}) {
   const initiatorCalls = [];
   const presetResolveCalls = [];
   const presetMountCalls = [];
+  /** Every `agent.steer(message)` call: { sessionId, agent, message }. */
+  const steerCalls = [];
   function makeAgent(sessionId) {
     const agent = { id: `agent:${sessionId}`, sessionId, kind: 'mock-agent', status: 'idle' };
     agent.session = { id: sessionId, sessionId, agent };
+    /**
+     * DSH `Agent.steer(message)` → next-step inbox, claimed at the next step
+     * boundary of the current turn (`preStep` → `user/message`). The mock
+     * records the call and queues the message on the session; tests simulate
+     * the step boundary with `claimSteer(sessionId)`.
+     */
+    agent.steer = (message) => {
+      steerCalls.push({ sessionId, agent, message });
+      const record = records.get(sessionId);
+      if (record) record.nextStepInbox.push(message);
+    };
     return agent;
   }
   function boundaryOf(sessionId) {
@@ -637,6 +650,8 @@ export function createMockDsh(options = {}) {
       turnCounter: init.lastTurn ?? 0,
       openTurn: undefined,
       frozenSummary: null,
+      /** Messages inserted into DSH's next-step inbox via `agent.steer()`. */
+      nextStepInbox: [],
     };
     records.set(sessionId, record);
     boundaryOf(sessionId).lastTurn = init.lastTurn ?? 0;
@@ -1220,6 +1235,26 @@ export function createMockDsh(options = {}) {
     return event;
   }
 
+  /**
+   * Simulate DSH's next `preStep` boundary claiming the next-step inbox:
+   * every steered message becomes a `user/message` event of the open turn
+   * (with its own `source`/`content`, exactly like `agent.ts` step()).
+   * Returns the number of messages claimed (0 when no turn is open).
+   */
+  function claimSteer(sessionId) {
+    const record = getRecord(sessionId);
+    if (record.openTurn === undefined || record.nextStepInbox.length === 0) return 0;
+    const batch = record.nextStepInbox.splice(0, record.nextStepInbox.length);
+    const turn = record.openTurn;
+    for (const message of batch) {
+      // Real DSH `inbox.claim()` emits `agent/inbox/claimed` for EVERY claimed
+      // message (the task's own prompt and any steer) before `user/message`.
+      if (record.agent) fireClaim({ agent: record.agent, message, turn });
+      emit(sessionId, 'user/message', message);
+    }
+    return batch.length;
+  }
+
   /** Whole synchronous turn: turn/start(+claim) → user/message → assistant/message → turn/end. */
   function completeTurn(sessionId, opts = {}) {
     const turn = startTurn(sessionId, {
@@ -1271,6 +1306,11 @@ export function createMockDsh(options = {}) {
     presetResolveCalls,
     presetMountCalls,
     agentEmitLog: agentsEmit,
+    steerCalls,
+    claimSteer,
+    steerInbox(sessionId) {
+      return [...getRecord(sessionId).nextStepInbox];
+    },
     get sessionEventHookCount() {
       return sessionEventListeners.size;
     },

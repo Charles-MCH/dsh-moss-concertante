@@ -38,10 +38,10 @@ import type {
   ToolGuardResult,
   TurnBoundary,
 } from './ports.js';
-import { TurnTracker, boundOutcome, classifyTurn } from './turn-tracker.js';
+import { TurnTracker, VOICE_UPDATE_SOURCE_KIND, boundOutcome, classifyTurn } from './turn-tracker.js';
 import type { AttributionFacts } from './turn-tracker.js';
 
-export const VOICE_PROGRESS_TOOL_NAME = 'voice_report_progress';
+export const VOICE_PROGRESS_TOOL_NAME = 'concertante_backend_report_progress';
 
 /** Bounded attempts for queue removal / cancel() when the controller rejects transiently. */
 const CANCEL_RETRY_ATTEMPTS = 3;
@@ -198,8 +198,39 @@ interface ActiveRun {
   turn?: number;
   state: 'submitting' | 'active' | 'cancelling' | 'finishing';
   readonly reportProgress: ProgressReporter;
+  /** Attribution fold for this task; proves whether our own turn is still open. */
+  tracker?: TurnTracker;
   lastProgressText?: string;
   progressCalls: number;
+}
+
+/** Prefix of a mid-turn voice supplement delivered through `dsh_task_update`. */
+export const VOICE_UPDATE_PREFIX = '【用户补充】';
+
+/**
+ * Build the DSH `UserMessage` for a mid-turn supplement.
+ *
+ * Mirrors `createUserMessage({content, source})` from the DSH llm package: at
+ * runtime it only assigns a fresh id + `role:'user'` and freezes the plain
+ * object; it does NOT validate `source.kind`. The durable session validator
+ * only requires `source.kind` to be a non-empty string, and `MessageSourceMap`
+ * is explicitly merge-extensible ("consumers fall through unknown kinds").
+ * The dedicated source kind carries NO rpcId: reusing the task's rpcId would
+ * be recorded as a second claim (`isConflicted` -> ambiguous), and a foreign
+ * `{kind:'user', rpcId:<new>}` would be classified as foreign input.
+ */
+export function createVoiceUpdateMessage(text: string): {
+  readonly id: string;
+  readonly role: 'user';
+  readonly content: readonly { readonly type: 'text'; readonly text: string }[];
+  readonly source: { readonly kind: typeof VOICE_UPDATE_SOURCE_KIND };
+} {
+  return {
+    id: nodeRandomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: `${VOICE_UPDATE_PREFIX}${text}` }],
+    source: { kind: VOICE_UPDATE_SOURCE_KIND },
+  };
 }
 
 type ProgressAuth = { readonly ok: true; readonly run: ActiveRun } | { readonly ok: false; readonly reason: string };
@@ -270,6 +301,56 @@ export class TaskExecutor implements ExecutorPort {
   /** True while `sessionId` is gated (cancelling, waiting for the turn to actually end). */
   isTargetCancelling(sessionId: string): boolean {
     return this.cancelGates.has(sessionId);
+  }
+
+  /**
+   * Foreground `dsh_task_update`: deliver a user supplement into THIS task's
+   * still-open turn. The message is inserted with `agent.steer()` (DSH
+   * next-step inbox), so it is claimed at the next step boundary of the same
+   * turn — never queued as a followup for a later turn.
+   *
+   * Allowed ONLY while the run is active and the tracker proves the task's own
+   * turn is still open (claimed and not `turn/end`). Otherwise returns
+   * `'no-open-turn'`: steering an idle Agent would open a brand-new turn with
+   * no TaskRecord tracking it. The supplement uses the dedicated
+   * `moss-voice-update` source kind (no rpcId), which the TurnTracker treats
+   * as own-task context — neither foreign input nor a second claim.
+   */
+  steerTaskUpdate(requestId: string, text: string): 'steered' | 'no-open-turn' {
+    if (this.disposed) return 'no-open-turn';
+    if (typeof requestId !== 'string' || requestId.length === 0) return 'no-open-turn';
+    if (typeof text !== 'string' || text.trim().length === 0) return 'no-open-turn';
+    const run = this.active.get(requestId);
+    if (!run) return 'no-open-turn';
+    if (run.state !== 'active' && run.state !== 'submitting') return 'no-open-turn';
+    const tracker = run.tracker;
+    if (!tracker) return 'no-open-turn';
+    const turn = tracker.claimedTurn;
+    if (turn === undefined) return 'no-open-turn';
+    const turnState = tracker.turns.get(turn);
+    if (!turnState || turnState.claimed !== true || turnState.ended === true || tracker.isEnded(turn)) {
+      return 'no-open-turn';
+    }
+    const agents = this.deps.agents;
+    if (!agents) return 'no-open-turn';
+    let live: AgentHandle | undefined;
+    try {
+      live = agents.get(run.sessionId);
+    } catch {
+      live = undefined;
+    }
+    if (live === undefined || live === null) return 'no-open-turn';
+    // Only the Agent that claimed this task may receive the steer.
+    if (run.agent !== undefined && run.agent !== live) return 'no-open-turn';
+    const steer = (live as { steer?: unknown }).steer;
+    if (typeof steer !== 'function') return 'no-open-turn';
+    const message = createVoiceUpdateMessage(text.trim());
+    try {
+      (steer as (msg: unknown) => void).call(live, message);
+    } catch {
+      return 'no-open-turn';
+    }
+    return 'steered';
   }
 
   /**
@@ -371,7 +452,7 @@ export class TaskExecutor implements ExecutorPort {
   private guardProgress(exec: Readonly<ToolExec>): ToolGuardResult {
     if (!exec || exec.name !== VOICE_PROGRESS_TOOL_NAME) return undefined;
     const auth = this.authorizeProgress(exec);
-    return auth.ok ? undefined : `voice_report_progress 被拒绝：${auth.reason}`;
+    return auth.ok ? undefined : `concertante_backend_report_progress 被拒绝：${auth.reason}`;
   }
 
   private authorizeProgress(exec: Readonly<Pick<ToolExec, 'agent'>>): ProgressAuth {
@@ -421,7 +502,7 @@ export class TaskExecutor implements ExecutorPort {
 
   private async executeProgress(args: unknown, exec: ToolExec): Promise<{ readonly accepted: boolean; readonly reason?: string }> {
     const auth = this.authorizeProgress(exec);
-    if (!auth.ok) throw new Error(`voice_report_progress 被拒绝：${auth.reason}`);
+    if (!auth.ok) throw new Error(`concertante_backend_report_progress 被拒绝：${auth.reason}`);
     const rawArgs = args !== null && typeof args === 'object' ? (args as { text?: unknown }) : undefined;
     const rawText = rawArgs?.text !== undefined
       ? rawArgs.text
@@ -429,7 +510,7 @@ export class TaskExecutor implements ExecutorPort {
         ? (exec.arguments as { text?: unknown }).text
         : undefined;
     if (typeof rawText !== 'string' || rawText.trim().length === 0) {
-      throw new Error('voice_report_progress.text 必须是非空字符串');
+      throw new Error('concertante_backend_report_progress.text 必须是非空字符串');
     }
     const run = auth.run;
     const body = clampProgressBody(rawText.trim());
@@ -606,6 +687,7 @@ export class TaskExecutor implements ExecutorPort {
       targetTitle,
       state: 'submitting',
       reportProgress,
+      tracker,
       progressCalls: 0,
     };
     this.active.set(requestId, activeRun);

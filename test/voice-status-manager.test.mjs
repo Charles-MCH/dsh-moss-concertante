@@ -397,7 +397,7 @@ test('manager voice activity: response.done with a function_call is NOT a termin
   const mark = s.events.length;
   s.emit('response.done', {
     status: 'completed',
-    response: { id: 'r-tool', status: 'completed', output: [{ type: 'function_call', call_id: 'call_1', name: 'dsh_tasks' }] },
+    response: { id: 'r-tool', status: 'completed', output: [{ type: 'function_call', call_id: 'call_1', name: 'concertante_voice_tasks' }] },
   });
   assert.equal(s.events.slice(mark).some((event) => event.delta.event === 'run.end'), false, 'function_call tool round is not a terminal');
   assert.equal(s.manager.getVoiceActivitySnapshot().phase, 'thinking');

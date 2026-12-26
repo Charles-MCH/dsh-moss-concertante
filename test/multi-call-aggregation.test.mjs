@@ -366,11 +366,11 @@ test('M1 full chain: two foreground calls in ONE response are both executed and 
 
     /* ---- two calls in the SAME response ---- */
     const responseId = 'run-multi-e2e';
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_e2e_a', responseId, 0, 'dsh_tasks', '{}'));
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_e2e_b', responseId, 1, 'dsh_tasks', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_e2e_a', responseId, 0, 'concertante_voice_tasks', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_e2e_b', responseId, 1, 'concertante_voice_tasks', '{}'));
     mock.injectFrame('response.done', responseDone(responseId, [
-      { callId: 'call_e2e_a', name: 'dsh_tasks' },
-      { callId: 'call_e2e_b', name: 'dsh_tasks' },
+      { callId: 'call_e2e_a', name: 'concertante_voice_tasks' },
+      { callId: 'call_e2e_b', name: 'concertante_voice_tasks' },
     ]));
 
     await waitUntil(
@@ -413,7 +413,7 @@ test('M1 full chain: two foreground calls in ONE response are both executed and 
     assert.equal(moss.foregroundToolCalls.length, 2);
     assert.deepEqual(moss.foregroundToolCalls.map((entry) => entry.callId).sort(), ['call_e2e_a', 'call_e2e_b']);
     for (const entry of moss.foregroundToolCalls) {
-      assert.equal(entry.name, 'dsh_tasks');
+      assert.equal(entry.name, 'concertante_voice_tasks');
       assert.equal(entry.responseId, responseId);
       assert.equal(entry.ok, true);
       assert.equal(entry.submitted, true);
@@ -425,8 +425,8 @@ test('M1 full chain: two foreground calls in ONE response are both executed and 
     assert.equal(JSON.stringify(moss).includes('本地任务表为空'), false, 'tool output text never appears in diagnostics');
 
     /* ---- single call WITH response.done: one output, one continuation ---- */
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_single_done', 'run-single-done', 0, 'dsh_tasks', '{}'));
-    mock.injectFrame('response.done', responseDone('run-single-done', [{ callId: 'call_single_done', name: 'dsh_tasks' }]));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_single_done', 'run-single-done', 0, 'concertante_voice_tasks', '{}'));
+    mock.injectFrame('response.done', responseDone('run-single-done', [{ callId: 'call_single_done', name: 'concertante_voice_tasks' }]));
     await waitUntil(
       () => responseCreates().some((entry) => entry.frame.response?.call_ids?.includes('call_single_done')),
       { timeoutMs: 4000, intervalMs: 5, label: 'single-call (response.done) continuation' },
@@ -437,7 +437,7 @@ test('M1 full chain: two foreground calls in ONE response are both executed and 
     assert.equal(itemCreates().filter((entry) => entry.frame.item?.call_id === 'call_single_done').length, 1);
 
     /* ---- single call WITHOUT response.done: join grace then one continuation ---- */
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_single_nodone', 'run-single-nodone', 0, 'dsh_tasks', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_single_nodone', 'run-single-nodone', 0, 'concertante_voice_tasks', '{}'));
     await waitUntil(
       () => responseCreates().some((entry) => entry.frame.response?.call_ids?.includes('call_single_nodone')),
       { timeoutMs: 4000, intervalMs: 5, label: 'single-call (no response.done) continuation' },
@@ -452,8 +452,8 @@ test('M1 full chain: two foreground calls in ONE response are both executed and 
     // round, shared one responseId. Same responseId must NOT count as
     // multi-call; only calls aggregated into ONE round do.
     const reusedRun = 'run-reused-across-turns';
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_reuse_t1', reusedRun, 0, 'dsh_tasks', '{}'));
-    mock.injectFrame('response.done', responseDone(reusedRun, [{ callId: 'call_reuse_t1', name: 'dsh_tasks' }]));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_reuse_t1', reusedRun, 0, 'concertante_voice_tasks', '{}'));
+    mock.injectFrame('response.done', responseDone(reusedRun, [{ callId: 'call_reuse_t1', name: 'concertante_voice_tasks' }]));
     await waitUntil(
       () => responseCreates().some((entry) => entry.frame.response?.call_ids?.includes('call_reuse_t1')),
       { timeoutMs: 4000, intervalMs: 5, label: 'turn-1 single-call continuation' },
@@ -461,8 +461,8 @@ test('M1 full chain: two foreground calls in ONE response are both executed and 
     // The continuation starts a NEW model response with the SAME run id.
     mock.injectFrame('response.created', { kind: 'speech', run_id: reusedRun, turn_id: 'reuse-turn-1' });
     await delay(20);
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_reuse_t2', reusedRun, 0, 'dsh_tasks', '{}'));
-    mock.injectFrame('response.done', responseDone(reusedRun, [{ callId: 'call_reuse_t2', name: 'dsh_tasks' }]));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_reuse_t2', reusedRun, 0, 'concertante_voice_tasks', '{}'));
+    mock.injectFrame('response.done', responseDone(reusedRun, [{ callId: 'call_reuse_t2', name: 'concertante_voice_tasks' }]));
     await waitUntil(
       () => responseCreates().some((entry) => entry.frame.response?.call_ids?.includes('call_reuse_t2')),
       { timeoutMs: 4000, intervalMs: 5, label: 'turn-2 single-call continuation' },
@@ -481,11 +481,11 @@ test('M1 full chain: two foreground calls in ONE response are both executed and 
 
     // A later turn of the SAME run id that really carries two calls is still
     // counted once (the response.created boundary starts a fresh round).
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_reuse_t3a', reusedRun, 0, 'dsh_tasks', '{}'));
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_reuse_t3b', reusedRun, 1, 'dsh_tasks', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_reuse_t3a', reusedRun, 0, 'concertante_voice_tasks', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_reuse_t3b', reusedRun, 1, 'concertante_voice_tasks', '{}'));
     mock.injectFrame('response.done', responseDone(reusedRun, [
-      { callId: 'call_reuse_t3a', name: 'dsh_tasks' },
-      { callId: 'call_reuse_t3b', name: 'dsh_tasks' },
+      { callId: 'call_reuse_t3a', name: 'concertante_voice_tasks' },
+      { callId: 'call_reuse_t3b', name: 'concertante_voice_tasks' },
     ]));
     await waitUntil(
       () => responseCreates().some((entry) => entry.frame.response?.call_ids?.includes('call_reuse_t3a')),
@@ -578,11 +578,11 @@ test('M1 full chain: max-wait partial flush [A] followed by the late sibling out
     const itemCreates = () => mock.received('conversation.item.create');
     const responseId = 'run-partial-flush-e2e';
     blockTitles = true;
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_pf_a', responseId, 0, 'dsh_sessions', '{}'));
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_pf_b', responseId, 1, 'dsh_sessions', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_pf_a', responseId, 0, 'concertante_voice_sessions', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_pf_b', responseId, 1, 'concertante_voice_sessions', '{}'));
     mock.injectFrame('response.done', responseDone(responseId, [
-      { callId: 'call_pf_a', name: 'dsh_sessions' },
-      { callId: 'call_pf_b', name: 'dsh_sessions' },
+      { callId: 'call_pf_a', name: 'concertante_voice_sessions' },
+      { callId: 'call_pf_b', name: 'concertante_voice_sessions' },
     ]));
     await waitUntil(() => bEntered, { timeoutMs: 4000, intervalMs: 5, label: 'slow sibling B started its tool execution' });
 
@@ -781,8 +781,8 @@ test('M1 host: one sibling submission failure does not release the shared run wh
       },
     };
     const runId = 'run-host-multi-fail';
-    manager.onFunctionCall(conn, { callId: 'call_fail_a', name: 'dsh_tasks', arguments: '{}', responseId: runId });
-    manager.onFunctionCall(conn, { callId: 'call_fail_b', name: 'dsh_tasks', arguments: '{}', responseId: runId });
+    manager.onFunctionCall(conn, { callId: 'call_fail_a', name: 'concertante_voice_tasks', arguments: '{}', responseId: runId });
+    manager.onFunctionCall(conn, { callId: 'call_fail_b', name: 'concertante_voice_tasks', arguments: '{}', responseId: runId });
     manager.handleRunTerminal(runId, 'ended');
     assert.equal(manager.toolPendingRuns.has(runId), true);
     assert.equal(manager.deferredRunEnds.has(runId), true, 'terminal deferred for the tool round');
@@ -809,8 +809,8 @@ test('M1 host: one sibling submission failure does not release the shared run wh
       },
     };
     const runId2 = 'run-host-all-fail';
-    manager.onFunctionCall(conn2, { callId: 'call_all_fail_c', name: 'dsh_tasks', arguments: '{}', responseId: runId2 });
-    manager.onFunctionCall(conn2, { callId: 'call_all_fail_d', name: 'dsh_tasks', arguments: '{}', responseId: runId2 });
+    manager.onFunctionCall(conn2, { callId: 'call_all_fail_c', name: 'concertante_voice_tasks', arguments: '{}', responseId: runId2 });
+    manager.onFunctionCall(conn2, { callId: 'call_all_fail_d', name: 'concertante_voice_tasks', arguments: '{}', responseId: runId2 });
     manager.handleRunTerminal(runId2, 'ended');
     await waitUntil(() => typeof resolveD === 'function', { timeoutMs: 3000, intervalMs: 5 });
     await delay(20);
@@ -822,7 +822,7 @@ test('M1 host: one sibling submission failure does not release the shared run wh
   });
 });
 
-test('M1 full chain: two dsh_pending_receipts calls in ONE response do not deliver the same pending receipt batch twice (host-side in-flight reservation)', async () => {
+test('M1 full chain: two concertante_voice_pending_receipts calls in ONE response do not deliver the same pending receipt batch twice (host-side in-flight reservation)', async () => {
   const mock = await startMockMoss({ port: 0, apiKey: API_KEY });
   const dir = await mkdtemp(path.join(tmpdir(), 'moss-concertante-multi-receipts-'));
   let manager = null;
@@ -853,11 +853,11 @@ test('M1 full chain: two dsh_pending_receipts calls in ONE response do not deliv
     await manager.setCurrentTarget('s1');
 
     const responseId = 'run-multi-receipts';
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_rcpt_a', responseId, 0, 'dsh_pending_receipts', '{}'));
-    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_rcpt_b', responseId, 1, 'dsh_pending_receipts', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_rcpt_a', responseId, 0, 'concertante_voice_pending_receipts', '{}'));
+    mock.injectFrame('response.function_call_arguments.done', argumentsDone('call_rcpt_b', responseId, 1, 'concertante_voice_pending_receipts', '{}'));
     mock.injectFrame('response.done', responseDone(responseId, [
-      { callId: 'call_rcpt_a', name: 'dsh_pending_receipts' },
-      { callId: 'call_rcpt_b', name: 'dsh_pending_receipts' },
+      { callId: 'call_rcpt_a', name: 'concertante_voice_pending_receipts' },
+      { callId: 'call_rcpt_b', name: 'concertante_voice_pending_receipts' },
     ]));
     await waitUntil(() => {
       const ids = mock.received('conversation.item.create').map((entry) => entry.frame.item?.call_id);

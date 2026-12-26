@@ -28,7 +28,7 @@
 │   ├─ DelegationStateManager + Outbox ──► TaskExecutor ──► 目标 DSH 会话   │       │
 │   ├─ InteractionBridge（user-questions / approval waterfall）            │       │
 │   ├─ Summarizer（旧回执摘要）、TimelineReceipts（可选自动回执）           │       │
-│   └─ 凭据工具：voice_get_credential / voice_request_credential            │       │
+│   └─ 凭据工具：concertante_backend_get_credential / concertante_backend_request_credential            │       │
 │                                                                         │       │
 │  DSH services：sessionController、workspaceRegistry、sessionQuery、      │       │
 │  credentials、llm、agentDefaultModel、tools、agents、connection、         │       │
@@ -41,7 +41,7 @@
 - **远程网关**只接受插件令牌（设备令牌/一次性 audio ticket），与 DSH 登录态无关；它通过 `GatewayHostPort` 调用管理器，不直接连接 MOSS，也不直接读写 MOSS 凭据。
 - **MOSS 上游**：`src/moss/connection.ts` 用 `ws` 自管一条 WSS 连接并实现 MOSS-Live 实时协议（`attach_session`、`session.update`、`media.configure`、`media.output.configure`、`response.*`、`session.delegation.*`、`session.commentary.append` 等）。`@mossai/mosslive` 0.2.0 是 `package.json` 声明的官方 SDK 依赖；`scripts/probe/` 使用其 `connectLive`/`attachDelegation` 做协议探针。令牌只走 MOSS 上游的 `Authorization: Bearer` 头。
 - 只读语音状态流：`src/voice-activity.ts` 从 Manager 既有信号（`onStateChange`/`onAudioOut`/`onRunAudioEnd` 与白名单帧漏斗）派生 `phase` 与正交标志，不持有 PCM/文本/参数；经进程内 Cordis service `mossConcertanteVoice` 与 owner-only SSE `GET /api/moss-concertante/events` 只读发布，远程网关另由 `src/gateway/events.ts` 提供设备 Bearer 鉴权的只读 `GET /events`；完整契约见 [voice-status.md](./voice-status.md)。
-- 语音直供工具与通知入口：`src/direct-tools/` 在用户于设置页勾选后，把少量 DSH/MCP 工具经专用 Agent（guard 白名单）与独立执行器提供给 MOSS 直接调用（默认关闭）；`src/announce/` 提供入站 DSH 工具 `moss_announce`，让白名单会话的 Agent 让 MOSS 口播一条消息；使用者文档见 [direct-tools.md](./direct-tools.md)。
+- 语音直供工具与通知入口：`src/direct-tools/` 在用户于设置页勾选后，把少量 DSH/MCP 工具经专用 Agent（guard 白名单）与独立执行器提供给 MOSS 直接调用（默认关闭）；`src/announce/` 提供入站 DSH 工具 `concertante_backend_announce`，让白名单会话的 Agent 让 MOSS 口播一条消息；使用者文档见 [direct-tools.md](./direct-tools.md)。
 
 ## 2. 组件与源码索引
 
@@ -51,9 +51,9 @@
 | 全局管理器 | [`src/manager.ts`](../src/manager.ts) | 通话生命周期（`startCall`/`stopCall`）、设置与凭据对接、MOSS 会话配置与事件翻译、字幕规范化、交互桥/委派/执行器/摘要器/Timeline 的装配、`GatewayHostPort` 实现、诊断复位与落盘、owner RPC 的 `handleRpc`。 |
 | MOSS 上游连接 | [`src/moss/connection.ts`](../src/moss/connection.ts) | 单条受管 WSS：认证/握手、配置、音频收发与预滚/背压、工具调用往返、委派取消、重连退避、转写/响应事件解码、连接层诊断。 |
 | 委派状态机 + Outbox | [`src/delegation/manager.ts`](../src/delegation/manager.ts) | 把 `session.delegation.created` 转为 `TaskRecord`（绑定当前目标会话快照）；全局串行执行队列；进度/最终回执先写 Outbox 再 `sendAppend`；ack 清理、重连重放、`needs-summary` 触发、取消传播、恢复持久任务。 |
-| 目标会话执行器 | [`src/executor/task-executor.ts`](../src/executor/task-executor.ts)、[`turn-tracker.ts`](../src/executor/turn-tracker.ts) | 在目标会话主代理上下文里发起/等待一个 turn，按事件归属判定结果；处理 `waiting_user`、取消、外源输入降级与 `attributionWarning`；对绑定 turn 动态暴露 `voice_report_progress`。 |
+| 目标会话执行器 | [`src/executor/task-executor.ts`](../src/executor/task-executor.ts)、[`turn-tracker.ts`](../src/executor/turn-tracker.ts) | 在目标会话主代理上下文里发起/等待一个 turn，按事件归属判定结果；处理 `waiting_user`、取消、外源输入降级与 `attributionWarning`；对绑定 turn 动态暴露 `concertante_backend_report_progress`。 |
 | 交互桥 | [`src/interaction.ts`](../src/interaction.ts) | 以 `{prepend:true}` 注册 `user-questions/request` 与 `approval/request` waterfall；只在通话进行且请求来自当前目标会话时接管，PC/手机/MOSS 口述竞速；意图审批固定语义；凭据提醒与展示上限；用请求的 `AbortSignal` 触发 PC 原生取消路径。 |
-| 凭据工具 | [`src/credentials/tools.ts`](../src/credentials/tools.ts) | 两个全局注册工具：`voice_get_credential({ref})`（仅该 ref 的 `allowBackendModelRead=true` 且非保留 ref 时返回明文）与 `voice_request_credential({ref, reason})`（记录提醒并经网关广播）。执行时校验开关、调用者与保留 ref。 |
+| 凭据工具 | [`src/credentials/tools.ts`](../src/credentials/tools.ts) | 两个全局注册工具：`concertante_backend_get_credential({ref})`（仅该 ref 的 `allowBackendModelRead=true` 且非保留 ref 时返回明文）与 `concertante_backend_request_credential({ref, reason})`（记录提醒并经网关广播）。执行时校验开关、调用者与保留 ref。 |
 | 会话/白名单 | [`src/sessions/whitelist.ts`](../src/sessions/whitelist.ts)、[`src/sessions/tools.ts`](../src/sessions/tools.ts)、[`src/sessions/ports.ts`](../src/sessions/ports.ts) | 白名单校验与目标会话可见性；前台语音工具（会话列表/选择/新建、任务、待取回执、回答提问）；DSH 会话/工作区/工具注册端口。 |
 | 摘要器与 Timeline | [`src/summarizer.ts`](../src/summarizer.ts)、[`src/timeline.ts`](../src/timeline.ts) | 旧回执（无法再实时 append 的委派）生成极简摘要；仅在 Timeline 投影可用且开关开启时产生自动回执。 |
 | 持久化 | [`src/store.ts`](../src/store.ts) | JSON 原子写、目录级进程锁、滚动上限、损坏恢复、令牌（哈希）、转写 JSONL、诊断文件、Outbox、摘要与设置。 |
@@ -80,7 +80,7 @@
 4. `/audio` 握手成功后，网关按序发送 `state`、最近 ≤50 条 `transcript`、pending `interaction`、pending `credential-request`，之后进入实时广播。Android 首次 `onOpen` 会用同一设备令牌调用 `POST /control/call.start`，只有 Host 返回 live 状态后才启动本地采集/播放。
 5. **上行**：Android 采集 16 kHz PCM16、640 B 帧 → WS `audio{seq,data}` → 网关校验（seq/base64/长度）→ 每连接静音/全局静音层/多端音源仲裁 → `host.sendAudioUp(pcm)` → 管理器/`MossConnection.sendAudioFrame` → MOSS 上游；连接层有预滚、背压 shed 与重连重放。
 6. **下行**：MOSS 音频事件 → `MossConnection` → `manager.onAudioOut`（或独立的 run 终态钩子）→ 网关每连接有界队列（时间/字节预算、`audioBackpressureBytes` 4 MiB 高水位、最多 64 块/32 个 `audioEnd`/512 KiB 队列）→ WS `audio`/`audioEnd` → Android `PlaybackEngine` 播放并按真实播放头回 `played`/`playedRun`/`interrupt` → 网关 `host.onPlaybackEvent` → 管理器 → `MossConnection` 上报 MOSS `playback.chunk.completed`/`playback.completed` 或打断。
-7. **状态/字幕/交互**：管理器状态变化（含 `callEpoch`/`callId`/`recoverable`）经 `onStateChange` 推给网关，网关为每条连接构造带 `connectionId`、`muted`、`explicitMuted`、`globalMuted`、`uplink` 的 `state` 帧并广播；字幕经 `onTranscript` 进入网关内存环形缓冲并广播；交互经 `onInteractionNew`/`onInteractionResolved` 推给网关；凭据提醒经 `voice_request_credential` → 网关广播。
+7. **状态/字幕/交互**：管理器状态变化（含 `callEpoch`/`callId`/`recoverable`）经 `onStateChange` 推给网关，网关为每条连接构造带 `connectionId`、`muted`、`explicitMuted`、`globalMuted`、`uplink` 的 `state` 帧并广播；字幕经 `onTranscript` 进入网关内存环形缓冲并广播；交互经 `onInteractionNew`/`onInteractionResolved` 推给网关；凭据提醒经 `concertante_backend_request_credential` → 网关广播。
 8. **诊断**：Android 每 2 s 及结束前发 `client-diagnostics`；网关按白名单逐字段校验、丢弃非法字段后转给 `host.reportClientDiagnostics`，管理器节流合并写入 `diagnostics/<callId>.json` 的 `clientDiagnostics`；网关自身的上行/连接诊断经 `reportGatewayUplinkDiagnostics` 写入 `gateway` 段。诊断不含音频、转写文本、令牌或凭据。
 
 ### 3.3 通话生命周期
@@ -112,18 +112,18 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 1. **入站委派**：MOSS 服务端（模型原生委派）向 Host 下发 `session.delegation.created`；`DelegationStateManager` 将其绑定到当前目标的快照（没有目标/不在白名单 → 记录失败终态，不执行）。
 2. **任务队列**：委派进入全局串行等待队列（上限内的等待任务；超出直接以失败终态回执）；每个任务生成 `TaskRecord`（`taskId`、`delegationId`、`targetSessionId`/标题、`objective`、状态 `queued → running → waiting_user/waiting_credential → completed/failed/cancelled/ambiguous`、进度、结果/不确定原因）。
 3. **执行**：`TaskExecutor` 通过 `sessionController` 在目标会话的主代理上下文提交用户消息并等待该 turn；通过 `TurnTracker` 观察事件归属（按 turn/消息 id），不借用其它 turn 的文本；`waiting_user` 时联动交互桥；取消经 `delegation-cancelled`/signal 传播；异常或外源输入只会降级为 `completed + attributionWarning` 或带不确定原因的结果。
-4. **进度上报**：仅在任务执行期间对绑定的 Agent turn 动态可见 `voice_report_progress`（其余时间回收）；工具回调由 Host 做 agent/turn 归属硬鉴权，给内容加来源前缀并截断到上限；结果以最终 commentary append 发送。
+4. **进度上报**：仅在任务执行期间对绑定的 Agent turn 动态可见 `concertante_backend_report_progress`（其余时间回收）；工具回调由 Host 做 agent/turn 归属硬鉴权，给内容加来源前缀并截断到上限；结果以最终 commentary append 发送。
 5. **Outbox 与 append**：进度/最终（`thinking`/`commentary`/`final`）回执**先**写入 `outbox.json`（含 `eventId`、`delegationId`、内容、状态），再调用 `connection.sendAppend`（MOSS `session.commentary.append`/`session.thinking.append`）；内容按 2000 Unicode 码点截断，空内容不发送；`append-acked` 移除帧；`content_too_long` 截断重试一次；`delegation_terminal`/`unknown_delegation_id` 丢弃该委派未送达帧。
-6. **断线与会话边界**：同一 MOSS 会话重连（`reconnected {sameSession:true}`）按 `createdAt` 升序用原 `eventId` 重放未确认帧；`sameSession:false`/会话改变时不重放旧委派帧，保留为待取回执并触发 `needs-summary`；摘要器（可选择 provider/model，需云端同意）生成极简摘要存入 `summaries.json`。新会话中 MOSS 通过只读前台工具 `dsh_pending_receipts` 取回摘要，语音前台再用 `session.commentary.append` 播报。
-7. **工具面**：前台工具固定为 6 个（`dsh_sessions`、`dsh_session_select`、`dsh_session_create`、`dsh_tasks`、`dsh_pending_receipts`、`dsh_answer_question`）；MOSS 公开协议不支持客户端主动创建委派，Host 只能接收 `session.delegation.created` 并执行，不能伪造入站委派帧。
+6. **断线与会话边界**：同一 MOSS 会话重连（`reconnected {sameSession:true}`）按 `createdAt` 升序用原 `eventId` 重放未确认帧；`sameSession:false`/会话改变时不重放旧委派帧，保留为待取回执并触发 `needs-summary`；摘要器（可选择 provider/model，需云端同意）生成极简摘要存入 `summaries.json`。新会话中 MOSS 通过只读前台工具 `concertante_voice_pending_receipts` 取回摘要，语音前台再用 `session.commentary.append` 播报。
+7. **工具面**：前台工具固定为 8 个（`concertante_voice_sessions`、`concertante_voice_session_select`、`concertante_voice_session_create`、`concertante_voice_tasks`、`concertante_voice_pending_receipts`、`concertante_voice_answer_question`、`concertante_voice_task_cancel`、`concertante_voice_task_update`）；MOSS 公开协议不支持客户端主动创建委派，Host 只能接收 `session.delegation.created` 并执行，不能伪造入站委派帧。
 
 ### 3.5 交互、审批与凭据
 
 - **交互桥接管条件**：存在活动语音通话，且请求来自当前语音目标会话（白名单内）。其它请求纯直通 `next()`，不影响 DSH 原生 UI。
-- **普通提问**：Host 口播原始问题/选项（`forwardedToMoss:true`）；PC、手机（通过网关 `InteractionRequest` + `POST /interactions/:id/answer`）与 MOSS 口述（经 `dsh_answer_question` 工具）都可作答；最先被 Host 接受的生效，其余端通过 `interactionResolved` 关闭；迟到/重复应答得到 `409`。
+- **普通提问**：Host 口播原始问题/选项（`forwardedToMoss:true`）；PC、手机（通过网关 `InteractionRequest` + `POST /interactions/:id/answer`）与 MOSS 口述（经 `concertante_voice_answer_question` 工具）都可作答；最先被 Host 接受的生效，其余端通过 `interactionResolved` 关闭；迟到/重复应答得到 `409`。
 - **审批**：`approval/request` 与携带 `intent.kind==='approval'|'plan-review'` 的提问统一按审批类处理：MOSS 不可代答；手机/PC 只能发固定决定（`allowed-once`/`rejected`，意图审批可带 `remember:true` 或固定 `decision`），Host 映射回原始标签；含"Always allow"的普通选项答案一律拒绝。批准必须由人明确点击。
 - **双端竞速与 PC 卡片关闭**：交互桥在 `next()` 前把下游 `request.signal` 换成自管分支信号；手机/MOSS 先答时 abort 该分支，通过 DSH 既有 cancel 帧链路关闭 PC 原生卡片（依赖可写的 `signal`，冻结对象时降级跳过）。PC 先答时手机轮询不到该交互、已打开的卡片收到 resolved 后关闭。
-- **凭据**：`MOSS_LIVE_API_KEY` 只从 DSH 凭据服务读取并在 MOSS 上游 `Authorization` 头使用；设置页 `credentials.set` 写入，读取不回显。用户凭据保存在 DSH 凭据服务，`credentials.<ref>.allowBackendModelRead` 默认关闭。模型可调用两个受控工具：`voice_get_credential` 仅在开关开启、ref 合法且非保留 ref 时返回明文；`voice_request_credential` 只记录提醒（ref + 清洗后的 reason）并经网关广播 `credential-request`，不返回明文；提醒在保存/开启可读/删除/忽略/过期时以 `credentialRequestResolved` 清除。凭据明文不进入 MOSS、语音、转写、字幕、日志。
+- **凭据**：`MOSS_LIVE_API_KEY` 只从 DSH 凭据服务读取并在 MOSS 上游 `Authorization` 头使用；设置页 `credentials.set` 写入，读取不回显。用户凭据保存在 DSH 凭据服务，`credentials.<ref>.allowBackendModelRead` 默认关闭。模型可调用两个受控工具：`concertante_backend_get_credential` 仅在开关开启、ref 合法且非保留 ref 时返回明文；`concertante_backend_request_credential` 只记录提醒（ref + 清洗后的 reason）并经网关广播 `credential-request`，不返回明文；提醒在保存/开启可读/删除/忽略/过期时以 `credentialRequestResolved` 清除。凭据明文不进入 MOSS、语音、转写、字幕、日志。
 - **摘要器**：`settings.summarizer` 指定 provider/model 或跟随 `ctx.agentDefaultModel`；调用前必须 `summarizerCloudConsent` 显式同意（设置页保存）。仅当 DSH provider 元数据显式标记为 on-device 时可豁免；当前 DSH 无此字段，因此所有模型都要同意。未同意或失败时用固定模板降级；调用经 `ctx.llm` 一次性完成，不创建隐藏会话。
 
 ## 4. 存储目录与原子写

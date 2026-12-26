@@ -40,7 +40,7 @@ import type { AnnounceLogger, AnnouncePorts, AnnounceRecord, AnnounceStatus } fr
 import { AnnounceFileStore } from './store.js';
 
 /** Tool name (DSH name contract: `[A-Za-z0-9_-]`, ≤64 chars). */
-export const MOSS_ANNOUNCE_TOOL_NAME = 'moss_announce';
+export const MOSS_ANNOUNCE_TOOL_NAME = 'concertante_backend_announce';
 
 export const ANNOUNCE_TEXT_INPUT_MAX_CHARS = 500;
 export const ANNOUNCE_SPOKEN_TEXT_MAX_CHARS = 300;

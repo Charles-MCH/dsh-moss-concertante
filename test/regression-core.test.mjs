@@ -698,7 +698,7 @@ test('H9 dispose clears waiting losers; after settle pending is removed and a la
 /* M1/M2: task/receipt whitelist filter re-read at execution time             */
 /* -------------------------------------------------------------------------- */
 
-test('M1 dsh_tasks re-reads the whitelist at execution: tasks of removed targets are omitted entirely with only an aggregate hidden count', async () => {
+test('M1 concertante_voice_tasks re-reads the whitelist at execution: tasks of removed targets are omitted entirely with only an aggregate hidden count', async () => {
   const dsh = createMockDsh(baseOptions({
     allowed: ['s1'],
     tasks: [
@@ -736,7 +736,7 @@ test('M1 dsh_tasks re-reads the whitelist at execution: tasks of removed targets
   assert.equal(hiddenNow.includes('VISIBLE-RESULT'), false);
 });
 
-test('M1 dsh_pending_receipts hides receipts whose target left the whitelist (and keeps them pending), with an aggregate count only', async () => {
+test('M1 concertante_voice_pending_receipts hides receipts whose target left the whitelist (and keeps them pending), with an aggregate count only', async () => {
   const summaries = [
     { delegationId: 'del-1', taskId: 't1', targetTitle: '可见回执', status: 'completed', result: 'r1', summary: 'VISIBLE-SUMMARY', createdAt: 1 },
     { delegationId: 'del-2', taskId: 't2', targetTitle: 'REMOVED-TITLE-XYZ', status: 'completed', result: 'SECRET-RESULT-XYZ', summary: 'SECRET-SUMMARY-XYZ', createdAt: 2 },
@@ -780,7 +780,7 @@ test('M1 dsh_pending_receipts hides receipts whose target left the whitelist (an
 /* M4: select tool / setCurrentTarget eligibility                             */
 /* -------------------------------------------------------------------------- */
 
-test('M4 dsh_session_select uses checkTargetEligible(allowBlank): rejects archived/subagent/side/missing, accepts blank and normal, never selects on rejection', async () => {
+test('M4 concertante_voice_session_select uses checkTargetEligible(allowBlank): rejects archived/subagent/side/missing, accepts blank and normal, never selects on rejection', async () => {
   const dsh = createMockDsh(baseOptions({ allowed: ['s1', 's2', 's3', 's4', 's5', 's6', 'ghost-session'] }));
   const ctx = ctxOf(dsh);
   const trySelect = async (sessionId) => {
@@ -1017,7 +1017,7 @@ test('M10 manager marks receipts delivered only after a successful submitToolRes
       // --- failure path: the server delays the function_call_output echo past
       // the tool timeout → submitToolResult times out → receipts stay pending.
       mock.setDelay('itemCreated', 400);
-      mock.injectFunctionCall({ callId: 'call_receipt_fail', name: 'dsh_pending_receipts', arguments: '{}' });
+      mock.injectFunctionCall({ callId: 'call_receipt_fail', name: 'concertante_voice_pending_receipts', arguments: '{}' });
       await waitUntil(() => mock.received('conversation.item.create').some((e) => e.frame.item?.call_id === 'call_receipt_fail'), { timeoutMs: 3000 });
       const failItem = mock.received('conversation.item.create').find((e) => e.frame.item?.call_id === 'call_receipt_fail').frame.item;
       assert.equal(failItem.type, 'function_call_output');
@@ -1030,13 +1030,13 @@ test('M10 manager marks receipts delivered only after a successful submitToolRes
 
       // --- success path: echo arrives promptly → submit ok → now marked delivered
       mock.setDelay('itemCreated', 0);
-      mock.injectFunctionCall({ callId: 'call_receipt_ok', name: 'dsh_pending_receipts', arguments: '{}' });
+      mock.injectFunctionCall({ callId: 'call_receipt_ok', name: 'concertante_voice_pending_receipts', arguments: '{}' });
       await waitUntil(async () => (await store.getSummary('dlg-receipt')).deliveredAt !== undefined, { timeoutMs: 3000, intervalMs: 10 });
       const delivered = await store.getSummary('dlg-receipt');
       assert.equal(typeof delivered.deliveredAt, 'number');
       await waitUntil(() => mock.received('response.create').some((e) => Array.isArray(e.frame.response?.call_ids) && e.frame.response.call_ids.includes('call_receipt_ok')), { timeoutMs: 3000 });
       // a second call now reports nothing pending
-      mock.injectFunctionCall({ callId: 'call_receipt_again', name: 'dsh_pending_receipts', arguments: '{}' });
+      mock.injectFunctionCall({ callId: 'call_receipt_again', name: 'concertante_voice_pending_receipts', arguments: '{}' });
       await waitUntil(() => mock.received('conversation.item.create').some((e) => e.frame.item?.call_id === 'call_receipt_again'), { timeoutMs: 3000 });
       const againOut = mock.received('conversation.item.create').find((e) => e.frame.item?.call_id === 'call_receipt_again').frame.item.output;
       assert.match(againOut, /没有未送达的旧回执摘要/);
@@ -1891,7 +1891,7 @@ test('H8/L1 plugin entry (apply) without createToolRegistry: mocked require succ
         const warnings = fake.logs.filter((entry) => entry.level === 'warn').map((entry) => entry.args.map(String).join(' '));
         const degraded = warnings.find((text) => text.includes('AgentToolRegistry unavailable'));
         assert.ok(degraded, `explicit warn log expected, got: ${JSON.stringify(fake.logs)}`);
-        assert.match(degraded, /voice_report_progress is disabled/);
+        assert.match(degraded, /concertante_backend_report_progress is disabled/);
         assert.match(degraded, /@deepseek-ai\/dsh-tools/);
       } finally {
         await fake.disposeEffects();
@@ -1961,8 +1961,8 @@ test('H1/H2 full chain: saved plaintext password hunter2-xyz + MOSS key never le
             const turn = dsh.startTurn('s1', { rpcId: requestId, text: `任务描述含密码 ${SECRET}` });
             dsh.userMessage('s1', { rpcId: requestId, text: `任务描述含密码 ${SECRET}` });
             const agent = dsh.agent('s1');
-            await waitUntil(() => dsh.tools.isVisible(agent, 'voice_report_progress'), { timeoutMs: 1000 });
-            const progressResult = await dsh.tools.invoke(agent, 'voice_report_progress', { text: `进度：已读取密码 ${SECRET}，密钥 ${API_KEY}` });
+            await waitUntil(() => dsh.tools.isVisible(agent, 'concertante_backend_report_progress'), { timeoutMs: 1000 });
+            const progressResult = await dsh.tools.invoke(agent, 'concertante_backend_report_progress', { text: `进度：已读取密码 ${SECRET}，密钥 ${API_KEY}` });
             assert.equal(progressResult.ok, true, JSON.stringify(progressResult));
             // Bug2: spoken progress is held for the default 1500ms window and only
             // appended if the run is still active; wait for that flush before the
@@ -2075,7 +2075,7 @@ test('H1/H2 full chain: saved plaintext password hunter2-xyz + MOSS key never le
       assert.equal((await readFile(path.join(dir, 'summaries.json'), 'utf8')).includes(SECRET), false);
 
       // 5) foreground tool result (submitToolResult output) scrubbed before it reaches MOSS
-      mock.injectFunctionCall({ callId: 'call_tasks_secret', name: 'dsh_tasks', arguments: '{}' });
+      mock.injectFunctionCall({ callId: 'call_tasks_secret', name: 'concertante_voice_tasks', arguments: '{}' });
       await waitUntil(() => mock.received('conversation.item.create').some((entry) => entry.frame.item?.call_id === 'call_tasks_secret'), { timeoutMs: 3000 });
       const tasksOutput = mock.received('conversation.item.create').find((entry) => entry.frame.item?.call_id === 'call_tasks_secret').frame.item.output;
       assert.equal(tasksOutput.includes(SECRET), false, tasksOutput);
@@ -2358,7 +2358,7 @@ test('H6 dispose concurrent with an in-flight startCall: waits for the start to 
 /* fix-a: H1/H2 credentials, H3 call lifecycle, C1/M8/M9/M10/M1 via manager   */
 /* -------------------------------------------------------------------------- */
 
-test('H1/H2 credentials: toggleBackendRead(true) awaits the secret refresh; voice_get_credential read is remembered before returning; an in-flight refresh + concurrent setCredential never drops the new secret; credential settings are serialized', async () => {
+test('H1/H2 credentials: toggleBackendRead(true) awaits the secret refresh; concertante_backend_get_credential read is remembered before returning; an in-flight refresh + concurrent setCredential never drops the new secret; credential settings are serialized', async () => {
   await withTempDir(async (dir) => {
     const dsh = createMockDsh(baseOptions({ allowed: ['s1'] }));
     const fake = createFakeCtx(dsh);
@@ -2385,8 +2385,8 @@ test('H1/H2 credentials: toggleBackendRead(true) awaits the secret refresh; voic
 
       // H1: externally rotated value; the authorized tool read goes through the
       // manager's resolve port wrapper which remembers the plaintext FIRST.
-      const getTool = dsh.tools.definitions.get('voice_get_credential');
-      const requestTool = dsh.tools.definitions.get('voice_request_credential');
+      const getTool = dsh.tools.definitions.get('concertante_backend_get_credential');
+      const requestTool = dsh.tools.definitions.get('concertante_backend_request_credential');
       assert.ok(getTool && requestTool, 'global credential tools are registered');
       const ROTATED = 'rotated-secret-xyz-987';
       fake.credentials.set('GITHUB_TOKEN', ROTATED);
@@ -2634,7 +2634,7 @@ test('C1/M8/M10 end-to-end via the real manager: RPC CUA intent approval rejects
         assert.equal(entry.forwardedToMoss, false);
         assert.equal(JSON.stringify(entry).includes(SECRET), false, 'gateway payload is scrubbed');
         assert.equal(newEntries.length, 1);
-        assert.equal(manager.bridge.pendingInteractions().length, 0, 'never listed for dsh_answer_question');
+        assert.equal(manager.bridge.pendingInteractions().length, 0, 'never listed for concertante_voice_answer_question');
 
         // Phone/gateway tries to grant "Always allow" as an ordinary answer via RPC → rejected, still pending.
         const generic = await manager.handleRpc(
@@ -3086,7 +3086,7 @@ test('fix-c/M3 manager: credential reminders drive waiting_credential → runnin
       };
       void originalReport;
       manager.activeRun = { taskId: 'vt-cred', task, reportProgress: () => true };
-      const requestTool = dsh.tools.definitions.get('voice_request_credential');
+      const requestTool = dsh.tools.definitions.get('concertante_backend_request_credential');
       assert.ok(requestTool);
       const exec = { agent: { id: 's1', session: { id: 's1' } }, callId: 'call-cred-1', rootCallId: 'call-cred-1' };
       // Make the plaintext a known active secret first, so the reminder reason

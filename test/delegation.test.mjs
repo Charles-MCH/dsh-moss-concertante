@@ -3722,7 +3722,7 @@ test('H1 approval notice dedupe: two different requestIds of the same run with I
     await drain(h.manager);
     const call = h.executor.calls[0];
     // Identical to what announceApproval renders for two bash approvals with the same (or no) reason.
-    const sameText = '需要审批：工具 bash 请求执行（执行命令）。请在电脑或手机界面上亲自批准或拒绝；语音不能代答审批，也不要调用 dsh_answer_question。';
+    const sameText = '需要审批：工具 bash 请求执行（执行命令）。请在电脑或手机界面上亲自批准或拒绝；语音不能代答审批，也不要调用 concertante_voice_answer_question。';
     const notice = (requestId) => ({ spoken: true, priority: true, noticeKind: 'approval', noticeKey: `interaction:approval:${requestId}` });
 
     assert.equal(await call.reportProgress(sameText, notice('a_1')), true);
@@ -3785,7 +3785,7 @@ test('L1 noticeKey persistence: a priority notice whose outbox.append fails does
     await drain(h.manager);
     const call = h.executor.calls[0];
     const key = 'interaction:approval:a_retry';
-    const text = '需要审批：工具 bash 请求执行（磁盘失败重试）。请在电脑或手机界面上亲自批准或拒绝；语音不能代答审批，也不要调用 dsh_answer_question。';
+    const text = '需要审批：工具 bash 请求执行（磁盘失败重试）。请在电脑或手机界面上亲自批准或拒绝；语音不能代答审批，也不要调用 concertante_voice_answer_question。';
     const opts = { spoken: true, priority: true, noticeKind: 'approval', noticeKey: key };
 
     // First attempt: Outbox append fails -> non-final frame is parked and never sent.

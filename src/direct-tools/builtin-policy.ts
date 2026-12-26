@@ -42,23 +42,23 @@ export const BUILTIN_EXCLUSION_RULES: readonly BuiltinExclusionRule[] = Object.f
   Object.freeze({
     // This plugin's own Host tools are registered globally on `ctx.tools`, so
     // the dedicated Agent sees them like any other inherited tool. They must
-    // never be offered to the voice model: `voice_get_credential` can return
-    // a credential in plaintext, `voice_report_progress` belongs to delegated
-    // tasks, and `moss_announce` would let MOSS speak to the user through
+    // never be offered to the voice model: `concertante_backend_get_credential` can return
+    // a credential in plaintext, `concertante_backend_report_progress` belongs to delegated
+    // tasks, and `concertante_backend_announce` would let MOSS speak to the user through
     // itself. A test pins these names to the exported constants so a rename
     // cannot silently drop the exclusion.
     category: 'MOSS 插件自身工具',
     exact: Object.freeze([
-      'voice_get_credential',
-      'voice_request_credential',
-      'voice_report_progress',
-      'moss_announce',
+      'concertante_backend_get_credential',
+      'concertante_backend_request_credential',
+      'concertante_backend_report_progress',
+      'concertante_backend_announce',
     ]),
     // Forward-looking prefix rules: any future globally registered tool of
-    // this plugin (`voice_*` / `moss_*`) is excluded without waiting for a
+    // this plugin (`concertante_*`) is excluded without waiting for a
     // table update. MCP public names all start with `mcp__`, so they can
     // never be hit by these prefixes.
-    prefixes: Object.freeze(['voice_', 'moss_']),
+    prefixes: Object.freeze(['concertante_']),
   }),
   Object.freeze({
     category: '终端/命令执行',

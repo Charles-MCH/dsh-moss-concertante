@@ -242,7 +242,7 @@ test('normal run: observe to ready → baseline → queue prompt → only the fi
   assert.equal(promptReq.clientTimeZone, 'Asia/Shanghai');
   assert.deepEqual(promptReq.content, [{ type: 'text', text: buildTaskPrompt({ objective: '修复登录超时' }) }]);
   assert.match(promptReq.content[0].text, /修复登录超时/);
-  assert.match(promptReq.content[0].text, /voice_report_progress/);
+  assert.match(promptReq.content[0].text, /concertante_backend_report_progress/);
   assert.equal(dsh.calls.wait[0].afterSeq, -1); // baseline cursor read before prompt (empty session)
   assert.equal(dsh.calls.wait[0].timeoutMs, 30000);
   assert.equal(dsh.calls.wait[0].maxMessages, 50);
@@ -1355,7 +1355,7 @@ test('an idle session with a pre-existing running foreign turn resumes waiting i
 /* dynamic voice_report_progress                                              */
 /* -------------------------------------------------------------------------- */
 
-test('voice_report_progress is installed dynamically: visible only during the claimed task turn, prefixed by Host, guarded', async () => {
+test('concertante_backend_report_progress is installed dynamically: visible only during the claimed task turn, prefixed by Host, guarded', async () => {
   const dsh = createMockDsh(basicOptions());
   const executor = makeExecutor(dsh);
   const agent = dsh.agent('s1');
@@ -1530,7 +1530,7 @@ test('exec guard re-checks agent identity through agents.get and denies a stale 
   assert.deepEqual(rec.progress, [{ text: `${progressSourcePrefix('修复登录', 's1', 'task-0001')} 恢复后的合法进展`, spoken: true }]);
 });
 
-test('voice_report_progress returns accepted:false when the delegation reporter drops/does not confirm/throws, and prefix helpers are robust', async () => {
+test('concertante_backend_report_progress returns accepted:false when the delegation reporter drops/does not confirm/throws, and prefix helpers are robust', async () => {
   const dsh = createMockDsh(basicOptions());
   const executor = makeExecutor(dsh);
   const agent = dsh.agent('s1');
@@ -1590,7 +1590,7 @@ test('voice_report_progress returns accepted:false when the delegation reporter 
   assert.match(notice, /^\[会话:修复登录·s1 · 任务:task-000\]/);
   const prompt = buildTaskPrompt({ objective: '  修复登录超时  ' });
   assert.equal(prompt.startsWith('修复登录超时\n'), true);
-  assert.match(prompt, /voice_report_progress/);
+  assert.match(prompt, /concertante_backend_report_progress/);
 });
 
 test('progress tool disposal removes registration, inclusion and guard; executors without tool ports still run', async () => {
@@ -1623,13 +1623,13 @@ test('progress tool disposal removes registration, inclusion and guard; executor
   assert.equal(simpleDsh.calls.list.length >= 1, true);
 });
 
-test('Bug2 wording: buildTaskPrompt and VOICE_PROGRESS_DESCRIPTION restrict voice_report_progress to staged progress (never the final conclusion/result; the system speaks the final once)', () => {
+test('Bug2 wording: buildTaskPrompt and VOICE_PROGRESS_DESCRIPTION restrict concertante_backend_report_progress to staged progress (never the final conclusion/result; the system speaks the final once)', () => {
   const prompt = buildTaskPrompt({ objective: '整理今天的待办' });
   assert.match(prompt, /只用于阶段性进展/);
   assert.match(prompt, /不要把最终结论或任务结果通过它播报/);
   assert.match(prompt, /任务即将完成时直接输出最终答复/);
   assert.match(prompt, /单独播报一次/);
-  assert.equal(prompt.includes('不要再用 voice_report_progress 复述结果'), true);
+  assert.equal(prompt.includes('不要再用 concertante_backend_report_progress 复述结果'), true);
   assert.match(VOICE_PROGRESS_DESCRIPTION, /阶段性进展/);
   assert.match(VOICE_PROGRESS_DESCRIPTION, /不要把最终结论或任务结果通过本工具播报/);
   assert.match(VOICE_PROGRESS_DESCRIPTION, /任务即将完成时直接输出最终答复/);

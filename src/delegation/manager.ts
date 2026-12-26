@@ -34,6 +34,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { MOSS_LIMITS } from '../types.js';
+import type { TaskControlCancelOutcome } from '../sessions/ports.js';
 import type {
   DelegationId,
   EventId,
@@ -1037,6 +1038,144 @@ export class DelegationStateManager {
       this._log('warn', `sendDelegationCancel failed for ${task.delegationId}`, err);
       return false;
     }
+  }
+
+  /**
+   * Live in-memory TaskRecord for `taskId` (never a persisted clone). Used by
+   * the Host task-control adapter to classify the CURRENT status of tasks
+   * created in this lifetime. Returns undefined for unknown ids.
+   */
+  getTask(taskId: TaskId): TaskRecord | undefined {
+    if (typeof taskId !== 'string' || taskId.length === 0) return undefined;
+    return this.tasksById.get(taskId);
+  }
+
+  /**
+   * Foreground `dsh_task_cancel`: cancel a task locally IMMEDIATELY, without
+   * waiting for the MOSS `delegation-cancelled` echo or for other tasks.
+   * Active runs get `cancelRequested` + an aborted signal (the executor's
+   * `finishCancellation` remains the single owner of the DSH-side cancel);
+   * queued tasks are removed from the queue and settled as cancelled; terminal
+   * tasks are left untouched. After the local transition the existing
+   * `cancelTask()` is called best-effort to tell MOSS about the cancellation
+   * (failures only log and never change the local result). The delegation is
+   * NOT suppressed: its final "任务已取消" receipt must still be delivered.
+   *
+   * Returns the local classification of what happened.
+   */
+  async cancelTaskLocally(taskId: TaskId, reason?: string): Promise<TaskControlCancelOutcome> {
+    if (this.disposed) return 'not-found';
+    if (typeof taskId !== 'string' || taskId.length === 0) return 'not-found';
+    let task = this.tasksById.get(taskId);
+    if (!task) {
+      try {
+        task = (await this.tasks.get(taskId)) ?? undefined;
+      } catch (err) {
+        this._log('warn', `tasks.get failed in cancelTaskLocally(${taskId})`, err);
+        return 'not-found';
+      }
+    }
+    if (!task) return 'not-found';
+    if (isTerminalStatus(task.status)) return task.status === 'ambiguous' ? 'ambiguous' : 'terminal';
+    const effectiveReason = typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : 'voice';
+    // For a queued task, initiate the MOSS cancel notification while the task
+    // is still non-terminal (`cancelTask` refuses terminal tasks). The send is
+    // started synchronously and awaited only AFTER the local removal/settle,
+    // so cancellation never waits on the transport.
+    const queued = this.queue.includes(task.taskId);
+    const queuedNotify = queued ? this.cancelTask(taskId) : undefined;
+    const outcome = this._applyLocalCancellation(task, effectiveReason, 'voice');
+    let notify = queuedNotify;
+    if (outcome === 'cancelled-active') {
+      // The active task is still non-terminal here: the executor settles it
+      // asynchronously, so `cancelTask` accepts the best-effort notification.
+      notify = this.cancelTask(taskId);
+    }
+    if (notify) {
+      try {
+        await notify;
+      } catch (err) {
+        this._log('warn', `best-effort MOSS cancel notification failed for task ${taskId}`, err);
+      }
+    }
+    return outcome;
+  }
+
+  /**
+   * Poll until the persisted task reaches a terminal status; false on timeout
+   * or abort. Reads through the tasks port (the same view the foreground
+   * tools use) so a `true` here is directly observable by the caller.
+   */
+  async waitForTerminal(taskId: TaskId, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (typeof taskId !== 'string' || taskId.length === 0) return false;
+    const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
+    const deadline = Date.now() + budget;
+    while (true) {
+      if (signal?.aborted) return false;
+      try {
+        const stored = await this.tasks.get(taskId);
+        if (stored && isTerminalStatus(stored.status)) return true;
+      } catch {
+        // Transient read failure: keep polling until the budget runs out.
+      }
+      if (signal?.aborted) return false;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      await new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const onAbort = (): void => {
+          if (timer !== undefined) clearTimeout(timer);
+          resolve();
+        };
+        timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, Math.min(20, remaining));
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }
+
+  /**
+   * Foreground `dsh_task_update` for a task that is still waiting in the
+   * queue: append `\n\n【用户补充】<message>` to its objective and persist it.
+   * The executor builds the prompt from the CURRENT task.objective when the
+   * task starts (same TaskRecord object handed to `executor.run`), so the
+   * amendment takes effect at start. Returns `'not-queued'` for anything that
+   * is not a queued task in the waiting FIFO (active, terminal, unknown).
+   */
+  amendQueuedTask(taskId: TaskId, message: string): 'queued-amended' | 'not-queued' {
+    if (this.disposed) return 'not-queued';
+    if (typeof taskId !== 'string' || taskId.length === 0) return 'not-queued';
+    if (typeof message !== 'string' || message.trim().length === 0) return 'not-queued';
+    const task = this.tasksById.get(taskId);
+    if (!task) return 'not-queued';
+    if (task.status !== 'queued') return 'not-queued';
+    if (this.active !== null && this.active.task === task) return 'not-queued';
+    if (!this.queue.includes(taskId)) return 'not-queued';
+    if (
+      this.suppressed.has(task.delegationId) ||
+      this.serverTerminal.has(task.delegationId) ||
+      this.summaryDelivered.has(task.delegationId)
+    ) {
+      return 'not-queued';
+    }
+    const clean = this._scrub(message.trim());
+    if (clean.length === 0) return 'not-queued';
+    // `objective` is readonly in the public shape; this is the manager's own
+    // mutable task record and the prompt is built from it when the task starts.
+    (task as { objective: string }).objective = `${task.objective}\n\n【用户补充】${clean}`;
+    task.updatedAt = this.now();
+    this._enqueue(async () => {
+      if (this.persistenceClosed) return;
+      try {
+        await this.tasks.upsert(task);
+      } catch (err) {
+        this._log('warn', `tasks.upsert failed for amended queued task ${task.taskId}`, err);
+      }
+    });
+    this._emit('task-updated', task);
+    return 'queued-amended';
   }
 
   /**
@@ -2902,30 +3041,51 @@ export class DelegationStateManager {
       });
       return;
     }
+    this._applyLocalCancellation(task, reason, 'moss');
+  }
+
+  /**
+   * Shared LOCAL cancellation transition used by both the MOSS
+   * `delegation-cancelled` echo and the foreground `dsh_task_cancel` tool
+   * (via `cancelTaskLocally`). It never touches the DSH session controller:
+   * `TaskExecutor.finishCancellation` is the single owner of the DSH-side
+   * cancel, so no duplicate `sessionController.cancel`/`agent.cancel` is ever
+   * issued here.
+   *
+   * `source` selects the categorical `cancelReason`: `'moss'` keeps the raw
+   * server reason (previous `_onDelegationCancelled` behaviour), `'voice'`
+   * records the new local reason string `'voice'`.
+   */
+  private _applyLocalCancellation(
+    task: TaskRecord,
+    reason: string,
+    source: 'moss' | 'voice',
+  ): 'cancelled-active' | 'cancelled-queued' | 'terminal' | 'ambiguous' {
     if (isTerminalStatus(task.status)) {
       this._log('debug', `ignoring cancellation for terminal task ${task.taskId}`);
-      return;
+      return task.status === 'ambiguous' ? 'ambiguous' : 'terminal';
     }
     if (this.active !== null && this.active.task === task) {
       const run = this.active;
       run.cancelRequested = true;
-      run.cancelReason = reason;
+      run.cancelReason = source === 'voice' ? 'voice' : reason;
       this._discardPendingSpoken(run);
       if (!run.controller.signal.aborted) {
         run.controller.abort(createTaskCancelledError(reason));
         this._armCancelGrace(run);
       }
       this._log('info', `cancelled running task ${task.taskId} (${reason || 'no reason'})`);
-      return; // terminal state + final frame are produced when the executor settles
+      return 'cancelled-active'; // terminal state + final frame are produced when the executor settles
     }
     const queuedIndex = this.queue.indexOf(task.taskId);
     if (queuedIndex >= 0) {
       this.queue.splice(queuedIndex, 1);
       this._settleCancelledWithoutRun(task, reason);
-      return;
+      return 'cancelled-queued';
     }
     // Non-terminal but not currently running or queued (defensive): settle locally.
     this._settleCancelledWithoutRun(task, reason);
+    return 'cancelled-queued';
   }
 
   /** A task that never (or no longer) runs: mark cancelled locally + best-effort final cancelled frame. */

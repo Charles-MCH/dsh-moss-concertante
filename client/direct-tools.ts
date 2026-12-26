@@ -28,9 +28,9 @@ export interface DirectToolNumberRange {
 export const DIRECT_TOOLS_TIMEOUT_RANGE: DirectToolNumberRange = { min: 500, max: 8000, default: 2500 };
 export const DIRECT_TOOLS_MAX_OUTPUT_RANGE: DirectToolNumberRange = { min: 200, max: 4000, default: 800 };
 
-/** MOSS accepts at most 128 local tools; 6 are always used by voice control tools. */
+/** MOSS accepts at most 128 local tools; 8 are always used by voice control tools. */
 export const DIRECT_TOOL_MOSS_LIMIT = 128;
-export const DIRECT_TOOL_CONTROL_TOOL_COUNT = 6;
+export const DIRECT_TOOL_CONTROL_TOOL_COUNT = 8;
 export const DIRECT_TOOL_ENABLED_LIMIT = DIRECT_TOOL_MOSS_LIMIT - DIRECT_TOOL_CONTROL_TOOL_COUNT;
 
 /** Upper bound on the tool list kept in client state. */
@@ -497,7 +497,7 @@ export function createToolToggleHandler(
 /* Counts / MOSS limit                                                         */
 /* -------------------------------------------------------------------------- */
 
-/** MOSS accepts only 128 local tools, 6 of which are the voice control tools. */
+/** MOSS accepts only 128 local tools, 8 of which are the voice control tools. */
 export function directToolLimitExceeded(enabledCount: number): boolean {
   return Number.isFinite(enabledCount) && enabledCount + DIRECT_TOOL_CONTROL_TOOL_COUNT > DIRECT_TOOL_MOSS_LIMIT;
 }

@@ -36,6 +36,24 @@ export interface DirectToolsInvokerLogger {
   warn?: (...args: any[]) => void;
 }
 
+/**
+ * Metadata-only observation of one direct-tool invocation. Emitted once at
+ * the end of every `invoke()` from the same scrubbed/capped name, duration,
+ * status and output length the debug record uses. Never arguments or output text.
+ */
+export interface DirectToolInvocationDiagnostic {
+  /** MOSS-called name, scrubbed and capped at 64 code points (empty when scrub failed). */
+  mossName: string;
+  /** Real DSH tool name re-validated against the fresh catalog. */
+  realName: string;
+  /** `invoke()` duration in milliseconds (never includes the manager's submission). */
+  durationMs: number;
+  /** Final executor status literal (e.g. `ok`, `timeout`, `invalid-arguments`). */
+  status: string;
+  /** Length of the returned text in Unicode code points. */
+  outputCodePoints: number;
+}
+
 export interface DirectToolsInvokerOptions {
   /** Host plugin context. */
   ctx: any;
@@ -49,6 +67,12 @@ export interface DirectToolsInvokerOptions {
   scrub: (text: string) => string;
   /** Poison the exact stuck Agent (wired to DirectToolsAgent.poisonIfCurrent). */
   onAgentStuck?: (agent: any) => void;
+  /**
+   * Called exactly once at the end of every `invoke()` with metadata only
+   * (no arguments, no output text). Exceptions are swallowed and never affect
+   * the call.
+   */
+  onDiagnostic?: (entry: DirectToolInvocationDiagnostic) => void;
   /** Test override for the stuck grace period; production uses max(3s, 2×timeoutMs). */
   stuckGraceMs?: number;
   logger?: DirectToolsInvokerLogger;
@@ -215,6 +239,7 @@ export class DirectToolsInvoker {
   private readonly getSettings: () => DirectToolSettings;
   private readonly scrub: (text: string) => string;
   private readonly onAgentStuck: ((agent: any) => void) | undefined;
+  private readonly onDiagnostic: ((entry: DirectToolInvocationDiagnostic) => void) | undefined;
   private readonly logger: DirectToolsInvokerLogger;
   private readonly now: () => number;
   private readonly uuid: () => string;
@@ -233,6 +258,7 @@ export class DirectToolsInvoker {
     this.getSettings = options.getSettings;
     this.scrub = options.scrub;
     this.onAgentStuck = typeof options.onAgentStuck === 'function' ? options.onAgentStuck : undefined;
+    this.onDiagnostic = typeof options.onDiagnostic === 'function' ? options.onDiagnostic : undefined;
     this.stuckGraceMsOption = typeof options.stuckGraceMs === 'number' && Number.isFinite(options.stuckGraceMs) && options.stuckGraceMs >= 0
       ? options.stuckGraceMs
       : undefined;
@@ -704,9 +730,9 @@ export class DirectToolsInvoker {
     status: string,
     text: string,
   ): string {
+    // L-4: mossName comes from the MCP tool-call name; scrub it and bound to 64 code points.
+    let safeMossName = '';
     try {
-      // L-4: mossName comes from the MCP tool-call name; scrub it and bound to 64 code points.
-      let safeMossName = '';
       try {
         const scrubbed = this.scrub(typeof mossName === 'string' ? mossName : String(mossName ?? ''));
         safeMossName = typeof scrubbed === 'string' ? scrubbed : '';
@@ -714,15 +740,44 @@ export class DirectToolsInvoker {
         safeMossName = '';
       }
       safeMossName = truncateCodePoints(safeMossName, 64);
+    } catch {
+      safeMossName = '';
+    }
+    // Timed and measured once; the debug record and the observer share these values.
+    let durationMs = 0;
+    try {
+      durationMs = Math.max(0, this.now() - startedAt);
+    } catch {
+      durationMs = 0;
+    }
+    let outputCodePoints = 0;
+    try {
+      outputCodePoints = Array.from(text).length;
+    } catch {
+      outputCodePoints = 0;
+    }
+    const safeRealName = typeof realName === 'string' ? realName : '';
+    try {
       this.logger.debug?.('dsh-moss-concertante: direct tool call', {
         mossName: safeMossName,
-        name: realName ?? '',
-        durationMs: Math.max(0, this.now() - startedAt),
+        name: safeRealName,
+        durationMs,
         status,
-        outputCodePoints: Array.from(text).length,
+        outputCodePoints,
       });
     } catch {
       /* diagnostics must never affect the call */
+    }
+    try {
+      this.onDiagnostic?.({
+        mossName: safeMossName,
+        realName: safeRealName,
+        durationMs,
+        status,
+        outputCodePoints,
+      });
+    } catch {
+      /* observer must never affect the call */
     }
     return text;
   }

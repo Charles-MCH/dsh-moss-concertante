@@ -151,13 +151,13 @@ test('foregroundToolCalls: records name/time/duration/flags/output length/submit
     const waitSubmitted = (n) => waitUntil(() => conn.submitted.length >= n, { timeoutMs: 5000, intervalMs: 5 });
 
     // 1) dsh_tasks on an empty task table (valid args; tool ran; output submitted).
-    emitCall('call_tasks_1', 'dsh_tasks', '{}', 'run-tool-1');
+    emitCall('call_tasks_1', 'concertante_voice_tasks', '{}', 'run-tool-1');
     await waitSubmitted(1);
     let state = await manager.getState();
     let calls = mossDiag(state).foregroundToolCalls;
     assert.equal(calls.length, 1);
     let entry = calls[0];
-    assert.equal(entry.name, 'dsh_tasks');
+    assert.equal(entry.name, 'concertante_voice_tasks');
     assert.equal(entry.callId, 'call_tasks_1');
     assert.equal(entry.responseId, 'run-tool-1');
     assert.equal(typeof entry.at, 'number');
@@ -179,12 +179,12 @@ test('foregroundToolCalls: records name/time/duration/flags/output length/submit
     assert.equal(moss1.includes('本地任务表为空'), false, 'tool output text must not appear in diagnostics');
 
     // 2) dsh_session_select with a secret-bearing sessionId: returned in output text, never in diagnostics.
-    emitCall('call_select_1', 'dsh_session_select', JSON.stringify({ sessionId: `sess-${SECRET_ARG}` }));
+    emitCall('call_select_1', 'concertante_voice_session_select', JSON.stringify({ sessionId: `sess-${SECRET_ARG}` }));
     await waitSubmitted(2);
     state = await manager.getState();
     calls = mossDiag(state).foregroundToolCalls;
     entry = calls[1];
-    assert.equal(entry.name, 'dsh_session_select');
+    assert.equal(entry.name, 'concertante_voice_session_select');
     assert.equal(entry.callId, 'call_select_1');
     assert.equal(entry.found, true);
     assert.equal(entry.argsValid, true);
@@ -197,11 +197,11 @@ test('foregroundToolCalls: records name/time/duration/flags/output length/submit
     assert.equal(JSON.stringify(mossDiag(state)).includes(API_KEY), false);
 
     // 3) invalid JSON arguments -> argsValid false, ok false, errorCode invalid-arguments, output still submitted.
-    emitCall('call_bad_args', 'dsh_tasks', '{not-json');
+    emitCall('call_bad_args', 'concertante_voice_tasks', '{not-json');
     await waitSubmitted(3);
     state = await manager.getState();
     entry = mossDiag(state).foregroundToolCalls[2];
-    assert.equal(entry.name, 'dsh_tasks');
+    assert.equal(entry.name, 'concertante_voice_tasks');
     assert.equal(entry.argsValid, false);
     assert.equal(entry.ok, false);
     assert.equal(entry.errorCode, 'invalid-arguments');
@@ -225,12 +225,12 @@ test('foregroundToolCalls: records name/time/duration/flags/output length/submit
 
     // 5) submit failure -> submitted false + errorCode with the failure reason.
     conn.submitImpl = async (id) => ({ ok: false, callId: id, reason: 'not-connected' });
-    emitCall('call_submit_fail', 'dsh_tasks', '{}');
+    emitCall('call_submit_fail', 'concertante_voice_tasks', '{}');
     await waitSubmitted(5);
     conn.submitImpl = null;
     state = await manager.getState();
     entry = mossDiag(state).foregroundToolCalls[4];
-    assert.equal(entry.name, 'dsh_tasks');
+    assert.equal(entry.name, 'concertante_voice_tasks');
     assert.equal(entry.ok, true, 'the tool itself ran');
     assert.equal(entry.submitted, false);
     assert.equal(entry.errorCode, 'submit-not-connected');
@@ -249,14 +249,14 @@ test('foregroundToolCalls: records name/time/duration/flags/output length/submit
 
     // 6) bounded ring: 70 more calls -> the ring keeps only the newest 64.
     const base = conn.submitted.length;
-    for (let i = 0; i < 70; i += 1) emitCall(`call_ring_${i}`, 'dsh_tasks', '{}');
+    for (let i = 0; i < 70; i += 1) emitCall(`call_ring_${i}`, 'concertante_voice_tasks', '{}');
     await waitUntil(() => conn.submitted.length >= base + 70, { timeoutMs: 15000, intervalMs: 10 });
     state = await manager.getState();
     calls = mossDiag(state).foregroundToolCalls;
     assert.equal(calls.length, 64, 'bounded ring of 64');
     assert.equal(calls[0].callId, 'call_ring_6', 'oldest entries are evicted first');
     assert.equal(calls[63].callId, 'call_ring_69');
-    assert.equal(calls.every((c) => c.name === 'dsh_tasks' && c.submitted === true), true);
+    assert.equal(calls.every((c) => c.name === 'concertante_voice_tasks' && c.submitted === true), true);
     await delay(60);
   });
 });

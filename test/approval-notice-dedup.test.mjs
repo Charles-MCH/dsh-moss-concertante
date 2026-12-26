@@ -591,7 +591,7 @@ test('approval dedup full chain: two pending approvals each announce once (concr
     // Synchronous checks: before any further sessions.wait can return.
     assert.equal(approvalTask.status, 'running', 'the last approval flips waiting_user -> running immediately');
     assert.ok(emittedStatuses.includes('running'), 'task-updated(running) is emitted immediately');
-    assert.equal(taskToView(approvalTask).status, 'running', 'dsh_tasks view already reports running');
+    assert.equal(taskToView(approvalTask).status, 'running', 'concertante_voice_tasks view already reports running');
     assert.equal(manager.bridge.hasPendingForSession('s1'), false);
     assert.deepEqual(dsh.record('s1').pendingInput, ['approval'], 'status changed before the target session state / next wait changed');
 

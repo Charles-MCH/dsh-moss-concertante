@@ -43,7 +43,7 @@ const T0 = Date.now();
 const ms = () => Date.now() - T0;
 const consoleLines = [];
 const logs = [];
-const out = { probe: 'P11b', title: '真实语音上行触发：模型回复 / 真实 delegation / 真实 dsh_sessions 工具调用（全量时间线）', startedAt: nowIso(), config: { mossUrl, mossModel, transport: 'GlobalVoiceManager.sendAudioFrame -> MossConnection.sendAudioFrame (raw PCM16 640B/20ms frames)' }, evidence: { phases: [] }, checks: [], processIssues: [], warnings: [], fatal: null };
+const out = { probe: 'P11b', title: '真实语音上行触发：模型回复 / 真实 delegation / 真实 concertante_voice_sessions 工具调用（全量时间线）', startedAt: nowIso(), config: { mossUrl, mossModel, transport: 'GlobalVoiceManager.sendAudioFrame -> MossConnection.sendAudioFrame (raw PCM16 640B/20ms frames)' }, evidence: { phases: [] }, checks: [], processIssues: [], warnings: [], fatal: null };
 
 function scrubText(value) {
   let s = typeof value === 'string' ? value : value === undefined || value === null ? '' : String(value);
@@ -361,10 +361,10 @@ try {
         dsh.userMessage(sessionId, { rpcId: requestId, text: text ?? '' });
         const agent = dsh.agent(sessionId);
         let progressToolVisible = false;
-        try { await waitUntil(() => dsh.tools.isVisible(agent, 'voice_report_progress'), { timeoutMs: 1500, intervalMs: 10 }); progressToolVisible = true; } catch { progressToolVisible = false; }
+        try { await waitUntil(() => dsh.tools.isVisible(agent, 'concertante_backend_report_progress'), { timeoutMs: 1500, intervalMs: 10 }); progressToolVisible = true; } catch { progressToolVisible = false; }
         if (progressToolVisible) {
-          const pr = await dsh.tools.invoke(agent, 'voice_report_progress', { text: '正在处理语音派发的任务' });
-          dshScript.push({ ms: ms(), kind: 'voice_report_progress', ok: pr?.ok === true });
+          const pr = await dsh.tools.invoke(agent, 'concertante_backend_report_progress', { text: '正在处理语音派发的任务' });
+          dshScript.push({ ms: ms(), kind: 'concertante_backend_report_progress', ok: pr?.ok === true });
         }
         await delay(250);
         dsh.assistantMessage(sessionId, { turn, text: ASSISTANT_TEXT });
@@ -419,7 +419,7 @@ try {
     check('voice.delegation.real-server-created', Boolean(realDelegation.delegationId), `phase=${realDelegation.phaseId} delegationId=${realDelegation.delegationId} objective=${previewString(String(realDelegation.objective ?? ''), 100)}`);
     check('voice.delegation.executor-completed', task?.status === 'completed', `task.status=${task?.status ?? 'missing'} target=${task?.targetSessionId ?? '-'}`);
     check('voice.delegation.result-from-fake-target', typeof task?.result === 'string' && task.result.includes('p11b-fake-result'), previewString(String(task?.result ?? ''), 140));
-    check('voice.delegation.progress-from-voice_report_progress', Array.isArray(task?.progress) && task.progress.some((p) => String(p.text).includes('正在处理语音派发的任务')), `progress entries=${task?.progress?.length ?? 0}`);
+    check('voice.delegation.progress-from-concertante_backend_report_progress', Array.isArray(task?.progress) && task.progress.some((p) => String(p.text).includes('正在处理语音派发的任务')), `progress entries=${task?.progress?.length ?? 0}`);
     check('voice.delegation.progress-append-sent', appends.some((a) => a.status === 'in_progress'), appends.filter((a) => a.status === 'in_progress').map((a) => `${a.outcome}${a.rejectCode ? '(' + a.rejectCode + ')' : ''}@${a.rttMs ?? '-'}ms`).join(','));
     check('voice.delegation.final-append-sent', appends.some((a) => a.status === 'completed' && a.contentPreview.includes('p11b-fake-result')), appends.filter((a) => a.status === 'completed').map((a) => `${a.outcome}${a.rejectCode ? '(' + a.rejectCode + ')' : ''}@${a.rttMs ?? '-'}ms`).join(','));
     const ackedAll = appends.length > 0 && appends.every((a) => a.outcome === 'acked');
@@ -431,16 +431,16 @@ try {
   }
 
   // ---------------- Phase C: real dsh_sessions function call via TTS ----------------
-  const phaseC = await promptPhase('C_tool', 'p11_sessions', '请调用 dsh_sessions 工具，列出当前白名单里的所有会话。', { firstActivityMs: 18000, quietMs: 2500, maxTurnMs: 28000 });
+  const phaseC = await promptPhase('C_tool', 'p11_sessions', '请调用 concertante_voice_sessions 工具，列出当前白名单里的所有会话。', { firstActivityMs: 18000, quietMs: 2500, maxTurnMs: 28000 });
   const calls = callDetails();
-  const toolCall = calls.find((c) => c.ms >= phaseC.startedAtMs) ?? calls.find((c) => c.name === 'dsh_sessions') ?? null;
+  const toolCall = calls.find((c) => c.ms >= phaseC.startedAtMs) ?? calls.find((c) => c.name === 'concertante_voice_sessions') ?? null;
   out.evidence.functionCalls = calls;
   out.evidence.tool = { phase: phaseC, toolCall, allFunctionCalls: calls };
   check('voice.tool.real-function-call-received', calls.length > 0, calls.map((c) => `${c.ms}:${c.name}(${c.callId})`).join(', ') || 'none');
   if (toolCall) {
     const sub = toolCall.submission;
     const output = sub?.outputPreview ?? toolCall.itemCreateOutputPreview ?? '';
-    check('voice.tool.dsh_sessions-executed-and-whitelisted', Boolean(sub) && /"sessionId"\s*:\s*"s1"/.test(output) && !/"sessionId"\s*:\s*"s2"/.test(output), sub ? `outputChars=${sub.outputChars} preview=${previewString(output, 140)}` : 'no submitToolResult for a real call');
+    check('voice.tool.concertante_voice_sessions-executed-and-whitelisted', Boolean(sub) && /"sessionId"\s*:\s*"s1"/.test(output) && !/"sessionId"\s*:\s*"s2"/.test(output), sub ? `outputChars=${sub.outputChars} preview=${previewString(output, 140)}` : 'no submitToolResult for a real call');
     check('voice.tool.function_call_output-sent', toolCall.itemCreateMs !== null, `itemCreateMs=${toolCall.itemCreateMs}`);
     check('voice.tool.conversation.item.created-echo', toolCall.echoMs !== null, `callId=${toolCall.callId} echoMs=${toolCall.echoMs}`);
     check('voice.tool.response.create-sent', toolCall.responseCreateMs !== null, `responseCreateMs=${toolCall.responseCreateMs}`);

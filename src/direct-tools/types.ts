@@ -86,17 +86,19 @@ export interface DirectToolSettings {
 }
 
 /**
- * The six foreground MOSS control tools registered by this plugin. Direct
+ * The eight foreground MOSS control tools registered by this plugin. Direct
  * tools must never take one of these names (nor the MOSS reserved name
  * `run_code`); the alias pass appends a short hash instead.
  */
 export const MOSS_CONTROL_TOOL_NAMES: readonly string[] = Object.freeze([
-  'dsh_sessions',
-  'dsh_session_select',
-  'dsh_session_create',
-  'dsh_tasks',
-  'dsh_pending_receipts',
-  'dsh_answer_question',
+  'concertante_voice_sessions',
+  'concertante_voice_session_select',
+  'concertante_voice_session_create',
+  'concertante_voice_tasks',
+  'concertante_voice_pending_receipts',
+  'concertante_voice_answer_question',
+  'concertante_voice_task_cancel',
+  'concertante_voice_task_update',
 ]);
 
 /** Names reserved by the MOSS protocol itself. */
@@ -105,7 +107,7 @@ export const MOSS_RESERVED_TOOL_NAMES: readonly string[] = Object.freeze(['run_c
 export const DIRECT_TOOL_SETTINGS_LIMITS = Object.freeze({
   timeoutMs: Object.freeze({ min: 500, max: 8000, default: 2500 }),
   maxOutputCodePoints: Object.freeze({ min: 200, max: 4000, default: 800 }),
-  /** Storage bound for the persisted allowlist (at most 122 can ever be active). */
+  /** Storage bound for the persisted allowlist (at most 120 can ever be active). */
   maxTools: 512,
   /** Storage bound for the persisted reviewed-name list. */
   maxReviewed: 2000,

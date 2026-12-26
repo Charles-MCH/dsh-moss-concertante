@@ -36,12 +36,14 @@ const { DEFAULT_PROFILE } = await import('../src/types.ts');
 
 const API_KEY = 'sk-test-direct-tools';
 const FOREGROUND_NAMES = [
-  'dsh_sessions',
-  'dsh_session_select',
-  'dsh_session_create',
-  'dsh_tasks',
-  'dsh_pending_receipts',
-  'dsh_answer_question',
+  'concertante_voice_sessions',
+  'concertante_voice_session_select',
+  'concertante_voice_session_create',
+  'concertante_voice_tasks',
+  'concertante_voice_pending_receipts',
+  'concertante_voice_answer_question',
+  'concertante_voice_task_cancel',
+  'concertante_voice_task_update',
 ];
 const SPOKEN_SUFFIX = '（语音直供：结果会被朗读，请简短转述）';
 
@@ -1152,7 +1154,7 @@ test('manager direct tools: master switch off adds no tools and creates no Agent
   });
   await manager.ensureReady();
 
-  // Default off: configure tool list is exactly the six foreground control tools.
+  // Default off: configure tool list is exactly the eight foreground control tools.
   let configure = manager.buildConfigureOptions(DEFAULT_PROFILE);
   assert.deepEqual(configure.tools.map((tool) => tool.name), FOREGROUND_NAMES);
   await manager.prepareDirectTools();
@@ -1174,7 +1176,7 @@ test('manager direct tools: master switch off adds no tools and creates no Agent
   assert.equal(dsh.createdAgents.length, 1);
   configure = manager.buildConfigureOptions(DEFAULT_PROFILE);
   const names = configure.tools.map((tool) => tool.name);
-  assert.equal(names.length, 7);
+  assert.equal(names.length, 9);
   for (const control of FOREGROUND_NAMES) assert.ok(names.includes(control));
   assert.equal(names.includes('demo_lookup'), true, 'MOSS sees the alias, not the hyphenated real name');
   assert.equal(names.includes('demo-lookup'), false);
@@ -1466,8 +1468,8 @@ test('manager direct tools: 128-tool ceiling drops excess direct tools with a wa
   manager.directToolsOffer = manager.buildDirectToolOffer(fakeCatalog, listerEntries);
   const configure = manager.buildConfigureOptions(DEFAULT_PROFILE);
   assert.equal(configure.tools.length, 128);
-  assert.equal(configure.tools.filter((tool) => tool.name.startsWith('cap_tool_')).length, 122);
-  assert.equal(configure.tools.filter((tool) => FOREGROUND_NAMES.includes(tool.name)).length, 6);
+  assert.equal(configure.tools.filter((tool) => tool.name.startsWith('cap_tool_')).length, 120);
+  assert.equal(configure.tools.filter((tool) => FOREGROUND_NAMES.includes(tool.name)).length, 8);
   assert.equal(
     records.warn.some((args) => args[0] === 'dsh-moss-concertante: direct tools exceed the MOSS tool ceiling; excess dropped'),
     true,
@@ -1574,11 +1576,11 @@ test('e2e direct tools: MOSS session.update offers the alias; function_call runs
   const snapshot = await manager.startCall();
   assert.equal(snapshot.state, 'attached');
 
-  // configure offers six control tools + the direct tool (alias + spoken suffix + original schema).
+  // configure offers eight control tools + the direct tool (alias + spoken suffix + original schema).
   await waitUntil(() => mock.received('session.update').length >= 1, { timeoutMs: 4000, intervalMs: 10 });
   const patch = mock.received('session.update')[0].frame.session;
   const toolNames = patch.tools.map((tool) => tool.name);
-  assert.equal(toolNames.length, 7, JSON.stringify(toolNames));
+  assert.equal(toolNames.length, 9, JSON.stringify(toolNames));
   for (const control of FOREGROUND_NAMES) assert.ok(toolNames.includes(control));
   assert.ok(toolNames.includes('demo_weather'));
   const offered = patch.tools.find((tool) => tool.name === 'demo_weather');
@@ -1621,7 +1623,7 @@ test('e2e direct tools: MOSS session.update offers the alias; function_call runs
   assert.equal(directDbg[0].status, 'ok');
   assert.equal(JSON.stringify(records).includes('上海'), false, 'tool output/arguments never in diagnostics');
 
-  // A name outside the six controls and outside the direct mapping keeps the old unknown prompt.
+  // A name outside the eight controls and outside the direct mapping keeps the old unknown prompt.
   mock.injectFunctionCall({ callId: 'call_unknown_name', name: 'not_a_direct_tool', arguments: '{}' });
   await waitUntil(
     () => mock.received('conversation.item.create').some((entry) => entry.frame.item?.call_id === 'call_unknown_name'),
@@ -1631,7 +1633,7 @@ test('e2e direct tools: MOSS session.update offers the alias; function_call runs
     .find((entry) => entry.frame.item?.call_id === 'call_unknown_name').frame.item;
   assert.equal(unknownItem.type, 'function_call_output');
   assert.match(unknownItem.output, /^未知工具：not_a_direct_tool/);
-  assert.match(unknownItem.output, /dsh_sessions/);
+  assert.match(unknownItem.output, /concertante_voice_sessions/);
 
   // Normal stop + unload cleans the dedicated Agent and its guard.
   await manager.stopCall();

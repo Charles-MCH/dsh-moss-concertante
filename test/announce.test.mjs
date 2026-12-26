@@ -247,8 +247,8 @@ function makeFlakyStore(dir) {
 
 test('announce tool shape: DSH name contract, Chinese description, strict text/urgent/dedupeKey schema, canonical output', () => {
   const tool = createMossAnnounceTool({});
-  assert.equal(tool.name, 'moss_announce');
-  assert.equal(MOSS_ANNOUNCE_TOOL_NAME, 'moss_announce');
+  assert.equal(tool.name, 'concertante_backend_announce');
+  assert.equal(MOSS_ANNOUNCE_TOOL_NAME, 'concertante_backend_announce');
   assert.match(tool.name, /^[A-Za-z0-9_-]{1,64}$/);
   assert.equal(tool.description, MOSS_ANNOUNCE_DESCRIPTION);
   for (const phrase of ['MOSS 语音前台', '口播', '定时提醒', '结果转达', '白名单', '不是给其他会话发消息', '不是任务派发']) {
@@ -1352,7 +1352,7 @@ function mockOptions() {
   };
 }
 
-test('announce wiring: index.apply registers moss_announce on ctx.tools; real whitelist/title/scrub ports queue a scrubbed prefixed record; fiber unload unregisters and disposes', async () => {
+test('announce wiring: index.apply registers concertante_backend_announce on ctx.tools; real whitelist/title/scrub ports queue a scrubbed prefixed record; fiber unload unregisters and disposes', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'moss-announce-apply-'));
   let fake = null;
   try {
@@ -1375,16 +1375,16 @@ test('announce wiring: index.apply registers moss_announce on ctx.tools; real wh
     fake = createPluginCtx(dsh, logger);
     const manager = indexMod.apply(fake.ctx, { dataDir: dir });
     await manager.ensureReady();
-    const definition = dsh.tools.definitions.get('moss_announce');
-    assert.ok(definition, 'moss_announce must be registered on the Host ctx.tools');
+    const definition = dsh.tools.definitions.get('concertante_backend_announce');
+    assert.ok(definition, 'concertante_backend_announce must be registered on the Host ctx.tools');
     assert.equal(definition, manager.mossAnnounceTool);
-    assert.equal(dsh.tools.registerCalls.some((tool) => tool.name === 'moss_announce'), true);
+    assert.equal(dsh.tools.registerCalls.some((tool) => tool.name === 'concertante_backend_announce'), true);
     assert.deepEqual(definition.parameters.required, ['text']);
     assert.equal(definition.parameters.additionalProperties, false);
 
     // Caller identity is exec.agent.id (DSH Agent.id === SessionId). Non-whitelisted → fixed refusal, no queue.
     const outsiderText = '外部会话正文-WIRING-OUTSIDE';
-    const denied = await dsh.tools.dispatch(definition, { id: 'not-whitelisted' }, 'moss_announce', { text: outsiderText });
+    const denied = await dsh.tools.dispatch(definition, { id: 'not-whitelisted' }, 'concertante_backend_announce', { text: outsiderText });
     assert.equal(denied.ok, false);
     assert.equal(denied.error.message, ANNOUNCE_NOT_WHITELISTED_MESSAGE);
     assert.equal(JSON.stringify(logs).includes('WIRING-OUTSIDE'), false);
@@ -1392,7 +1392,7 @@ test('announce wiring: index.apply registers moss_announce on ctx.tools; real wh
 
     // Whitelisted caller, no live call → queued. Real scrub replaces the MOSS key; real title comes from the snapshots.
     const secretText = `提醒：不要把 ${API_KEY} 发出去`;
-    const res = await dsh.tools.dispatch(definition, { id: 's1' }, 'moss_announce', { text: secretText, urgent: true, dedupeKey: 'wiring-key' });
+    const res = await dsh.tools.dispatch(definition, { id: 's1' }, 'concertante_backend_announce', { text: secretText, urgent: true, dedupeKey: 'wiring-key' });
     assert.equal(res.ok, true, JSON.stringify(res));
     assert.deepEqual(res.value, { status: 'queued', message: ANNOUNCE_QUEUED_MESSAGE });
     const file = JSON.parse(await readFile(path.join(dir, ANNOUNCE_QUEUE_FILE), 'utf8'));
@@ -1414,7 +1414,7 @@ test('announce wiring: index.apply registers moss_announce on ctx.tools; real wh
     // Plugin fiber unload: tool unregistered + manager/queue service disposed.
     await fake.disposeEffects();
     fake = null;
-    assert.equal(dsh.tools.definitions.has('moss_announce'), false);
+    assert.equal(dsh.tools.definitions.has('concertante_backend_announce'), false);
     assert.equal(manager.announceService.isDisposed, true);
     await assert.rejects(
       () => definition.execute({ text: '卸载后' }, { agent: { id: 's1' }, signal: new AbortController().signal }),
@@ -1468,11 +1468,11 @@ test('announce readiness wiring: a call before credentials resolve waits for the
     };
     const manager = indexMod.apply(fake.ctx, { dataDir: dir });
     // Do NOT await manager.ensureReady(): this is the exact window of Medium-1.
-    const definition = dsh.tools.definitions.get('moss_announce');
-    assert.ok(definition, 'moss_announce is registered synchronously by index.apply');
+    const definition = dsh.tools.definitions.get('concertante_backend_announce');
+    assert.ok(definition, 'concertante_backend_announce is registered synchronously by index.apply');
     const sentinel = '就绪前正文-READY-SECRET-777';
     const started = Date.now();
-    const early = await dsh.tools.dispatch(definition, { id: 's1' }, 'moss_announce', {
+    const early = await dsh.tools.dispatch(definition, { id: 's1' }, 'concertante_backend_announce', {
       text: `提醒 ${sentinel}`,
       dedupeKey: 'ready-key',
     });
@@ -1489,7 +1489,7 @@ test('announce readiness wiring: a call before credentials resolve waits for the
     // clock window: the rejected call consumed no budget) is now scrubbed & queued.
     releaseCredentials();
     await manager.ensureReady();
-    const late = await dsh.tools.dispatch(definition, { id: 's1' }, 'moss_announce', {
+    const late = await dsh.tools.dispatch(definition, { id: 's1' }, 'concertante_backend_announce', {
       text: `提醒 ${sentinel} ${API_KEY}`,
       dedupeKey: 'ready-key',
     });
