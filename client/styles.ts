@@ -466,7 +466,12 @@ div.mlg-root > * { pointer-events: auto; }
 }
 .mlg-direct-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .mlg-direct-group-title { font-size: 13px; font-weight: 600; color: var(--mlg-text); }
+.mlg-direct-group-toggle { flex: 1 1 auto; justify-content: space-between; font-size: 13px; }
+.mlg-direct-group-toggle-text { min-width: 0; overflow-wrap: anywhere; }
+.mlg-direct-group-body { display: flex; flex-direction: column; gap: 6px; }
+.mlg-direct-group-body[hidden] { display: none; }
 .mlg-direct-group-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mlg-direct-more { align-self: flex-start; }
 .mlg-direct-row { align-items: flex-start; cursor: pointer; }
 .mlg-direct-row[data-disabled="true"] { cursor: not-allowed; opacity: 0.75; }
 .mlg-direct-row-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }

@@ -5,7 +5,16 @@
  * The voice foreground can relay ordinary questions, but approvals are always
  * decided here (or on a paired phone) by an explicit click.
  */
-import { approvalFacts, buildAnswers, clipText, emptyDraft, oneLine, setCustom, toggleOption, type AnswerDraft } from './pure';
+import {
+  approvalFacts,
+  buildAnswers,
+  clipText,
+  createCustomAnswerHandler,
+  emptyDraft,
+  oneLine,
+  toggleOption,
+  type AnswerDraft,
+} from './pure';
 import { h, React, type ReactElement } from './react';
 import type { VoiceStore } from './store';
 import type { VoiceApi } from './api';
@@ -121,8 +130,9 @@ function QuestionCard({ entry, api, store, t }: InteractionCardProps): ReactElem
           value: draft.custom[question.id] ?? '',
           placeholder: options.length === 0 ? t('interaction.question.customFree') : t('interaction.question.custom'),
           'aria-label': options.length === 0 ? t('interaction.question.customFree') : t('interaction.question.custom'),
-          onChange: (event: { currentTarget: HTMLTextAreaElement }) =>
-            setDraft((current) => setCustom(current, question.id, event.currentTarget.value)),
+          // High: read event.currentTarget.value synchronously; React nulls
+          // currentTarget after dispatch while the updater runs later.
+          onChange: createCustomAnswerHandler(question.id, setDraft),
         }),
       );
     }),

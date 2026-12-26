@@ -43,6 +43,8 @@ export const DIRECT_TOOLS_MAX_CATALOG_ENTRIES = 2000;
 export const DIRECT_TOOL_NAME_MAX_CODE_POINTS = 256;
 /** Descriptions are truncated for display (full text stays in the hover title). */
 export const DIRECT_TOOL_DESCRIPTION_MAX_CHARS = 160;
+/** An expanded group previews at most this many rows before "show all". */
+export const DIRECT_TOOL_GROUP_ROW_LIMIT = 10;
 
 export const DIRECT_TOOLS_DEFAULT_SETTINGS: DirectToolsSettings = {
   enabled: false,
@@ -341,6 +343,45 @@ export function directToolGroupTitle(group: Pick<DirectToolGroup, 'kind' | 'sour
   }
 }
 
+/** Per-group fold state kept in the card: a key is present only when expanded. */
+export type DirectToolGroupExpansion = Readonly<Record<string, boolean>>;
+
+export function isDirectToolGroupExpanded(expansion: DirectToolGroupExpansion, key: string): boolean {
+  return expansion[key] === true;
+}
+
+/** Flip one group; groups start collapsed (absent from the map) and folding keeps the map clean. */
+export function toggleDirectToolGroupExpanded(expansion: DirectToolGroupExpansion, key: string): Record<string, boolean> {
+  if (expansion[key] === true) {
+    const next: Record<string, boolean> = { ...expansion };
+    delete next[key];
+    return next;
+  }
+  return { ...expansion, [key]: true };
+}
+
+/** True only when there is at least one group and every current group is expanded. */
+export function areAllDirectToolGroupsExpanded(keys: readonly string[], expansion: DirectToolGroupExpansion): boolean {
+  return keys.length > 0 && keys.every((key) => expansion[key] === true);
+}
+
+/**
+ * The summary-row switch: if every current group is expanded, collapse them
+ * all (empty map); otherwise expand every current group. Unknown/stale keys
+ * are dropped so only current groups remain in the state map.
+ */
+export function toggleAllDirectToolGroups(keys: readonly string[], expansion: DirectToolGroupExpansion): Record<string, boolean> {
+  if (areAllDirectToolGroupsExpanded(keys, expansion)) return {};
+  const next: Record<string, boolean> = {};
+  for (const key of keys) next[key] = true;
+  return next;
+}
+
+/** Rows rendered for one expanded group: first 10 until "show all" is on. */
+export function visibleDirectToolGroupEntries<T>(entries: readonly T[], showAll: boolean): T[] {
+  return showAll ? [...entries] : entries.slice(0, DIRECT_TOOL_GROUP_ROW_LIMIT);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Selection                                                                   */
 /* -------------------------------------------------------------------------- */
@@ -423,6 +464,33 @@ export function toggleToolEnabled(tools: readonly string[], name: string, enable
     return next;
   }
   return next.filter((tool) => tool !== toolName);
+}
+
+export interface DirectToolToggleEvent {
+  /** React nulls this after the event handler returns; read it synchronously. */
+  readonly currentTarget: { readonly checked: boolean } | null;
+}
+
+export type DirectToolToolsPatcher = (transform: (tools: string[]) => string[]) => void;
+
+/**
+ * Build the checkbox onChange handler for one direct-tool row. The checked
+ * value is read synchronously inside the event callback: React sets
+ * `event.currentTarget` to null after dispatch, while `patchTools` may run its
+ * updater later (during a render), so the updater must only close over the
+ * captured primitive. A non-toggleable row never calls `patchTools`.
+ */
+export function createToolToggleHandler(
+  entry: Pick<DirectToolCatalogEntry, 'name'>,
+  toggleable: boolean,
+  patchTools: DirectToolToolsPatcher,
+): (event: DirectToolToggleEvent) => void {
+  return (event) => {
+    const target = event.currentTarget;
+    const next = target === null ? null : target.checked;
+    if (!toggleable || next === null) return;
+    patchTools((tools) => toggleToolEnabled(tools, entry.name, next));
+  };
 }
 
 /* -------------------------------------------------------------------------- */

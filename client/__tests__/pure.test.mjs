@@ -17,6 +17,7 @@ import {
   clipText,
   clampPreviewText,
   COLLAPSED_STORAGE_KEYS,
+  createCustomAnswerHandler,
   decodeBase64Audio,
   emptyDraft,
   formatDuration,
@@ -185,6 +186,35 @@ test('toggleOption keeps one label for single choice and toggles for multi', () 
   draft = toggleOption(draft, multi, 'B');
   draft = toggleOption(draft, multi, 'A');
   assert.deepEqual(draft.selected.q2, ['B']);
+});
+
+test('createCustomAnswerHandler captures the textarea value before React nulls currentTarget', () => {
+  const updaters = [];
+  const handler = createCustomAnswerHandler('q1', (updater) => updaters.push(updater));
+  const event = { currentTarget: { value: 'typed answer' } };
+  handler(event);
+  event.currentTarget = null; // React does this right after the handler returns
+  assert.equal(updaters.length, 1);
+  let draft;
+  assert.doesNotThrow(() => {
+    draft = updaters[0](emptyDraft());
+  });
+  assert.equal(draft.custom.q1, 'typed answer');
+  assert.doesNotThrow(() => updaters[0](emptyDraft()), 'the updater stays safe when run again later');
+
+  // A later event captures its own value independently.
+  const second = { currentTarget: { value: 'next answer' } };
+  handler(second);
+  second.currentTarget = null;
+  draft = updaters[1](draft);
+  assert.equal(draft.custom.q1, 'next answer');
+  assert.equal(updaters[0](emptyDraft()).custom.q1, 'typed answer', 'an earlier updater keeps its own captured text');
+
+  // A null target at call time is a safe no-op.
+  const ignored = [];
+  const nullHandler = createCustomAnswerHandler('q1', (updater) => ignored.push(updater));
+  assert.doesNotThrow(() => nullHandler({ currentTarget: null }));
+  assert.equal(ignored.length, 0);
 });
 
 test('buildAnswers mirrors the Host question schema', () => {

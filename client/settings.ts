@@ -40,11 +40,14 @@ import {
   type ProfileIssue,
 } from './pure';
 import {
+  areAllDirectToolGroupsExpanded,
   buildDirectToolsPatch,
   bulkSelectGroup,
   clearGroupSelection,
+  createToolToggleHandler,
   DIRECT_TOOL_CONTROL_TOOL_COUNT,
   DIRECT_TOOL_DESCRIPTION_MAX_CHARS,
+  DIRECT_TOOL_GROUP_ROW_LIMIT,
   DIRECT_TOOL_MOSS_LIMIT,
   DIRECT_TOOLS_MAX_CATALOG_ENTRIES,
   DIRECT_TOOLS_MAX_OUTPUT_RANGE,
@@ -61,8 +64,11 @@ import {
   normalizeDirectToolCatalog,
   parseDirectToolInteger,
   readDirectToolsSettings,
-  toggleToolEnabled,
+  toggleAllDirectToolGroups,
+  toggleDirectToolGroupExpanded,
   truncateDirectToolDescription,
+  isDirectToolGroupExpanded,
+  visibleDirectToolGroupEntries,
   type DirectToolBadgeKind,
 } from './direct-tools';
 import { useCollapsedPref } from './prefs';
@@ -1508,6 +1514,11 @@ function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { sett
   const [busy, setBusy] = React.useState<'save' | 'review' | null>(null);
   const [message, setMessage] = React.useState<Message | null>(null);
   const [bulkNotices, setBulkNotices] = React.useState<Record<string, number>>({});
+  // Group folding is view-only local state keyed by group.key; every group
+  // starts collapsed, including groups that already have checked tools.
+  const [expandedGroups, setExpandedGroups] = React.useState<Record<string, boolean>>({});
+  // Per-group "show all" switch for groups longer than the 10-row preview.
+  const [showAllGroups, setShowAllGroups] = React.useState<Record<string, boolean>>({});
   const seededFingerprint = React.useRef<string | null>(configFingerprint);
   // 'full' (normal Save) re-seeds the whole draft from the fresh Host view.
   // 'reviewed' (「我已评审当前工具」) only adopts the reviewed list so other
@@ -1602,6 +1613,8 @@ function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { sett
 
   const editable = draft.enabled && busy === null;
   const counts = catalog === null ? null : directToolCounts(catalog, draft.tools);
+  const groupKeys = groups.map((group) => group.key);
+  const allGroupsExpanded = areAllDirectToolGroupsExpanded(groupKeys, expandedGroups);
   const limitExceeded = directToolLimitExceeded(draft.tools.length);
   const timeoutValue = parseDirectToolInteger(timeoutText, DIRECT_TOOLS_TIMEOUT_RANGE);
   const maxOutputValue = parseDirectToolInteger(maxOutputText, DIRECT_TOOLS_MAX_OUTPUT_RANGE);
@@ -1749,14 +1762,29 @@ function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { sett
                 : t('settings.directTools.countDisabled', { checked: counts.enabled }),
             ),
             h(
-              Button,
-              {
-                size: 'sm',
-                busy: busy === 'review',
-                disabled: busy !== null,
-                onClick: () => void markReviewed(),
-              },
-              t('settings.directTools.markReviewed'),
+              'div',
+              { className: 'mlg-row mlg-wrap' },
+              groups.length === 0
+                ? null
+                : h(
+                  Button,
+                  {
+                    size: 'sm',
+                    variant: 'ghost',
+                    onClick: () => setExpandedGroups((current) => toggleAllDirectToolGroups(groupKeys, current)),
+                  },
+                  allGroupsExpanded ? t('settings.directTools.collapseAll') : t('settings.directTools.expandAll'),
+                ),
+              h(
+                Button,
+                {
+                  size: 'sm',
+                  busy: busy === 'review',
+                  disabled: busy !== null,
+                  onClick: () => void markReviewed(),
+                },
+                t('settings.directTools.markReviewed'),
+              ),
             ),
           ),
         limitExceeded
@@ -1822,39 +1850,80 @@ function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { sett
                       ? h(Banner, { tone: 'info' }, t('settings.directTools.firstRunHint'))
                       : null,
                     groups.length === 0
-                  ? h(Empty, {}, t('settings.directTools.empty'))
-                  : groups.map((group) =>
-                    h(
-                      'div',
-                      {
-                        key: group.key,
-                        className: 'mlg-direct-group',
-                        'data-group-kind': group.kind,
-                        'data-group-source': group.sourceName,
-                      },
-                      h(
-                        'div',
-                        { className: 'mlg-direct-group-head' },
-                        h('span', { className: 'mlg-direct-group-title' }, directToolGroupTitle(group, t)),
-                        h(
+                      ? h(Empty, {}, t('settings.directTools.empty'))
+                      : groups.map((group, index) => {
+                        const expanded = isDirectToolGroupExpanded(expandedGroups, group.key);
+                        const showAll = showAllGroups[group.key] === true;
+                        const bodyId = `mlg-direct-group-${index}-body`;
+                        const checkedCount = group.entries.reduce(
+                          (count, entry) => count + (draft.tools.includes(entry.name) ? 1 : 0),
+                          0,
+                        );
+                        const visibleEntries = visibleDirectToolGroupEntries(group.entries, showAll);
+                        const hasMoreEntries = group.entries.length > DIRECT_TOOL_GROUP_ROW_LIMIT;
+                        return h(
                           'div',
-                          { className: 'mlg-direct-group-actions' },
-                          h(Button, { size: 'sm', disabled: !editable, onClick: () => selectAll(group.entries, group.key) }, t('settings.directTools.bulk.select')),
+                          {
+                            key: group.key,
+                            className: 'mlg-direct-group',
+                            'data-group-kind': group.kind,
+                            'data-group-source': group.sourceName,
+                            'data-expanded': expanded ? 'true' : 'false',
+                          },
                           h(
-                            Button,
-                            { size: 'sm', variant: 'ghost', disabled: !editable, onClick: () => clearGroup(group.entries, group.key) },
-                            t('settings.directTools.bulk.clear'),
+                            'div',
+                            { className: 'mlg-direct-group-head' },
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'mlg-collapse-toggle mlg-direct-group-toggle',
+                                'aria-expanded': expanded,
+                                'aria-controls': bodyId,
+                                title: t(expanded ? 'settings.directTools.collapseGroup' : 'settings.directTools.expandGroup', {
+                                  group: directToolGroupTitle(group, t),
+                                }),
+                                onClick: () => setExpandedGroups((current) => toggleDirectToolGroupExpanded(current, group.key)),
+                              },
+                              h(
+                                'span',
+                                { className: 'mlg-direct-group-toggle-text' },
+                                `${directToolGroupTitle(group, t)} · ${t('settings.directTools.groupCount', {
+                                  checked: checkedCount,
+                                  total: group.entries.length,
+                                })}`,
+                              ),
+                              h('span', { className: 'mlg-collapse-arrow', 'aria-hidden': 'true' }, expanded ? '▾' : '▸'),
+                            ),
                           ),
-                        ),
-                      ),
-                      bulkNotices[group.key] === undefined
-                        ? null
-                        : h(
-                          'div',
-                          { className: 'mlg-small mlg-secondary mlg-direct-bulk-notice', role: 'status' },
-                          t('settings.directTools.bulk.skipped', { count: bulkNotices[group.key] }),
-                        ),
-                      ...group.entries.map((entry) => {
+                          h(
+                            'div',
+                            {
+                              id: bodyId,
+                              className: 'mlg-direct-group-body',
+                              hidden: !expanded,
+                              'data-expanded': expanded ? 'true' : 'false',
+                            },
+                            expanded
+                              ? [
+                                h(
+                                  'div',
+                                  { key: 'actions', className: 'mlg-direct-group-actions' },
+                                  h(Button, { size: 'sm', disabled: !editable, onClick: () => selectAll(group.entries, group.key) }, t('settings.directTools.bulk.select')),
+                                  h(
+                                    Button,
+                                    { size: 'sm', variant: 'ghost', disabled: !editable, onClick: () => clearGroup(group.entries, group.key) },
+                                    t('settings.directTools.bulk.clear'),
+                                  ),
+                                ),
+                                bulkNotices[group.key] === undefined
+                                  ? null
+                                  : h(
+                                    'div',
+                                    { key: 'bulk-notice', className: 'mlg-small mlg-secondary mlg-direct-bulk-notice', role: 'status' },
+                                    t('settings.directTools.bulk.skipped', { count: bulkNotices[group.key] }),
+                                  ),
+                                ...visibleEntries.map((entry) => {
                         const checked = draft.tools.includes(entry.name);
                         const toggleable = isDirectToolToggleable(entry, checked);
                         const rowDisabled = !toggleable || !editable;
@@ -1884,10 +1953,7 @@ function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { sett
                             checked,
                             disabled: rowDisabled,
                             'aria-label': displayName,
-                            onChange: (event: { currentTarget: HTMLInputElement }) => {
-                              if (!toggleable) return;
-                              patchTools((tools) => toggleToolEnabled(tools, entry.name, event.currentTarget.checked));
-                            },
+                            onChange: createToolToggleHandler(entry, toggleable, patchTools),
                           }),
                           h(
                             'span',
@@ -1921,10 +1987,28 @@ function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { sett
                             ),
                           ),
                         );
+                                }),
+                                hasMoreEntries
+                                  ? h(
+                                    Button,
+                                    {
+                                      key: 'more',
+                                      size: 'sm',
+                                      variant: 'ghost',
+                                      className: 'mlg-direct-more',
+                                      onClick: () => setShowAllGroups((current) => ({ ...current, [group.key]: !showAll })),
+                                    },
+                                    showAll
+                                      ? t('settings.directTools.showLess')
+                                      : t('settings.directTools.showAll', { count: group.entries.length }),
+                                  )
+                                  : null,
+                              ]
+                              : null,
+                          ),
+                        );
                       }),
-                    ),
                   ),
-              ),
         h(
           'div',
           { className: 'mlg-grid-2' },

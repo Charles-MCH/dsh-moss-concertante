@@ -357,6 +357,31 @@ export function setCustom(draft: AnswerDraft, questionId: string, text: string):
   return { ...draft, custom: { ...draft.custom, [questionId]: text } };
 }
 
+export type AnswerDraftUpdater = (updater: (current: AnswerDraft) => AnswerDraft) => void;
+
+export interface CustomAnswerEvent {
+  /** React nulls this after the event handler returns; read it synchronously. */
+  readonly currentTarget: { readonly value: string } | null;
+}
+
+/**
+ * Build the textarea onChange handler for a custom answer. The text is read
+ * synchronously inside the event callback: React nulls `event.currentTarget`
+ * after dispatch, while the state updater may run later (during a render), so
+ * the updater must only close over the captured string.
+ */
+export function createCustomAnswerHandler(
+  questionId: string,
+  updateDraft: AnswerDraftUpdater,
+): (event: CustomAnswerEvent) => void {
+  return (event) => {
+    const target = event.currentTarget;
+    if (target === null) return;
+    const value = target.value;
+    updateDraft((current) => setCustom(current, questionId, value));
+  };
+}
+
 export type AnswerIssueCode = 'empty' | 'invalid-option' | 'single-select';
 
 export type BuildAnswersResult =

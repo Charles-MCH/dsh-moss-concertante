@@ -11,12 +11,15 @@ import test from 'node:test';
 
 import { createApi, DIRECT_TOOLS_CATALOG_TIMEOUT_MS } from '../api.ts';
 import {
+  areAllDirectToolGroupsExpanded,
   buildDirectToolsPatch,
   bulkSelectGroup,
   clearGroupSelection,
+  createToolToggleHandler,
   DIRECT_TOOL_CONTROL_TOOL_COUNT,
   DIRECT_TOOL_DESCRIPTION_MAX_CHARS,
   DIRECT_TOOL_ENABLED_LIMIT,
+  DIRECT_TOOL_GROUP_ROW_LIMIT,
   DIRECT_TOOL_MOSS_LIMIT,
   DIRECT_TOOL_NAME_MAX_CODE_POINTS,
   DIRECT_TOOLS_MAX_CATALOG_ENTRIES,
@@ -32,6 +35,7 @@ import {
   directToolLimitExceeded,
   groupDirectTools,
   isDirectToolBulkSelectable,
+  isDirectToolGroupExpanded,
   isDirectToolToggleable,
   isDirectToolsCatalogUnsupportedCode,
   isDirectToolsFirstRun,
@@ -41,8 +45,11 @@ import {
   normalizeDirectToolsSettings,
   parseDirectToolInteger,
   readDirectToolsSettings,
+  toggleAllDirectToolGroups,
+  toggleDirectToolGroupExpanded,
   toggleToolEnabled,
   truncateDirectToolDescription,
+  visibleDirectToolGroupEntries,
 } from '../direct-tools.ts';
 
 const ENTRY = (overrides = {}) => ({
@@ -407,6 +414,49 @@ test('directToolGroupTitle renders the contracted Chinese and English titles', (
   assert.equal(directToolGroupTitle({ kind: 'unknown', sourceName: '' }, te), 'Other');
 });
 
+test('direct tool group fold helpers default to collapsed and toggle one or all', () => {
+  const keys = ['plugin\u0000a', 'mcp\u0000b'];
+  assert.equal(isDirectToolGroupExpanded({}, keys[0]), false);
+  assert.equal(areAllDirectToolGroupsExpanded(keys, {}), false);
+  assert.equal(areAllDirectToolGroupsExpanded([], {}), false, 'no groups means not all expanded');
+
+  let expansion = toggleDirectToolGroupExpanded({}, keys[0]);
+  assert.deepEqual(expansion, { [keys[0]]: true });
+  assert.equal(isDirectToolGroupExpanded(expansion, keys[0]), true);
+  assert.equal(isDirectToolGroupExpanded(expansion, keys[1]), false);
+  assert.equal(areAllDirectToolGroupsExpanded(keys, expansion), false);
+
+  // "Expand all" while only one group is open opens every current group and drops stale keys.
+  expansion = toggleAllDirectToolGroups(keys, { ...expansion, stale: true });
+  assert.deepEqual(expansion, { [keys[0]]: true, [keys[1]]: true });
+  assert.equal(areAllDirectToolGroupsExpanded(keys, expansion), true);
+  // "Collapse all" once everything is open.
+  expansion = toggleAllDirectToolGroups(keys, expansion);
+  assert.deepEqual(expansion, {});
+  assert.equal(areAllDirectToolGroupsExpanded(keys, expansion), false);
+
+  // Toggling one group closed keeps the other open.
+  expansion = toggleDirectToolGroupExpanded(toggleAllDirectToolGroups(keys, {}), keys[0]);
+  assert.equal(isDirectToolGroupExpanded(expansion, keys[0]), false);
+  assert.equal(isDirectToolGroupExpanded(expansion, keys[1]), true);
+  assert.equal(areAllDirectToolGroupsExpanded(keys, expansion), false);
+
+  // An all-expanded stale map collapses to an empty map.
+  assert.deepEqual(toggleAllDirectToolGroups(keys, { stale: true, [keys[0]]: true, [keys[1]]: true }), {});
+});
+
+test('visibleDirectToolGroupEntries previews 10 rows until show-all is on', () => {
+  assert.equal(DIRECT_TOOL_GROUP_ROW_LIMIT, 10);
+  const rows = Array.from({ length: 12 }, (_, index) => `row_${index}`);
+  const preview = visibleDirectToolGroupEntries(rows, false);
+  assert.deepEqual(preview, rows.slice(0, 10));
+  assert.notEqual(preview, rows, 'the preview is a new array');
+  assert.deepEqual(visibleDirectToolGroupEntries(rows, true), rows);
+  assert.deepEqual(visibleDirectToolGroupEntries(rows.slice(0, 10), false), rows.slice(0, 10));
+  assert.deepEqual(visibleDirectToolGroupEntries([], false), []);
+  assert.equal(rows.length, 12, 'the input is not mutated');
+});
+
 /* -------------------------------------------------------------------------- */
 /* Selection                                                                   */
 /* -------------------------------------------------------------------------- */
@@ -484,6 +534,45 @@ test('toggleToolEnabled adds and removes without duplicates', () => {
   const longName = `${'a'.repeat(255)}😀tail`;
   assert.deepEqual(toggleToolEnabled([], longName, true), [`${'a'.repeat(255)}😀`], 'tool names are capped by code point');
   assert.deepEqual(toggleToolEnabled([`${'a'.repeat(255)}😀`], longName, false), []);
+});
+
+test('createToolToggleHandler reads checked synchronously so a nulled currentTarget cannot crash the updater', () => {
+  const patches = [];
+  const handler = createToolToggleHandler({ name: 'calendar_list' }, true, (transform) => patches.push(transform));
+  const checkEvent = { currentTarget: { checked: true } };
+  handler(checkEvent);
+  checkEvent.currentTarget = null; // React nulls the event's currentTarget after dispatch
+  assert.equal(patches.length, 1);
+  let next;
+  assert.doesNotThrow(() => {
+    next = patches[0](['existing']);
+  });
+  assert.deepEqual(next, ['existing', 'calendar_list']);
+  assert.deepEqual(patches[0](['existing']), ['existing', 'calendar_list'], 'the updater stays safe when run again later');
+
+  // Unchecking captures false as well, even though the target is nulled before the updater runs.
+  const uncheckEvent = { currentTarget: { checked: false } };
+  handler(uncheckEvent);
+  uncheckEvent.currentTarget = null;
+  assert.equal(patches.length, 2);
+  assert.deepEqual(patches[1](['existing', 'calendar_list']), ['existing']);
+});
+
+test('createToolToggleHandler never patches a non-toggleable row or a null target', () => {
+  let calls = 0;
+  const frozen = createToolToggleHandler({ name: 'excluded_tool' }, false, () => {
+    calls += 1;
+  });
+  const event = { currentTarget: { checked: true } };
+  assert.doesNotThrow(() => frozen(event));
+  event.currentTarget = null;
+  assert.equal(calls, 0, 'a non-toggleable row never calls patchTools');
+
+  const noTarget = createToolToggleHandler({ name: 'x' }, true, () => {
+    calls += 1;
+  });
+  assert.doesNotThrow(() => noTarget({ currentTarget: null }));
+  assert.equal(calls, 0, 'a null target is a safe no-op');
 });
 
 /* -------------------------------------------------------------------------- */
@@ -719,6 +808,13 @@ test('direct tools copy exists in both dictionaries with matching placeholders',
     'settings.directTools.source.unknownNamed',
     'settings.directTools.bulk.select',
     'settings.directTools.bulk.clear',
+    'settings.directTools.groupCount',
+    'settings.directTools.expandAll',
+    'settings.directTools.collapseAll',
+    'settings.directTools.expandGroup',
+    'settings.directTools.collapseGroup',
+    'settings.directTools.showAll',
+    'settings.directTools.showLess',
     'settings.directTools.bulk.skipped',
     'settings.directTools.firstRunHint',
     'settings.directTools.markReviewed',
@@ -775,6 +871,11 @@ test('direct tools copy exists in both dictionaries with matching placeholders',
   assert.equal(zh['settings.directTools.badge.notEffectiveDetail'], '未生效');
   assert.equal(zh['settings.directTools.badge.renamed'], '已改名');
   assert.equal(zh['settings.directTools.markReviewed'], '我已评审当前工具');
+  assert.equal(zh['settings.directTools.groupCount'], '已勾选 {checked} / 共 {total}');
+  assert.equal(zh['settings.directTools.expandAll'], '展开全部');
+  assert.equal(zh['settings.directTools.collapseAll'], '全部折叠');
+  assert.equal(zh['settings.directTools.showAll'], '显示全部 {count} 个');
+  assert.equal(zh['settings.directTools.showLess'], '收起');
   assert.equal(
     zh['settings.directTools.firstRunHint'],
     '首次使用：所有工具都标为「新出现」。逐个勾选，或点「我已评审当前工具」后再用一键全选。',
