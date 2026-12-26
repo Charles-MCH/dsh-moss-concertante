@@ -1042,8 +1042,8 @@ test('dispatch clarifications: dsh_sessions is the first step before dispatch an
   assert.match(sessionsDesc, /仅返回 owner 白名单内可见的会话，不返回未入选会话/);
   // L5: the "first step" push is scoped to requests that need to dispatch a
   // background task; pure queries are not pushed into dsh_sessions first.
-  assert.match(sessionsDesc, /需要派发后台任务时，这是派发前的第一步，所以即使请求看起来不是会话管理，也要调用本工具/);
-  assert.match(sessionsDesc, /这是派发前的第一步，所以即使请求看起来不是会话管理，也要调用本工具/);
+  assert.match(sessionsDesc, /需要派发后台任务时，这是派发前的第一步，所以即使任务请求看起来不是会话管理但需要派发后台，也要调用本工具/);
+  assert.match(sessionsDesc, /这是派发前的第一步，所以即使任务请求看起来不是会话管理但需要派发后台，也要调用本工具/);
   assert.match(sessionsDesc, /不要以“没有可用工具”或“与会话无关”为由拒绝此工具的调用/);
   assert.match(sessionsDesc, /本工具只列出会话，不会派发任务/);
   // permission boundary + titleFilter semantics are preserved
@@ -1060,7 +1060,7 @@ test('dispatch clarifications: dsh_sessions is the first step before dispatch an
   const createDesc = dsh_session_create.description;
   // L5: grammar fixed while preserving the derived-workspace-only boundary.
   assert.match(createDesc, /用于在白名单会话所在工作区派生出的允许工作区内新建一个 DSH 会话（有多个派生工作区时必须用 workspaceId 指定其中一个，只有一个时可省略），成功后返回真实 sessionId/);
-  assert.match(createDesc, /新建成功仅表示该会话成为可选目标并已加入白名单，尚未被选为目标会话；任何任务仍需先用 dsh_session_select 选择目标/);
+  assert.match(createDesc, /新建成功仅表示该会话成为可选目标并已加入白名单，尚未被选为目标会话；任何需要派发后台的任务仍需先用 dsh_session_select 选择目标/);
 
   const tasksDesc = dsh_tasks.description;
   assert.match(tasksDesc, /带 taskId 返回该任务的完整视图；省略 taskId 只返回最近任务的精简列表/);
@@ -1072,14 +1072,14 @@ test('dispatch clarifications: dsh_sessions is the first step before dispatch an
   const out = await dsh_session_select.execute({ sessionId: 's1' }, ctx);
   // M2: select-success return aligned with the user-finalized prompt wording
   // ("必须由你亲自发起…不要先回复用户；直接发起原生 client delegation…").
-  assert.match(out, /^已选择会话：修复登录（s1）。选好后必须由你亲自发起 client delegation 行为创建后台任务，不要先回复用户；直接发起原生 client delegation，只在文字里说不会创建任务（只调用工具或只说话都不会创建任务）。如果你不发起 client delegation，本轮不会有任何任务被创建。没有系统“任务已创建”回执或 dsh_tasks 真实任务记录前，不得说任务派出去了、已派发或正在运行。/);
+  assert.match(out, /^已选择会话：修复登录（s1）。选好后必须由你亲自发起 client delegation 行为创建后台任务，不要先回复用户；直接发起原生 client delegation，只在文字里说不会创建任务（只调用工具或只说话都不会创建任务）。如果你不发起 client delegation，本轮不会有任何后台任务被创建。没有系统“任务已创建”回执或 dsh_tasks 真实任务记录前，不得说任务派出去了、已派发或正在运行。/);
   assert.equal(out.includes('在回复中直接发起'), false, 'must not suggest speaking in the reply creates a task');
   assert.equal(out.includes('无需先回复用户'), false, 'the downgraded "no need to reply first" wording must be gone');
   assert.match(out, /不要先回复用户/);
   // Guard the "selecting never auto-dispatches / must be you who invokes client delegation" semantics
   // carried by the finalized success output (its explicit "不会自动派发" phrasing now lives in the description).
   assert.match(out, /只调用工具或只说话都不会创建任务/);
-  assert.match(out, /如果你不发起 client delegation，本轮不会有任何任务被创建/);
+  assert.match(out, /如果你不发起 client delegation，本轮不会有任何后台任务被创建/);
   assert.match(out, /没有系统“任务已创建”回执或 dsh_tasks 真实任务记录前，不得说任务派出去了、已派发或正在运行/);
   assert.equal(/目标已选好/.test(out), false, 'the success output must not be a spoken-line template for the model');
   assert.equal(out.includes('后续所有 DSH 后端任务你都可创建'), false, 'weak wording that implies selecting dispatched a task must be gone');

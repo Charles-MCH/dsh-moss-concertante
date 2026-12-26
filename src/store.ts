@@ -37,6 +37,8 @@ import type {
 } from './types.js';
 import { DEFAULT_SETTINGS } from './types.js';
 import { sha256Hex } from './util.js';
+import { normalizeDirectToolSettings } from './direct-tools/settings.js';
+import type { DirectToolSettings } from './direct-tools/types.js';
 
 // ---------------------------------------------------------------------------
 // Limits and constants
@@ -702,6 +704,16 @@ export function validateSettings(settings: unknown): void {
       settingsError(`credentials["${key}"].allowBackendModelRead must be a boolean`);
     }
   }
+
+  // Direct tools: validate the container and normalise in place. Unknown keys
+  // are dropped, tools de-duplicated/bounded, numbers rounded & clamped, and
+  // the master switch stays off unless the stored value is literally `true`.
+  // A missing field (older settings files) is filled with the safe defaults.
+  const directTools = settings.directTools;
+  if (directTools !== undefined && !isRecord(directTools)) {
+    settingsError('directTools must be an object');
+  }
+  settings.directTools = normalizeDirectToolSettings(directTools);
 }
 
 /**
@@ -765,6 +777,12 @@ function normalizeStoredSettings(raw: unknown): PluginSettings {
       raw.credentials === undefined
         ? defaults.credentials
         : (raw.credentials as PluginSettings['credentials']),
+    directTools:
+      raw.directTools === undefined
+        ? defaults.directTools
+        : (isRecord(raw.directTools)
+          ? ({ ...defaults.directTools, ...(raw.directTools as UnknownRecord) } as DirectToolSettings)
+          : (raw.directTools as DirectToolSettings)),
   };
   validateSettings(merged);
   return merged;

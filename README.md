@@ -2,9 +2,7 @@
 
 > 中文 | [English](./README.en.md)
 
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE) ![Node](https://img.shields.io/badge/Node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933?logo=nodedotjs&logoColor=white) ![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--alpha.1-4D6BFE) [![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)](./android/README.md) ![MOSS-Live](https://img.shields.io/badge/Voice-MOSS--Live-0B7285) ![Tailscale](https://img.shields.io/badge/Remote-Tailscale-242424?logo=tailscale&logoColor=white)
-
-[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE) ![Node](https://img.shields.io/badge/Node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933?logo=nodedotjs&logoColor=white) ![DSH](https://img.shields.io/badge/DSH-%5E0.4.0--alpha.1-4D6BFE) [![Android](https://img.shields.io/badge/Android-minSdk%2026-3DDC84?logo=android&logoColor=white)](./android/README.md) ![MOSS-Live](https://img.shields.io/badge/Voice-MOSS--Live-0B7285) ![Tailscale](https://img.shields.io/badge/Remote-Tailscale-242424?logo=tailscale&logoColor=white) [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
 ## 简介
 MOSS 协奏（MOSS Concertante）是 DeepSeek Harness 的全局语音前台：整个 DSH 同时只保持一通 MOSS-Live 全双工语音通话，你用语音下达的任务会被派发到你选定的 DSH 会话里执行。桌面端是一个浮层面板，手机端是原生 Android 客户端，经 Tailscale 私网接入。当前版本 0.0.2，MIT 许可。

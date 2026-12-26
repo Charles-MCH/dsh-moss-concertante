@@ -35,6 +35,23 @@ import type {
   TaskStatus,
   VoiceProfile,
 } from './types.js';
+import {
+  DirectToolsAgent,
+  definitionsToListerEntries,
+  isMcpLoaderToolName,
+} from './direct-tools/agent.js';
+import { DirectToolsInvoker } from './direct-tools/invoker.js';
+import {
+  buildDirectToolCatalog,
+  notReadyDirectToolCatalog,
+  selectEnabledDirectTools,
+} from './direct-tools/catalog.js';
+import { normalizeDirectToolSettings } from './direct-tools/settings.js';
+import type {
+  DirectToolCatalog,
+  DirectToolListerEntry,
+  DirectToolSettings,
+} from './direct-tools/types.js';
 import { JsonStore, PROFILE_LIMITS, dropLegacyVolumeField, validateSettings } from './store.js';
 import type { CallRecord, CreatedToken, GatewayTokenRecord, TranscriptRole } from './store.js';
 import { clampAppendContent, scrubAll } from './util.js';
@@ -82,6 +99,11 @@ import type {
   CredentialRequestNotice,
   CredentialToolDefinition,
 } from './credentials/tools.js';
+import { AnnounceFileStore } from './announce/store.js';
+import { AnnounceService, ANNOUNCE_READY_TIMEOUT_MS } from './announce/service.js';
+import { createMossAnnounceTool } from './announce/tool.js';
+import type { AnnouncePorts } from './announce/ports.js';
+import type { MossAnnounceToolDefinition } from './announce/tool.js';
 export type { CredentialCaller, CredentialRequestNotice } from './credentials/tools.js';
 import { FOREGROUND_TOOLS, foregroundToolSchemas, taskToView } from './sessions/tools.js';
 import type { TaskView } from './sessions/tools.js';
@@ -294,22 +316,26 @@ export function buildInstructions(profile: VoiceProfile): string {
   sections.push([
     '【回答规则】',
     `- 你是「${personaName}」，通过实时语音与用户对话；请主要用${language}交流。`,
-    '- 回答口语化、简洁、直接；先说结论，避免念出 Markdown 符号、列表编号、代码块、链接或表情。',
+    '- 回答口语化、简洁、直接；先说结论，避免念出 Markdown 符号、列表编号、代码块、链接或表情。回复请尽量简短，也可以让用户进一步问感兴趣的细节信息。',
     '- 只依据工具结果、系统播报和用户明确说过的话作答；不知道或没有依据时直接说明，不要编造事实、进度或结果。',
     '- 没有工具结果或系统播报确认时，不要声称任务已派发或已完成；被系统拦截或能力不可用时如实转述系统提示或理由。',
+    '- 回答时不要主动提及【回答规则】/【操作规则】/【旧回执规则】/【阻塞提问与审批】中的内容。',
   ].join('\n'));
 
   sections.push([
     '【操作规则】',
     '- 你能通过前台提供的工具和你自身的内置主动行为能力（如 client delegation）进行动作。',
-    '- 派发任何后台任务你都要走这三步动作链：dsh_sessions 查看可选会话 → dsh_session_select 选择目标会话 → 通过 client delegation 行为创建后台任务。即使请求看起来不是会话管理，也需要选最合适的目标；不得以“没有可用工具”或“与会话无关”为由拒绝。',
-    '- 要派发后台任务：选好目标会话后，请你亲自执行 client delegation 行为创建后台任务：不要在完成此行为前先回复用户，回执会在任务创建后出现，也不要用口头承诺代替委派调用。复杂任务交给后台完成，不要自己直接做。dsh_session_select 只设置目标，除非你手动调用 client delegation，不然系统不会自动地派发任何任务。',
+    '- 「语音直供」工具是用户明确勾选、允许你直接调用的工具。直供工具的结果会进入你的上下文并被朗读，请只简短转述与用户问题有关的部分，不要逐字念长列表。',
+    '- 你可以根据需要直接调用提供给你的工具，或者把较复杂、涉及到具体本地操作的任务派发给后台会话。',
+    '- 拿不准直接用工具还是派后台：只是想知道某个结果、几秒内能完成 → 用直供工具；任务复杂、改动需要审批、可能超过几秒或需要多步 → 派发后台任务。如果直接工具没有这类能力或被拒绝（超时/错误除外），请自行再尝试走派发后台的路径。',
+    '- 任何派发给后台会话的任务你都要走这三步动作链：dsh_sessions 查看可选会话 → dsh_session_select 选择目标会话 → 通过 client delegation 行为创建后台任务。即使请求看起来不是会话管理，也需要选最合适的目标；不得以“没有可用工具”或“与会话无关”为由拒绝。',
+    '- 要派发后台任务：选好目标会话后，请你亲自执行 client delegation 行为创建后台任务：不要在完成此行为前先回复用户，回执会在任务创建后出现，也不要提前用口头承诺代替委派调用。复杂任务交给后台完成，不要自己直接做。dsh_session_select 只设置目标，除非你手动调用 client delegation，不然系统不会自动地派发任何任务。',
     '- 没有系统“任务已创建”回执或 dsh_tasks 真实记录前，不得声称自己这就派出去、任务已派发或正在运行。任务真正创建后，系统会播报成功回执。',
     '- 没有收到系统回执一般情况下就是没有派发（但回执可能因断线、新会话边界或中断而未送达，任务仍可能已创建并在运行）；你可用 dsh_tasks 查证真实记录，未查证不要断言“没派出去”/“派出去了”。',
     '- 收到任务完全完成的最终回执前，不得生成某任务已完成。',
     '- 需要在白名单工作区新建会话时调用 dsh_session_create；查询本地任务记录用 dsh_tasks。',
     '- 工具返回失败或提示未配置时，如实转告用户。系统工具或协议明确返回错误或不可用时，转述某个工具“出错/不可用/被拒”。',
-    '- 如果用户有明确要求并且在你解释风险/问题后仍然确认，即使动作有风险，也请执行。'
+    '- 如果用户有明确要求并且在你解释风险/问题后仍然确认，即使动作有风险，也请执行。',
   ].join('\n'));
 
   sections.push([
@@ -410,6 +436,15 @@ export interface CredentialsLike {
   describe?(ref: string): Promise<any> | any;
 }
 
+/** Frozen direct-tool offer for the current MOSS call generation. */
+interface DirectToolsOffer {
+  schemas: { type: 'function'; name: string; description: string; parameters: Record<string, unknown> }[];
+  /** MOSS alias -> real DSH tool name, exactly the tools offered in `schemas`. */
+  mapping: ReadonlyMap<string, string>;
+  /** Frozen real names the dedicated Agent's guard allows for this offer. */
+  realNames: ReadonlySet<string>;
+}
+
 export interface GlobalVoiceManagerOptions {
   /** Host plugin context (real Cordis ctx or a structurally compatible fake). */
   ctx: any;
@@ -439,6 +474,12 @@ export interface GlobalVoiceManagerOptions {
   fetchImpl?: typeof fetch;
   /** Override how the per-Agent tool registry is created (tests / advanced Host wiring). */
   createToolRegistry?: () => any | null;
+  /**
+   * Read-only provider for the `directTools.catalog` RPC. Injected by the Host
+   * wiring (the lister lives with the dedicated-agent integration); the
+   * manager never enumerates `ctx.tools` itself.
+   */
+  directToolsCatalog?: () => Promise<DirectToolCatalog>;
   /**
    * Runtime module loader used to resolve DSH's `AgentToolRegistry`
    * (`@deepseek-ai/dsh-tools/pipeline`). Defaults to
@@ -1023,6 +1064,10 @@ export class GlobalVoiceManager implements SettingsPort {
   readonly summarizer: Summarizer;
   readonly timeline: TimelineReceipts;
   readonly controlPlane: ControlPlane;
+  /** Inbound `moss_announce` queue service (own small JSON file, not the Outbox). */
+  readonly announceService: AnnounceService;
+  /** DSH tool definition registered on the Host tool registry by `index.apply`. */
+  readonly mossAnnounceTool: MossAnnounceToolDefinition;
 
   private readonly ctx: any;
   private readonly logger: LoggerPort;
@@ -1090,6 +1135,11 @@ export class GlobalVoiceManager implements SettingsPort {
   private readonly connListeners: Array<{ event: string; handler: (payload: any) => void }> = [];
   private readonly toolControllers = new Set<AbortController>();
   private toolChain: Promise<void> = Promise.resolve();
+  // MOSS direct tools: a dedicated Agent + an independent executor (never this.toolChain).
+  private readonly directToolsAgent: DirectToolsAgent;
+  private readonly directToolsInvoker: DirectToolsInvoker;
+  /** Frozen offer (schemas + MOSS alias -> real name) for the current call generation; null = none. */
+  private directToolsOffer: DirectToolsOffer | null = null;
   /**
    * M1: every foreground function call that was dispatched and whose output
    * submission has not settled yet, mapped callId -> runId (responseId or the
@@ -1431,6 +1481,25 @@ export class GlobalVoiceManager implements SettingsPort {
       ? configuredGrace
       : AUTO_PLAYBACK_COMPLETED_GRACE_MS;
     this.store = options.store ?? new JsonStore({ dataDir: options.dataDir });
+    // MOSS direct tools: dedicated Agent in an empty workspace + independent executor.
+    this.directToolsAgent = new DirectToolsAgent({
+      ctx: this.ctx,
+      dataDir: this.store.dataDir,
+      getSettings: () => this.currentDirectToolSettings(),
+      logger: this.logger,
+      randomUUID: () => (typeof this.options.randomUUID === 'function' ? this.options.randomUUID() : nodeRandomUUID()),
+    });
+    this.directToolsInvoker = new DirectToolsInvoker({
+      ctx: this.ctx,
+      getCatalog: () => this.directToolsCatalog(),
+      getAgent: () => this.directToolsAgent.getAgent(),
+      getSettings: () => this.currentDirectToolSettings(),
+      scrub: (text) => this.scrub(text),
+      onAgentStuck: (agent) => this.directToolsAgent.poisonIfCurrent(agent),
+      logger: this.logger,
+      now: () => this.now(),
+      randomUUID: () => (typeof this.options.randomUUID === 'function' ? this.options.randomUUID() : nodeRandomUUID()),
+    });
     this.mossUrl = typeof options.mossUrl === 'string' && options.mossUrl.trim() ? options.mossUrl.trim() : MOSS_DEFAULT_URL;
     this.mossModel = typeof options.mossModel === 'string' && options.mossModel.trim() ? options.mossModel.trim() : MOSS_DEFAULT_MODEL;
     this.voicesUrl = typeof options.voicesUrl === 'string' && options.voicesUrl.trim() ? options.voicesUrl.trim() : MOSS_VOICES_URL;
@@ -1464,6 +1533,14 @@ export class GlobalVoiceManager implements SettingsPort {
     const reminderTtl = options.credentialReminderTtlMs ?? 600_000;
     this.credentialReminderTtlMs = typeof reminderTtl === 'number' && Number.isFinite(reminderTtl) && reminderTtl > 0 ? reminderTtl : 600_000;
     this.hub = new ConnectionHub(this.logger);
+    // Inbound announcement entry (`moss_announce`): thin ports over this manager
+    // (whitelist/title/scrub/live connection) + its own independent JSON queue.
+    this.announceService = new AnnounceService(
+      this.createAnnouncePorts(),
+      new AnnounceFileStore({ dataDir: this.store.dataDir }),
+    );
+    this.mossAnnounceTool = createMossAnnounceTool(this.announceService);
+    void this.announceService.warmUp();
     if (typeof options.toolRegistryRequire === 'function') {
       this.toolRegistryRequire = options.toolRegistryRequire;
     } else {
@@ -1563,7 +1640,7 @@ export class GlobalVoiceManager implements SettingsPort {
       ...(timelineOptions.selfCheckMs !== undefined ? { selfCheckMs: timelineOptions.selfCheckMs } : {}),
       ...(timelineOptions.timers !== undefined ? { timers: timelineOptions.timers } : {}),
     });
-    this.controlPlane = new ControlPlane(this);
+    this.controlPlane = new ControlPlane(this, { directToolsCatalog: this.options.directToolsCatalog });
     // Global DSH backend tools (voice_get_credential / voice_request_credential).
     // Registered when the manager is constructed (plugin apply); execution
     // re-checks settings.credentials[ref].allowBackendModelRead every call.
@@ -1903,6 +1980,103 @@ export class GlobalVoiceManager implements SettingsPort {
     } catch (error) {
       this.credentialToolsInstalled = false;
       this.logger.warn?.('dsh-moss-concertante: registering backend credential tools failed', error);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Inbound announcements (moss_announce)                                   */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Narrow ports for the inbound announcement service. Read-only adapters over
+   * the existing manager state: live call gate, standalone commentary send,
+   * live whitelist, title lookup, scrubber and clock. Never logs the body.
+   */
+  private createAnnouncePorts(): AnnouncePorts {
+    return {
+      // Medium-1 readiness gate: never authorize/scrub/speak before settings and
+      // the active secret set have been loaded. Races init against 5 s; a
+      // timeout or a failed init reports "not ready" (false), nothing else.
+      ensureReady: async (): Promise<boolean> => {
+        if (this.disposed) return false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeout = new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), ANNOUNCE_READY_TIMEOUT_MS);
+            (timer as unknown as { unref?: () => void }).unref?.();
+          });
+          const ready = this.ensureReady().then(() => !this.disposed, () => false);
+          return await Promise.race([ready, timeout]);
+        } catch {
+          return false;
+        } finally {
+          if (timer !== undefined) {
+            try {
+              clearTimeout(timer);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      },
+      isCallAttached: (): boolean => {
+        if (this.disposed) return false;
+        const conn = this.configuredConn;
+        return conn !== null
+          && this.callState === 'attached'
+          && this.hub.current === conn
+          && conn.state === 'attached';
+      },
+      sendCommentary: (text: string): boolean => {
+        if (this.disposed) return false;
+        const conn = this.configuredConn;
+        if (conn === null || this.hub.current !== conn || this.callState !== 'attached' || conn.state !== 'attached') return false;
+        try {
+          return conn.sendStandaloneCommentary(text) === true;
+        } catch {
+          return false;
+        }
+      },
+      isWhitelisted: (sessionId: string): boolean => {
+        if (this.disposed) return false;
+        return typeof sessionId === 'string'
+          && sessionId.length > 0
+          && Array.isArray(this.settings.allowedSessionIds)
+          && this.settings.allowedSessionIds.includes(sessionId);
+      },
+      resolveSessionTitle: async (sessionId: string): Promise<string | undefined> => {
+        try {
+          const title = await this.resolveTitleFor(sessionId);
+          return typeof title === 'string' && title.length > 0 ? title : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      scrub: (text: string): string | null => {
+        try {
+          const cleaned = this.scrub(text);
+          return typeof cleaned === 'string' ? cleaned : null;
+        } catch {
+          return null;
+        }
+      },
+      now: (): number => this.now(),
+      logger: this.logger,
+    };
+  }
+
+  /**
+   * Replay queued `moss_announce` notifications once a call is attached AND
+   * configured (first attach and every successful reconnect). No timers: the
+   * service scans the queue only here. Bounded to 5 sends per scan.
+   */
+  private replayAnnouncements(): void {
+    try {
+      void this.announceService.flush().catch((error) => {
+        this.logger.debug?.('dsh-moss-concertante: announcement replay failed', error);
+      });
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: announcement replay failed', error);
     }
   }
 
@@ -3405,6 +3579,194 @@ export class GlobalVoiceManager implements SettingsPort {
     return key;
   }
 
+  /** Current normalized direct-tool settings (master switch defaults to off). */
+  private currentDirectToolSettings(): DirectToolSettings {
+    return normalizeDirectToolSettings(this.settings.directTools);
+  }
+
+  /**
+   * Catalog + original lister entries. With the master switch OFF this never
+   * creates the dedicated Agent and never runs an on-demand MCP loader: it
+   * reads the unscoped `ctx.tools.getAll()`. Only when enabled does it ensure
+   * the dedicated Agent and load on-demand servers.
+   */
+  private async collectDirectCatalog(): Promise<{ catalog: DirectToolCatalog; entries: DirectToolListerEntry[] }> {
+    const settings = this.currentDirectToolSettings();
+    if (!settings.enabled) {
+      const tools = this.ctx?.tools;
+      if (!tools || typeof tools.getAll !== 'function') {
+        return { catalog: notReadyDirectToolCatalog('ctx.tools.getAll 不可用'), entries: [] };
+      }
+      let definitions: unknown;
+      try {
+        definitions = tools.getAll();
+      } catch (error) {
+        return { catalog: notReadyDirectToolCatalog(errorMessage(error)), entries: [] };
+      }
+      if (!Array.isArray(definitions)) {
+        return { catalog: notReadyDirectToolCatalog('ctx.tools.getAll 返回异常'), entries: [] };
+      }
+      const entries = definitionsToListerEntries(definitions).filter((entry) => !isMcpLoaderToolName(entry.name));
+      return { catalog: buildDirectToolCatalog(entries, settings, Date.now()), entries };
+    }
+    try {
+      const status = await this.directToolsAgent.ensure();
+      if (!status.ready) {
+        return { catalog: notReadyDirectToolCatalog(status.error ?? '直供专用 Agent 未就绪'), entries: [] };
+      }
+      try {
+        await this.directToolsAgent.loadOnDemandServers();
+      } catch {
+        /* debug-logged inside the Agent; listing continues with what is visible */
+      }
+      const entries = await this.directToolsAgent.listVisible();
+      return { catalog: buildDirectToolCatalog(entries, settings, Date.now()), entries };
+    } catch (error) {
+      return { catalog: notReadyDirectToolCatalog(errorMessage(error)), entries: [] };
+    }
+  }
+
+  /**
+   * Read-only provider for `directTools.catalog`. Never throws. With the
+   * master switch off it does not create an Agent and does not run loaders.
+   */
+  async directToolsCatalog(): Promise<DirectToolCatalog> {
+    try {
+      return (await this.collectDirectCatalog()).catalog;
+    } catch (error) {
+      return notReadyDirectToolCatalog(errorMessage(error));
+    }
+  }
+
+  private clearDirectToolsOffer(): void {
+    this.directToolsOffer = null;
+    try {
+      this.directToolsAgent.setFrozenRealNames([]);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Prepare the direct-tool offer right before `conn.configure(...)` (call
+   * start and reconnect). Ensures the Agent + a fresh catalog within 3s; any
+   * failure/timeout means this call silently offers NO direct tools. On
+   * success the MOSS alias -> real name mapping and real-name set are frozen
+   * for the whole call generation (M-3).
+   */
+  async prepareDirectTools(): Promise<void> {
+    try {
+      const fresh = await this.loadSettingsFresh();
+      const settings = normalizeDirectToolSettings(fresh.directTools);
+      if (!settings.enabled) {
+        this.clearDirectToolsOffer();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), 3000);
+        try {
+          (timer as any).unref?.();
+        } catch {
+          /* ignore */
+        }
+      });
+      let result: { catalog: DirectToolCatalog; entries: DirectToolListerEntry[] } | 'timeout';
+      try {
+        result = await Promise.race([this.collectDirectCatalog(), timeout]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (result === 'timeout' || result === null || typeof result !== 'object' || result.catalog.listerReady !== true) {
+        this.clearDirectToolsOffer();
+        this.logger.debug?.('dsh-moss-concertante: direct tools unavailable for this call', {
+          reason: result === 'timeout' ? 'timeout' : (result?.catalog?.listerError ?? 'not-ready'),
+        });
+        return;
+      }
+      const offer = this.buildDirectToolOffer(result.catalog, result.entries);
+      this.directToolsOffer = offer;
+      this.directToolsAgent.setFrozenRealNames(offer.realNames);
+    } catch (error) {
+      this.clearDirectToolsOffer();
+      this.logger.debug?.('dsh-moss-concertante: preparing direct tools failed', { reason: errorMessage(error) });
+    }
+  }
+
+  /**
+   * Build the frozen offer from the prepared catalog + original lister
+   * entries: MOSS `session.update.tools` schemas (alias + spoken suffix +
+   * original JSON Schema), the alias -> real mapping and the real-name set.
+   * Oversized schemas (>6000) are skipped (debug) and the total tool list
+   * never exceeds MOSS's 128 ceiling (warn).
+   */
+  private buildDirectToolOffer(
+    catalog: DirectToolCatalog,
+    entries: readonly DirectToolListerEntry[],
+  ): DirectToolsOffer {
+    const parametersByName = new Map<string, unknown>();
+    for (const entry of entries) parametersByName.set(entry.name, entry.parameters);
+    const selected = selectEnabledDirectTools(catalog);
+    const maxDirect = Math.max(0, MOSS_LIMITS.toolsMax - foregroundToolSchemas().length);
+    const capped = selected.slice(0, maxDirect);
+    if (selected.length > maxDirect) {
+      this.logger.warn?.('dsh-moss-concertante: direct tools exceed the MOSS tool ceiling; excess dropped', {
+        selected: selected.length,
+        kept: capped.length,
+        limit: MOSS_LIMITS.toolsMax,
+      });
+    }
+    const schemas: DirectToolsOffer['schemas'] = [];
+    const mapping = new Map<string, string>();
+    const realNames = new Set<string>();
+    for (const entry of capped) {
+      let parameters: unknown;
+      if (parametersByName.has(entry.name)) {
+        parameters = parametersByName.get(entry.name);
+      } else {
+        try {
+          const agent = this.directToolsAgent.getAgent();
+          const definition = agent !== undefined ? this.ctx?.tools?.get?.(entry.name, agent) : undefined;
+          if (definition !== undefined && definition !== null) parameters = definition.parameters;
+        } catch {
+          parameters = undefined;
+        }
+      }
+      let serialized: string | undefined;
+      try {
+        serialized = JSON.stringify(parameters);
+      } catch {
+        serialized = undefined;
+      }
+      if (typeof serialized !== 'string') {
+        this.logger.debug?.('dsh-moss-concertante: skipping direct tool with unserializable parameters', { name: entry.name });
+        continue;
+      }
+      if (serialized.length > 6000) {
+        this.logger.debug?.('dsh-moss-concertante: skipping direct tool with oversized parameters schema', {
+          name: entry.name,
+          length: serialized.length,
+        });
+        continue;
+      }
+      schemas.push({
+        type: 'function',
+        name: entry.mossName,
+        description: `${entry.description}（语音直供：结果会被朗读，请简短转述）`,
+        parameters: parameters as Record<string, unknown>,
+      });
+      mapping.set(entry.mossName, entry.name);
+      realNames.add(entry.name);
+    }
+    return { schemas, mapping, realNames };
+  }
+
+  /** Schemas sent to MOSS for this call generation (none when the switch is off). */
+  private currentDirectToolSchemas(): DirectToolsOffer['schemas'] {
+    if (!this.currentDirectToolSettings().enabled) return [];
+    return this.directToolsOffer?.schemas ?? [];
+  }
+
   private buildConfigureOptions(profile: VoiceProfile): ConfigureOptions {
     const persona: MossPersona = { name: typeof profile.personaName === 'string' && profile.personaName.trim() ? profile.personaName.trim() : DEFAULT_PROFILE.personaName };
     const aliases = Array.isArray(profile.aliases)
@@ -3419,7 +3781,7 @@ export class GlobalVoiceManager implements SettingsPort {
     const options: ConfigureOptions = {
       persona,
       instructions: buildInstructions(profile),
-      tools: foregroundToolSchemas() as any,
+      tools: [...foregroundToolSchemas(), ...this.currentDirectToolSchemas()] as any,
       scenario,
       replyLanguage: typeof profile.replyLanguage === 'string' && profile.replyLanguage.trim() ? profile.replyLanguage.trim() : 'zh',
       idleTimeoutS: typeof profile.idleTimeoutS === 'number' ? profile.idleTimeoutS : DEFAULT_PROFILE.idleTimeoutS,
@@ -3624,6 +3986,10 @@ export class GlobalVoiceManager implements SettingsPort {
         this.lastMossUserId = userId;
         this.persistState();
       }
+      // Direct tools are prepared BEFORE configure so the MOSS session offer is
+      // fresh for this call generation (switch off / failure => none offered).
+      await this.prepareDirectTools();
+      if (this.disposed) throw voiceError('disposed', '插件已卸载，通话已取消。');
       const configureResult = await conn.configure(this.buildConfigureOptions(profile));
       if (this.disposed) throw voiceError('disposed', '插件已卸载，通话已取消。');
       this.configuredConn = conn;
@@ -3644,6 +4010,9 @@ export class GlobalVoiceManager implements SettingsPort {
           this.logger.debug?.('dsh-moss-concertante: connect greeting commentary failed', error);
         }
       }
+      // Inbound announcements: replay queued moss_announce notifications now that
+      // the call is attached + configured (same moment as the connect greeting).
+      this.replayAnnouncements();
       // First attach: configuration is done, so any outbox frames held behind
       // the same-session replay barrier may now be replayed.
       this.delegation.releaseReplay();
@@ -3788,6 +4157,14 @@ export class GlobalVoiceManager implements SettingsPort {
     const callId = callAtStart?.callId ?? null;
     const apiKeyAtStart = this.activeApiKey;
     const epochAtStart = this.callEpoch;
+    // Direct tools: hang-up / stop / teardown cancels every in-flight direct call
+    // and drops the prepared offer for the next call generation.
+    try {
+      this.directToolsInvoker.cancelAll('teardown');
+    } catch {
+      /* ignore */
+    }
+    this.clearDirectToolsOffer();
     this.clearDiagnosticsPersistTimer();
     // H-1: teardown is a true run terminal. Flush a still-held final chunk
     // with last:true so the gateway emits audioEnd (clients can settle their
@@ -4125,6 +4502,8 @@ export class GlobalVoiceManager implements SettingsPort {
     const profile = this.callProfile;
     if (!profile || conn !== this.hub.current || this.disposed || this.stopping) return;
     try {
+      await this.prepareDirectTools();
+      if (conn !== this.hub.current || this.disposed || this.stopping) return;
       const configureResult = await conn.configure(this.buildConfigureOptions(profile));
       if (conn !== this.hub.current || this.disposed || this.stopping) return;
       // The socket may have dropped again while configure() was awaiting its
@@ -4148,6 +4527,9 @@ export class GlobalVoiceManager implements SettingsPort {
       this.notifyState();
       // Configure succeeded: release the same-session Outbox replay barrier.
       this.delegation.releaseReplay();
+      // Inbound announcements: replay queued moss_announce notifications after
+      // a successful reconnect configure (each call generation scans once here).
+      this.replayAnnouncements();
     } catch (error) {
       if (this.disposed || this.stopping || conn !== this.hub.current) return;
       const message = this.scrub(errorMessage(error));
@@ -4671,6 +5053,10 @@ export class GlobalVoiceManager implements SettingsPort {
         const response = data !== null && isRecord(data.response) ? data.response : null;
         const runId = this.pickFrameRunId(data, frame);
         const reasonRaw = this.pickString(data?.reason) ?? this.pickString(response?.reason) ?? this.pickString(data?.status) ?? this.pickString(response?.status);
+        // L-5: only a REAL upstream barge-in cancels in-flight read-only direct
+        // calls. `playback_timeout` (and other explicit timeout reasons) is not
+        // a user barge-in. Local interruptPlayback() cancels reads separately.
+        if (!this.isNonBargeInterruptionReason(reasonRaw)) this.directToolsInvoker.cancelReads();
         const textLength = typeof data?.text === 'string' ? data.text.length : (typeof response?.text === 'string' ? response.text.length : 0);
         this.logger.warn?.('dsh-moss-concertante: MOSS response.interrupted', {
           action,
@@ -5300,6 +5686,12 @@ export class GlobalVoiceManager implements SettingsPort {
    *    round is pending (see handleRunTerminal).
    *  - `response.interrupted` is a true terminal as well.
    */
+  /** `playback_timeout` / explicit timeout reasons are not a user barge-in. */
+  private isNonBargeInterruptionReason(reasonRaw: string | undefined): boolean {
+    if (typeof reasonRaw !== 'string' || reasonRaw.trim().length === 0) return false;
+    return /(playback[_\-\s]?timeout|\btimeout\b|timed[_\-\s]?out|expired)/i.test(reasonRaw);
+  }
+
   private onResponseTerminalFrame(
     action: string,
     data: Record<string, unknown> | null,
@@ -5408,6 +5800,21 @@ export class GlobalVoiceManager implements SettingsPort {
     }
     // Foreground tool call count changed: publish the coarse `tool` delta.
     this.observeVoiceState();
+    // Direct tools (anything outside the six foreground control tools) are
+    // resolved ONLY through this call's frozen MOSS alias -> real name mapping.
+    // A name absent from the frozen mapping keeps the existing unknown-tool
+    // prompt path.
+    const rawToolName = typeof info?.name === 'string' ? info.name : '';
+    const frozenRealName = rawToolName.length > 0
+      && !FOREGROUND_TOOLS.some((candidate) => candidate.name === rawToolName)
+      ? this.directToolsOffer?.mapping.get(rawToolName)
+      : undefined;
+    if (frozenRealName !== undefined) {
+      void this.executeDirectFunctionCall(conn, info, frozenRealName, rawToolName).catch((error) => {
+        this.logger.warn?.('dsh-moss-concertante: direct function-call routing failed', error);
+      });
+      return;
+    }
     const run = (): Promise<void> => this.executeFunctionCall(conn, info).catch((error) => {
       this.logger.warn?.('dsh-moss-concertante: function-call routing failed', error);
     });
@@ -5583,6 +5990,81 @@ export class GlobalVoiceManager implements SettingsPort {
         this.settlePendingToolCall(trackedCallId, toolRunId);
         finishDiagnostics();
       }
+    }
+  }
+
+  /**
+   * Route one MOSS direct-tool call through the independent invoker and submit
+   * its text output through the existing `conn.submitToolResult` flow (echo +
+   * aggregated `response.create`). Never enters `this.toolChain`.
+   */
+  private async executeDirectFunctionCall(
+    conn: MossConnection,
+    info: FunctionCallInfo,
+    realName: string,
+    mossName: string,
+  ): Promise<void> {
+    const trackedCallId = typeof info?.callId === 'string' && info.callId.length > 0 ? info.callId : undefined;
+    const trackedResponseId = typeof info?.responseId === 'string' && info.responseId.length > 0 ? info.responseId : undefined;
+    const toolRunId = trackedResponseId ?? this.lastAudio?.runId;
+    if (!info || trackedCallId === undefined) {
+      if (trackedCallId !== undefined) this.settlePendingToolCall(trackedCallId, toolRunId);
+      return;
+    }
+    let handedOff = false;
+    try {
+      if (this.disposed) return;
+      try {
+        await this.ensureSecretsFresh();
+      } catch {
+        /* best effort: the scrubber still uses the currently known secrets */
+      }
+      if (this.disposed) return;
+      const rawArgs = typeof info.arguments === 'string' ? info.arguments : '';
+      const signal = new AbortController().signal;
+      // The invoker re-validates `realName` against a fresh catalog by real
+      // name (never by MOSS alias); `mossName` is only diagnostics metadata.
+      const output = await this.directToolsInvoker.invoke(realName, rawArgs, signal, mossName);
+      if (this.disposed) return;
+      handedOff = true;
+      let submission: Promise<{ ok: boolean; reason?: string }>;
+      try {
+        submission = Promise.resolve(conn.submitToolResult(trackedCallId, output));
+      } catch (error) {
+        submission = Promise.reject(error);
+      }
+      void submission.then(
+        async (outcome) => {
+          try {
+            if (!outcome.ok) {
+              this.logger.warn?.('dsh-moss-concertante: submitting direct function_call_output failed', {
+                callId: trackedCallId,
+                reason: outcome.reason,
+              });
+            } else if (toolRunId !== undefined) {
+              // The continuation shares this run: keep interim terminals deferred.
+              this.rememberBoundedRun(this.toolContinuedRuns, toolRunId);
+            }
+          } catch (error) {
+            this.logger.warn?.('dsh-moss-concertante: submitting direct function_call_output threw', error);
+          } finally {
+            const settledRunId = this.settlePendingToolCall(trackedCallId, toolRunId);
+            if (!outcome?.ok && settledRunId !== undefined && !this.hasPendingToolCallForRun(settledRunId)) {
+              this.releaseToolPendingRun(settledRunId);
+            }
+          }
+        },
+        () => {
+          this.logger.warn?.('dsh-moss-concertante: submitting direct function_call_output threw');
+          const settledRunId = this.settlePendingToolCall(trackedCallId, toolRunId);
+          if (settledRunId !== undefined && !this.hasPendingToolCallForRun(settledRunId)) {
+            this.releaseToolPendingRun(settledRunId);
+          }
+        },
+      );
+    } finally {
+      // Early exits only (invalid call / disposed / thrown before handoff).
+      if (!handedOff) this.settlePendingToolCall(trackedCallId, toolRunId);
     }
   }
 
@@ -6244,6 +6726,8 @@ export class GlobalVoiceManager implements SettingsPort {
    * driven by the gateway through `takePlaybackQueue` / `onAudioOut`.)
    */
   interruptPlayback(): { interrupted: true; cleared: number; stopped: boolean } {
+    // User barge-in: abort only in-flight read-only direct calls.
+    this.directToolsInvoker.cancelReads();
     const last = this.lastAudio;
     const bargeRunId = last?.runId ?? this.bufferedAudio?.runId ?? null;
     // H-1: a user interrupt is a true run terminal. Flush a held chunk with
@@ -6442,6 +6926,11 @@ export class GlobalVoiceManager implements SettingsPort {
         credentials: raw.credentials === undefined
           ? current.credentials
           : (isRecord(raw.credentials) ? { ...(raw.credentials as PluginSettings['credentials']) } : (raw.credentials as PluginSettings['credentials'])),
+        directTools: raw.directTools === undefined
+          ? current.directTools
+          : (isRecord(raw.directTools)
+            ? ({ ...current.directTools, ...(raw.directTools as Record<string, unknown>) } as DirectToolSettings)
+            : (raw.directTools as DirectToolSettings)),
       };
       if (isRecord(candidate.credentials) && isRecord(candidate.credentials[MOSS_KEY_REF]) && candidate.credentials[MOSS_KEY_REF]!.allowBackendModelRead === true) {
         throw voiceError('moss-key-not-allowed', 'MOSS API Key 不在用户凭据库的“后端模型可读”范围内，不能开启 allowBackendModelRead。');
@@ -6498,7 +6987,12 @@ export class GlobalVoiceManager implements SettingsPort {
       }
       this.notifyState();
       const requiresRestart = this.isCallLive();
-      const baseNotice = requiresRestart ? '设置已保存，将在下次通话生效。' : '设置已保存。';
+      const directToolsChanged = isRecord(raw) && raw.directTools !== undefined;
+      const baseNotice = !requiresRestart
+        ? '设置已保存。'
+        : directToolsChanged
+          ? '设置已保存；语音直供工具的调用权限立即生效（关闭开关立即拒绝调用），下发给 MOSS 的工具列表将在下次通话或重连后更新；其余设置仍随下次通话更新。'
+          : '设置已保存，将在下次通话生效。';
       return {
         settings: this.settingsView(),
         summarizerCloudConsent: this.summarizerCloudConsent,
@@ -6896,6 +7390,14 @@ export class GlobalVoiceManager implements SettingsPort {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // Direct tools: cancel every tracked call and refuse later invocations;
+    // the dedicated Agent is disposed at the end of this routine.
+    this.clearDirectToolsOffer();
+    try {
+      await this.directToolsInvoker.dispose();
+    } catch {
+      /* ignore */
+    }
     // Stop observing our own signals first; the tracker is cleared below.
     for (const disposeObserver of this.voiceObserverDisposers.splice(0)) {
       try {
@@ -6937,6 +7439,15 @@ export class GlobalVoiceManager implements SettingsPort {
     this.credentialRequestListeners.clear();
     this.credentialRequests.clear();
     this.credentialRequestLastPushAt.clear();
+    // Inbound announcements: release the in-memory queue/state (no timers).
+    // A final best-effort save retries a dirty queue (deletion/update that
+    // failed to persist) so an already-spoken record is not replayed on the
+    // next load; the persisted queue file stays as the durable queue.
+    try {
+      await this.announceService.dispose();
+    } catch {
+      /* ignore */
+    }
     const startedAt = Date.now();
     const rawBudget = this.options.disposeDrainMs;
     const budget = typeof rawBudget === 'number' && Number.isFinite(rawBudget) && rawBudget >= 0 ? rawBudget : 5000;
@@ -7111,6 +7622,11 @@ export class GlobalVoiceManager implements SettingsPort {
     }
     try {
       await closePromise;
+    } catch {
+      /* ignore */
+    }
+    try {
+      await this.directToolsAgent.dispose();
     } catch {
       /* ignore */
     }

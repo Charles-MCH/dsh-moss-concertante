@@ -84,6 +84,11 @@ export class MockToolRegistry {
     this.definitions = new Map();
     this.added = new WeakMap();
     this.guards = [];
+    this.scopedGuards = new WeakMap();
+    this.mounted = new WeakSet();
+    this.mountedCleanup = new WeakMap();
+    this.agentEventLogs = new WeakMap();
+    this.executeCalls = [];
     this.included = false;
     this.includeCalls = [];
     this.registerCalls = [];
@@ -127,7 +132,61 @@ export class MockToolRegistry {
     };
   }
 
+  /** Agent-scope guard (the dedicated Agent registers its MOSS allowlist here). */
+  guardScoped(agent, fn) {
+    let record = this.scopedGuards.get(agent);
+    if (!record) {
+      record = [];
+      this.scopedGuards.set(agent, record);
+    }
+    record.push(fn);
+    return () => {
+      const current = this.scopedGuards.get(agent);
+      if (!current) return;
+      const index = current.indexOf(fn);
+      if (index >= 0) {
+        current.splice(index, 1);
+        this.pushAgentEvent(agent, 'guard-dispose');
+      }
+    };
+  }
+
+  scopedGuardCount(agent) {
+    return this.scopedGuards.get(agent)?.length ?? 0;
+  }
+
+  /** Lifecycle ordering log for one Agent (handle/guard disposal). */
+  pushAgentEvent(agent, event) {
+    let log = this.agentEventLogs.get(agent);
+    if (!log) {
+      log = [];
+      this.agentEventLogs.set(agent, log);
+    }
+    log.push(event);
+  }
+
+  agentEventsFor(agent) {
+    return [...(this.agentEventLogs.get(agent) ?? [])];
+  }
+
+  /** agentPresets.mount(): make the preset's tools visible to this exact Agent. */
+  mountAgent(agent) {
+    this.mounted.add(agent);
+    if (this.mountedCleanup.has(agent)) return;
+    this.mountedCleanup.set(agent, () => {
+      this.mounted.delete(agent);
+    });
+  }
+
+  unmountAgent(agent) {
+    this.mounted.delete(agent);
+    const cleanup = this.mountedCleanup.get(agent);
+    if (typeof cleanup === 'function') cleanup();
+    this.mountedCleanup.delete(agent);
+  }
+
   visibleNames(agent) {
+    if (agent && this.mounted.has(agent)) return [...this.definitions.keys()];
     if (!this.included) return [];
     const names = this.added.get(agent);
     if (!names) return [];
@@ -136,6 +195,21 @@ export class MockToolRegistry {
 
   isVisible(agent, name) {
     return this.visibleNames(agent).includes(name);
+  }
+
+  /** DSH ctx.tools.get(name, agent): exact-Agent visibility truth. */
+  get(name, agent) {
+    if (agent !== undefined && !this.isVisible(agent, name)) return undefined;
+    return this.definitions.get(name);
+  }
+
+  /** DSH ctx.tools.getAll(agent): the visible tool definitions for this Agent. */
+  getAll(agent) {
+    // Unscoped ctx.tools.getAll() (no Agent) lists the global registry.
+    if (agent === undefined) return [...this.definitions.values()];
+    return this.visibleNames(agent)
+      .map((name) => this.definitions.get(name))
+      .filter((definition) => definition !== undefined);
   }
 
   buildExec(agent, name, args, options = {}) {
@@ -153,7 +227,8 @@ export class MockToolRegistry {
   }
 
   runGuards(exec) {
-    for (const guard of [...this.guards]) {
+    const scoped = exec?.agent ? [...(this.scopedGuards.get(exec.agent) ?? [])] : [];
+    for (const guard of [...this.guards, ...scoped]) {
       let result;
       try {
         result = guard(exec);
@@ -166,6 +241,116 @@ export class MockToolRegistry {
       }
     }
     return undefined;
+  }
+
+  /**
+   * DSH-like `ctx.tools.execute({ calls, agent, signal })` returning the
+   * `{ results: [{ result }], additionalContexts, concluded }` batch shape.
+   * Runs exact-Agent visibility, guards (global + Agent scope) and the body.
+   */
+  async execute(input = {}) {
+    const calls = Array.isArray(input?.calls) ? input.calls : [];
+    const agent = input?.agent;
+    const results = [];
+    for (const call of calls) {
+      const name = typeof call?.name === 'string' ? call.name : '';
+      const rawArgs = typeof call?.arguments === 'string' ? call.arguments : '{}';
+      let args;
+      try {
+        args = rawArgs.trim().length === 0 ? {} : JSON.parse(rawArgs);
+      } catch {
+        results.push({
+          callId: call?.id,
+          name,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: 'Error: invalid JSON arguments' }],
+            error: { message: 'invalid JSON arguments', info: { name: 'MockError', code: 'INVALID_ARGUMENTS' } },
+          },
+        });
+        continue;
+      }
+      this.executeCalls.push({ agent, name, args, callId: call?.id });
+      const definition = this.get(name, agent);
+      if (!definition) {
+        results.push({
+          callId: call?.id,
+          name,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `Error: tool "${name}" is not available to this Agent` }],
+            error: {
+              message: `tool "${name}" is not available to this Agent`,
+              info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' },
+            },
+          },
+        });
+        continue;
+      }
+      const exec = this.buildExec(agent, name, args, { signal: input?.signal, callId: call?.id });
+      const denied = this.runGuards(exec);
+      this.guardCalls.push({ agent, name, denied });
+      if (denied) {
+        results.push({
+          callId: call?.id,
+          name,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `Error: ${denied.message}` }],
+            error: {
+              message: denied.message,
+              ...(denied.info !== undefined ? { info: denied.info } : {}),
+            },
+          },
+        });
+        continue;
+      }
+      if (input?.signal?.aborted) {
+        results.push({
+          callId: call?.id,
+          name,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: 'Error: aborted' }],
+            error: { message: 'aborted', info: { name: 'AbortError', code: 'ABORTED' } },
+          },
+        });
+        continue;
+      }
+      try {
+        const value = await definition.execute(args, exec);
+        let content;
+        let canonical = value;
+        if (value !== null && typeof value === 'object' && Array.isArray(value.__content)) {
+          content = value.__content;
+          canonical = Object.prototype.hasOwnProperty.call(value, '__value') ? value.__value : '';
+        } else if (typeof value === 'string') {
+          content = [{ type: 'text', text: value }];
+        } else {
+          content = [{ type: 'text', text: value === undefined ? '' : JSON.stringify(value) }];
+        }
+        results.push({ callId: call?.id, name, result: { isError: false, value: canonical, content } });
+      } catch (error) {
+        const message = error?.message ?? String(error);
+        let info = error && typeof error.info === 'object' && error.info !== null ? error.info : undefined;
+        if (info === undefined && error && error.name === 'ApprovalError') {
+          info = { name: 'ApprovalError', code: typeof error.code === 'string' ? error.code : 'APPROVAL_UNAVAILABLE' };
+        }
+        if (info === undefined && error && typeof error.code === 'string') {
+          info = { name: typeof error.name === 'string' ? error.name : 'MockError', code: error.code };
+        }
+        results.push({
+          callId: call?.id,
+          name,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `Error: ${message}` }],
+            error: { message, ...(info !== undefined ? { info } : {}) },
+          },
+        });
+      }
+    }
+    return { results, additionalContexts: [], concluded: false };
   }
 
   /**
@@ -262,6 +447,11 @@ export function createMockDsh(options = {}) {
   const sessionEventListeners = new Set();
   const boundaryBySession = new Map();
   const agentsEmit = [];
+  const createdAgents = [];
+  const disposedAgents = [];
+  const initiatorCalls = [];
+  const presetResolveCalls = [];
+  const presetMountCalls = [];
   function makeAgent(sessionId) {
     const agent = { id: `agent:${sessionId}`, sessionId, kind: 'mock-agent', status: 'idle' };
     agent.session = { id: sessionId, sessionId, agent };
@@ -313,6 +503,89 @@ export function createMockDsh(options = {}) {
       return () => {
         sessionEventListeners.delete(handler);
       };
+    },
+    /**
+     * DSH ctx.agents.create({ sessionId, meta, setup }) -> { agent, dispose }.
+     * The mock Agent carries `runMaintenance`, and its setup context exposes
+     * Agent-scoped `tools.guard()` / `tools.register()`.
+     */
+    async create(options = {}) {
+      const sessionId = typeof options.sessionId === 'string' && options.sessionId.length > 0
+        ? options.sessionId
+        : `mock-direct-agent-${createdAgents.length + 1}`;
+      const agent = {
+        id: sessionId,
+        sessionId,
+        kind: 'mock-dedicated-agent',
+        status: 'idle',
+        disposed: false,
+        _maintenance: new Set(),
+        _maintenancePhase: null,
+      };
+      agent.session = { id: sessionId, sessionId, agent };
+      // Real DSH runMaintenance is a non-async, per-Agent mutually exclusive
+      // phase: a busy Agent throws synchronously and only task settlement
+      // returns the phase to idle (cancel merely aborts its signal).
+      agent.runMaintenance = (task) => {
+        if (agent.disposed) throw new Error(`agent "${sessionId}" lifecycle disposed`);
+        if (agent._maintenancePhase !== null) throw new Error(`agent "${sessionId}" already has active work`);
+        if (typeof task !== 'function') throw new TypeError('runMaintenance requires a task function');
+        const controller = new AbortController();
+        agent._maintenancePhase = controller;
+        agent._maintenance.add(controller);
+        return (async () => {
+          try {
+            return await task(controller.signal);
+          } finally {
+            agent._maintenance.delete(controller);
+            if (agent._maintenancePhase === controller) agent._maintenancePhase = null;
+          }
+        })();
+      };
+      const agentCtx = {
+        agent,
+        tools: {
+          guard(fn) {
+            return tools.guardScoped(agent, fn);
+          },
+          register(definition) {
+            return tools.register(definition);
+          },
+        },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+      };
+      const record = { sessionId, options, agent, agentCtx, disposed: false, handle: null };
+      createdAgents.push(record);
+      try {
+        if (typeof options.setup === 'function') await options.setup(agentCtx);
+      } catch (error) {
+        agent.disposed = true;
+        record.disposed = true;
+        throw error;
+      }
+      const dispose = async () => {
+        if (record.disposed) return;
+        record.disposed = true;
+        agent.disposed = true;
+        tools.pushAgentEvent(agent, 'handle-dispose');
+        for (const controller of [...agent._maintenance]) {
+          try {
+            controller.abort(new Error('agent disposed'));
+          } catch {
+            /* ignore */
+          }
+        }
+        agent._maintenance.clear();
+        tools.unmountAgent(agent);
+        disposedAgents.push(sessionId);
+      };
+      record.handle = { agent, dispose };
+      return record.handle;
+    },
+    /** DSH ctx.agents.withInitiator(agent, operation). */
+    withInitiator(agent, operation) {
+      initiatorCalls.push(agent);
+      return operation();
     },
   };
   function fireClaim(payload) {
@@ -850,6 +1123,18 @@ export function createMockDsh(options = {}) {
   // --- tools --------------------------------------------------------------
   const tools = new MockToolRegistry();
 
+  // --- agent presets (default preset + per-Agent tool mount) ---------------
+  const agentPresets = {
+    async resolve(id) {
+      presetResolveCalls.push(id);
+      return { id: typeof id === 'string' && id.length > 0 ? id : 'default' };
+    },
+    async mount(agentCtx, id) {
+      presetMountCalls.push({ agent: agentCtx?.agent, id });
+      if (agentCtx?.agent) tools.mountAgent(agentCtx.agent);
+    },
+  };
+
   // --- turn scripting helpers ---------------------------------------------
   function startTurn(sessionId, opts = {}) {
     const record = getRecord(sessionId);
@@ -978,7 +1263,13 @@ export function createMockDsh(options = {}) {
     questions,
     questionResolutions,
     agents,
+    agentPresets,
     tools,
+    createdAgents,
+    disposedAgents,
+    initiatorCalls,
+    presetResolveCalls,
+    presetMountCalls,
     agentEmitLog: agentsEmit,
     get sessionEventHookCount() {
       return sessionEventListeners.size;

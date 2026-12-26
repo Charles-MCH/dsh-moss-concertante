@@ -20,7 +20,7 @@ import type {
   CredentialEntry,
   GatewayCandidates,
   PendingInteraction,
-  PluginSettings,
+  PluginSettingsPatch,
   RpcCaller,
   SessionsView,
   SettingsUpdateResult,
@@ -38,6 +38,13 @@ import type { PairingQrResult } from './pairing';
 export type { PairingPayload, PairingQrResult } from './pairing';
 
 export const RPC_CHANNEL = '/moss-concertante';
+/** Hard cap for the read-only `directTools.catalog` request. */
+export const DIRECT_TOOLS_CATALOG_TIMEOUT_MS = 10_000;
+
+export interface CreateApiOptions {
+  /** Test seam; defaults to `DIRECT_TOOLS_CATALOG_TIMEOUT_MS`. */
+  directToolsCatalogTimeoutMs?: number;
+}
 
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message || error.name;
@@ -80,7 +87,7 @@ export interface VoiceApi {
   listTasks(taskId?: string, signal?: AbortSignal): Promise<ApiResult<{ tasks: TaskView[] }>>;
   getSettings(signal?: AbortSignal): Promise<ApiResult<SettingsView>>;
   setSettings(
-    settings: Partial<PluginSettings>,
+    settings: PluginSettingsPatch,
     summarizerCloudConsent?: boolean,
     signal?: AbortSignal,
   ): Promise<ApiResult<SettingsUpdateResult>>;
@@ -117,9 +124,15 @@ export interface VoiceApi {
   audioTicket(signal?: AbortSignal): Promise<ApiResult<AudioTicketGrant>>;
   /** Tailscale address candidates + gateway runtime facts + pending auto token. */
   gatewayCandidates(signal?: AbortSignal): Promise<ApiResult<GatewayCandidates>>;
+  /**
+   * Read-only catalog of local tools that can be exposed directly to MOSS.
+   * `unknown` on purpose: callers validate the payload defensively and treat
+   * an absent endpoint or an unknown shape as "not supported".
+   */
+  directToolsCatalog(signal?: AbortSignal): Promise<ApiResult<unknown>>;
 }
 
-export function createApi(rpc: RpcCaller): VoiceApi {
+export function createApi(rpc: RpcCaller, options: CreateApiOptions = {}): VoiceApi {
   const call = async <T>(endpoint: string, payload?: unknown, signal?: AbortSignal): Promise<ApiResult<T>> => {
     try {
       const result = signal === undefined
@@ -132,6 +145,11 @@ export function createApi(rpc: RpcCaller): VoiceApi {
       return { ok: false, code: 'transport', message: describeError(error) };
     }
   };
+  const catalogTimeoutMs = typeof options.directToolsCatalogTimeoutMs === 'number'
+    && Number.isFinite(options.directToolsCatalogTimeoutMs)
+    && options.directToolsCatalogTimeoutMs > 0
+    ? options.directToolsCatalogTimeoutMs
+    : DIRECT_TOOLS_CATALOG_TIMEOUT_MS;
 
   return {
     state: (signal) => call<VoiceState>('state', undefined, signal),
@@ -174,5 +192,37 @@ export function createApi(rpc: RpcCaller): VoiceApi {
       call<VoicePreviewResult>('voices.preview', text === undefined ? { voiceId } : { voiceId, text }, signal),
     audioTicket: (signal) => call<AudioTicketGrant>('audio.ticket', undefined, signal),
     gatewayCandidates: (signal) => call<GatewayCandidates>('gateway.candidates', undefined, signal),
+    // Low-5: a catalog request that hangs must not leave the card in
+    // "loading" forever. Abort the RPC after 10 s and resolve as a timeout
+    // error (shown with a retry button), never as "unsupported".
+    directToolsCatalog: async (signal?: AbortSignal): Promise<ApiResult<unknown>> => {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const abort = (): void => {
+        try {
+          controller?.abort();
+        } catch {
+          /* already aborted */
+        }
+      };
+      const onCallerAbort = (): void => abort();
+      if (signal !== undefined) {
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const timeout = new Promise<ApiResult<unknown>>((resolve) => {
+        timer = setTimeout(() => {
+          abort();
+          resolve({ ok: false, code: 'timeout', message: `directTools.catalog timed out after ${catalogTimeoutMs} ms` });
+        }, catalogTimeoutMs);
+      });
+      const request = call<unknown>('directTools.catalog', undefined, controller?.signal ?? signal);
+      try {
+        return await Promise.race([request, timeout]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (signal !== undefined) signal.removeEventListener('abort', onCallerAbort);
+      }
+    },
   };
 }

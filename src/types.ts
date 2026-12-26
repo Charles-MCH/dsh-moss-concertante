@@ -2,6 +2,10 @@
  * Shared contracts for dsh-moss-concertante.
  * All modules import from here; no module-level mutable state anywhere.
  */
+import {
+  DEFAULT_DIRECT_TOOL_SETTINGS,
+  type DirectToolSettings,
+} from './direct-tools/types.js';
 
 export type SessionId = string;
 export type TaskId = string;
@@ -110,6 +114,8 @@ export interface PluginSettings {
   summarizer: { provider: string; model: string } | null; // null = follow agentDefaultModel
   timelineReceipts: boolean; // auto receipts when Timeline projection available
   credentials: Record<string, { allowBackendModelRead: boolean }>;
+  /** MOSS direct tools: master switch, allowlist and execution limits (default off). */
+  directTools: DirectToolSettings;
 }
 
 /** Client<->Host control plane over ctx.connection.rpc channel '/moss-concertante'. */
@@ -124,6 +130,7 @@ export type ControlEndpoint =
   | 'tasks.list'
   | 'settings.get'
   | 'settings.set'
+  | 'directTools.catalog'
   | 'credentials.list'
   | 'credentials.set'
   | 'credentials.delete'
@@ -187,6 +194,7 @@ export const DEFAULT_SETTINGS: PluginSettings = deepFreeze({
   summarizer: null,
   timelineReceipts: true,
   credentials: {},
+  directTools: DEFAULT_DIRECT_TOOL_SETTINGS,
 });
 
 /** MOSS protocol constants. */

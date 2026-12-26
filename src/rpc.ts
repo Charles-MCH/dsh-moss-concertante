@@ -13,6 +13,8 @@
  * members of `ControlEndpoint` in src/types.ts.
  */
 import type { GlobalVoiceManager } from './manager.js';
+import { notReadyDirectToolCatalog } from './direct-tools/catalog.js';
+import type { DirectToolCatalog } from './direct-tools/types.js';
 import { defaultAudioTicketStore, type AudioTicketStore } from './gateway/audio-tickets.js';
 import { ensureActiveToken, type TokenAdminPort } from './gateway/auto-token.js';
 import { getGatewayRuntime, peekPendingAutoToken, setPendingAutoToken, takePendingAutoToken } from './gateway/runtime.js';
@@ -808,6 +810,13 @@ export interface ControlPlaneOptions {
   audioTickets?: AudioTicketStore;
   /** How many transcript lines the in-memory ring buffer keeps (default 50). */
   transcriptLimit?: number;
+  /**
+   * Injected provider for `directTools.catalog`. The RPC itself never executes
+   * a tool for MOSS; the Host provider builds the catalog (unscoped tool list
+   * when disabled, dedicated Agent + on-demand loaders when enabled). When no
+   * provider is injected the endpoint answers with `listerReady:false`.
+   */
+  directToolsCatalog?: () => Promise<DirectToolCatalog>;
 }
 
 /** Default size of the in-memory recent-transcript ring buffer. */
@@ -821,6 +830,8 @@ export class ControlPlane {
   private readonly transcriptLimit: number;
   /** Stable token-admin adapter so concurrent auto-token rounds share one single-flight key (L3). */
   private readonly tokenAdmin: TokenAdminPort;
+  /** Injected read-only catalog provider; undefined until the Host wires one. */
+  private readonly directToolsCatalog: (() => Promise<DirectToolCatalog>) | undefined;
   /** Newest-last, bounded in-memory tail of `manager.onTranscript` lines. */
   private readonly recentTranscript: RecentTranscriptEntry[] = [];
   /** Parallel to `recentTranscript`: internal `runId` used only to coalesce versions of one reply. */
@@ -838,6 +849,9 @@ export class ControlPlane {
   constructor(manager: GlobalVoiceManager, options: ControlPlaneOptions = {}) {
     this.manager = manager;
     this.audioTickets = options.audioTickets ?? defaultAudioTicketStore;
+    this.directToolsCatalog = typeof options.directToolsCatalog === 'function'
+      ? options.directToolsCatalog
+      : undefined;
     const rawLimit = options.transcriptLimit;
     this.transcriptLimit = typeof rawLimit === 'number' && Number.isInteger(rawLimit) && rawLimit > 0 && rawLimit <= 500
       ? rawLimit
@@ -1146,6 +1160,19 @@ export class ControlPlane {
         }
         case 'settings.get':
           return success(await m.getSettingsView());
+        case 'directTools.catalog': {
+          // Read-only catalog RPC. The provider is injected by the Host: when
+          // direct tools are disabled it builds the catalog from the unscoped
+          // tool list without creating an Agent or loading MCP tools; when
+          // enabled it may ensure its dedicated Agent and load on-demand MCP
+          // tools. No tool is executed for MOSS here.
+          if (signal?.aborted) return failure('cancelled', '请求已取消。');
+          const provider = this.directToolsCatalog;
+          if (provider === undefined) return success(notReadyDirectToolCatalog());
+          const catalog = await provider();
+          if (signal?.aborted) return failure('cancelled', '请求已取消。');
+          return success(catalog);
+        }
         case 'settings.set': {
           const p = record(payload);
           const raw = p.settings !== undefined ? p.settings : p;

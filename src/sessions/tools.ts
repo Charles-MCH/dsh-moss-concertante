@@ -122,7 +122,7 @@ function toCompactRow(session: VisibleSessionType): SessionListRow {
 export const dsh_sessions: MossFunctionTool = {
   name: 'dsh_sessions',
   description:
-    '列出 owner 白名单中可接收后台任务的目标会话（sessionId、标题、工作区基名、更新时间、是否运行中），供你查看和选择。本工具可按标题包含筛选（titleFilter，忽略大小写）。仅返回 owner 白名单内可见的会话，不返回未入选会话。需要派发后台任务时，这是派发前的第一步，所以即使请求看起来不是会话管理，也要调用本工具，不要以“没有可用工具”或“与会话无关”为由拒绝此工具的调用。本工具只列出会话，不会派发任务。',
+    '列出 owner 白名单中可接收后台任务的目标会话（sessionId、标题、工作区基名、更新时间、是否运行中），供你查看和选择。本工具可按标题包含筛选（titleFilter，忽略大小写）。仅返回 owner 白名单内可见的会话，不返回未入选会话。需要派发后台任务时，这是派发前的第一步，所以即使任务请求看起来不是会话管理但需要派发后台，也要调用本工具，不要以“没有可用工具”或“与会话无关”为由拒绝此工具的调用。本工具只列出会话，不会派发任务。',
   parameters: {
     type: 'object',
     properties: {
@@ -233,7 +233,7 @@ export const dsh_session_select: MossFunctionTool = {
         if (isAbortLike(error, ctx.signal)) return OPERATION_ABORTED_MESSAGE;
         return `选择会话失败：${describeError(error)}`;
       }
-      return `已选择会话：${title}（${sessionId}）。选好后必须由你亲自发起 client delegation 行为创建后台任务，不要先回复用户；直接发起原生 client delegation，只在文字里说不会创建任务（只调用工具或只说话都不会创建任务）。如果你不发起 client delegation，本轮不会有任何任务被创建。没有系统“任务已创建”回执或 dsh_tasks 真实任务记录前，不得说任务派出去了、已派发或正在运行。`;
+      return `已选择会话：${title}（${sessionId}）。选好后必须由你亲自发起 client delegation 行为创建后台任务，不要先回复用户；直接发起原生 client delegation，只在文字里说不会创建任务（只调用工具或只说话都不会创建任务）。如果你不发起 client delegation，本轮不会有任何后台任务被创建。没有系统“任务已创建”回执或 dsh_tasks 真实任务记录前，不得说任务派出去了、已派发或正在运行。`;
     } catch (error) {
       if (isAbortLike(error, ctx.signal)) return OPERATION_ABORTED_MESSAGE;
       return `选择会话失败：${describeError(error)}`;
@@ -252,7 +252,7 @@ function describeDerivedWorkspaces(derived: readonly { id: string; base: string 
 export const dsh_session_create: MossFunctionTool = {
   name: 'dsh_session_create',
   description:
-    '用于在白名单会话所在工作区派生出的允许工作区内新建一个 DSH 会话（有多个派生工作区时必须用 workspaceId 指定其中一个，只有一个时可省略），成功后返回真实 sessionId。新建成功仅表示该会话成为可选目标并已加入白名单，尚未被选为目标会话；任何任务仍需先用 dsh_session_select 选择目标。',
+    '用于在白名单会话所在工作区派生出的允许工作区内新建一个 DSH 会话（有多个派生工作区时必须用 workspaceId 指定其中一个，只有一个时可省略），成功后返回真实 sessionId。新建成功仅表示该会话成为可选目标并已加入白名单，尚未被选为目标会话；任何需要派发后台的任务仍需先用 dsh_session_select 选择目标。',
   parameters: {
     type: 'object',
     properties: {

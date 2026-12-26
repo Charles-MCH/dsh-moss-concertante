@@ -236,6 +236,28 @@ export interface SummarizerSettings {
   model: string;
 }
 
+/**
+ * Voice direct-tools settings (`settings.directTools`). Older Hosts omit this
+ * block entirely; the settings card treats its absence as "not supported".
+ */
+export interface DirectToolsSettings {
+  /** Master switch; default false (nothing is exposed to MOSS). */
+  enabled: boolean;
+  /** Real tool names enabled for direct calls (never the MOSS alias). */
+  tools: string[];
+  /**
+   * Real tool names the owner has already reviewed (default []). Feeds the
+   * `newTool` review hint only; it never gates what may be sent to MOSS.
+   */
+  reviewed: string[];
+  /** Hide the dedicated MOSS session in the sidebar (display only). */
+  hideDedicatedAgent: boolean;
+  /** Per-call hard timeout in ms (500..8000, default 2500). */
+  timeoutMs: number;
+  /** Maximum output length in Unicode code points (200..4000, default 800). */
+  maxOutputCodePoints: number;
+}
+
 export interface PluginSettings {
   allowedSessionIds: string[];
   profile: VoiceProfile;
@@ -243,7 +265,17 @@ export interface PluginSettings {
   summarizer: SummarizerSettings | null;
   timelineReceipts: boolean;
   credentials: Record<string, { allowBackendModelRead: boolean }>;
+  /** Present when the Host supports voice direct tools. */
+  directTools?: DirectToolsSettings;
 }
+
+/**
+ * Patch accepted by `settings.set`: `directTools` is merged field-by-field on
+ * the Host, so callers may send only the fields they change (e.g. `{ reviewed }`).
+ */
+export type PluginSettingsPatch = Partial<Omit<PluginSettings, 'directTools'>> & {
+  directTools?: Partial<DirectToolsSettings>;
+};
 
 /** One inclusive numeric range reported by the Host in `profileLimits`. */
 export interface ProfileRange {
@@ -278,6 +310,12 @@ export interface SettingsView {
   callActive: boolean;
   defaults: PluginSettings;
   profileLimits: ProfileLimits;
+  /**
+   * Hosts may expose the direct-tools block at the top level of the view or
+   * inside `settings`; the client accepts either location and always submits
+   * the patch as `{ directTools: ... }` through `settings.set`.
+   */
+  directTools?: DirectToolsSettings;
 }
 
 export interface SettingsUpdateResult {
@@ -439,6 +477,52 @@ export interface VoicesPage {
   data: VoiceOption[];
   has_more: boolean;
   next_cursor: string | null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Voice direct tools catalog (`directTools.catalog`)                          */
+/* -------------------------------------------------------------------------- */
+
+export type DirectToolSourceKind = 'dsh' | 'plugin' | 'mcp' | 'unknown';
+export type DirectToolRiskHint = 'read' | 'write' | 'unknown';
+
+export interface DirectToolCatalogEntry {
+  name: string;
+  mossName: string;
+  renamed: boolean;
+  sourceKind: DirectToolSourceKind;
+  sourceName: string;
+  description: string;
+  riskHint: DirectToolRiskHint;
+  riskReasons: string[];
+  heavy: boolean;
+  heavyReasons: string[];
+  builtinExcluded: boolean;
+  builtinExcludedReason?: string;
+  available: boolean;
+  unavailableReason?: string;
+  enabled: boolean;
+  /**
+   * Review hint only: true when the real name is not in `reviewed`. The Host
+   * always sends it; when missing the client treats it as true (conservative).
+   */
+  newTool: boolean;
+  descHash: string;
+}
+
+export interface DirectToolCatalog {
+  generatedAt: number;
+  listerReady: boolean;
+  listerError?: string;
+  enabledCount: number;
+  totalCount: number;
+  entries: DirectToolCatalogEntry[];
+  /**
+   * Client-side derived: number of raw Host entries dropped because the list
+   * exceeded the 2000-entry client bound (undefined / absent when none were
+   * dropped). Not a Host field.
+   */
+  droppedEntries?: number;
 }
 
 export type VoiceVerifyResult =

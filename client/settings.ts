@@ -39,6 +39,32 @@ import {
   type ProfileField,
   type ProfileIssue,
 } from './pure';
+import {
+  buildDirectToolsPatch,
+  bulkSelectGroup,
+  clearGroupSelection,
+  DIRECT_TOOL_CONTROL_TOOL_COUNT,
+  DIRECT_TOOL_DESCRIPTION_MAX_CHARS,
+  DIRECT_TOOL_MOSS_LIMIT,
+  DIRECT_TOOLS_MAX_CATALOG_ENTRIES,
+  DIRECT_TOOLS_MAX_OUTPUT_RANGE,
+  DIRECT_TOOLS_TIMEOUT_RANGE,
+  directToolBadges,
+  directToolCounts,
+  directToolGroupTitle,
+  directToolLimitExceeded,
+  groupDirectTools,
+  isDirectToolsCatalogUnsupportedCode,
+  isDirectToolsFirstRun,
+  isDirectToolToggleable,
+  mergeReviewedTools,
+  normalizeDirectToolCatalog,
+  parseDirectToolInteger,
+  readDirectToolsSettings,
+  toggleToolEnabled,
+  truncateDirectToolDescription,
+  type DirectToolBadgeKind,
+} from './direct-tools';
 import { useCollapsedPref } from './prefs';
 import { h, React, type ReactElement, type ReactNode } from './react';
 import type { VoiceApi, VoicePreviewResult } from './api';
@@ -55,11 +81,15 @@ import type { VoiceStore } from './store';
 import type {
   ApiResult,
   CredentialEntry,
+  DirectToolCatalog,
+  DirectToolCatalogEntry,
+  DirectToolsSettings,
   GatewayCandidates,
   PluginSettings,
   ProfileLimits,
   SessionsView,
   SettingsView,
+  SettingsUpdateResult,
   TailscaleCandidate,
   TokenRecord,
   VoiceOption,
@@ -1432,6 +1462,536 @@ function GatewayCard({ api, store, t, settings, tokens }: CardProps & { settings
 }
 
 /* -------------------------------------------------------------------------- */
+/* Voice direct tools                                                          */
+/* -------------------------------------------------------------------------- */
+
+type DirectToolsCatalogState =
+  | { phase: 'loading' }
+  | { phase: 'ready'; catalog: DirectToolCatalog }
+  | { phase: 'unsupported'; detail: string | null }
+  | { phase: 'not-ready'; detail: string | null }
+  | { phase: 'error'; code: string; message: string | null };
+
+const DIRECT_TOOL_BADGE_TONES: Readonly<Record<DirectToolBadgeKind, 'danger' | 'warn' | 'info' | 'idle'>> = {
+  write: 'danger',
+  riskUnknown: 'warn',
+  heavy: 'warn',
+  newTool: 'info',
+  unavailable: 'danger',
+  builtinExcluded: 'idle',
+  notEffective: 'warn',
+  renamed: 'info',
+};
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * "语音直供工具" card: the owner picks which local tools MOSS may call
+ * directly. Tools are grouped by source; every checkbox only edits the local
+ * draft and Save submits `{ directTools: {...} }` through `settings.set`.
+ * Risk / heavy / new-tool badges are hints; a checked row can always be
+ * unchecked (ghost / unavailable / excluded / new rows included), while an
+ * unchecked row needs `available && !builtinExcluded`. Only a settings view
+ * without a `directTools` block or an explicit unknown-endpoint/not-found RPC
+ * answer is "not supported"; other catalog failures show an error + retry,
+ * and `listerReady:false` is its own "not ready" state.
+ */
+function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { settings: SettingsView | null }): ReactElement {
+  const config = readDirectToolsSettings(settings);
+  const configFingerprint = config === null ? null : JSON.stringify(config);
+  const [draft, setDraft] = React.useState<DirectToolsSettings | null>(config);
+  const [timeoutText, setTimeoutText] = React.useState(() => (config === null ? '' : String(config.timeoutMs)));
+  const [maxOutputText, setMaxOutputText] = React.useState(() => (config === null ? '' : String(config.maxOutputCodePoints)));
+  const [catalogState, setCatalogState] = React.useState<DirectToolsCatalogState>({ phase: 'loading' });
+  const [busy, setBusy] = React.useState<'save' | 'review' | null>(null);
+  const [message, setMessage] = React.useState<Message | null>(null);
+  const [bulkNotices, setBulkNotices] = React.useState<Record<string, number>>({});
+  const seededFingerprint = React.useRef<string | null>(configFingerprint);
+  // 'full' (normal Save) re-seeds the whole draft from the fresh Host view.
+  // 'reviewed' (「我已评审当前工具」) only adopts the reviewed list so other
+  // unsaved draft edits survive that bookkeeping save.
+  const syncMode = React.useRef<'full' | 'reviewed' | null>(null);
+  const mounted = React.useRef(true);
+
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // Re-seed the draft when a fresh settings view arrives. Local edits never
+  // change the fingerprint, so they are kept until a Save/Review succeeds.
+  React.useEffect(() => {
+    if (config === null || configFingerprint === null) return;
+    if (seededFingerprint.current === configFingerprint) return;
+    const mode = syncMode.current;
+    syncMode.current = null;
+    seededFingerprint.current = configFingerprint;
+    if (mode === 'reviewed') {
+      setDraft((current) => (current === null ? config : { ...current, reviewed: config.reviewed }));
+      return;
+    }
+    setDraft(config);
+    setTimeoutText(String(config.timeoutMs));
+    setMaxOutputText(String(config.maxOutputCodePoints));
+  }, [configFingerprint]);
+
+  const loadCatalog = React.useCallback(async (): Promise<void> => {
+    setCatalogState((current) => (current.phase === 'ready' ? current : { phase: 'loading' }));
+    let result: ApiResult<unknown>;
+    try {
+      result = typeof api.directToolsCatalog === 'function'
+        ? await api.directToolsCatalog()
+        : { ok: false, code: 'moss-concertante/unknown-endpoint', message: 'directTools.catalog is not available' };
+    } catch (error) {
+      result = { ok: false, code: 'transport', message: errorMessage(error) };
+    }
+    if (!mounted.current) return;
+    if (!result.ok) {
+      // Only an explicit unknown-endpoint / not-found answer means the Host
+      // version does not support the catalog. Transport, cancellation, timeout
+      // and internal errors are retryable errors.
+      if (isDirectToolsCatalogUnsupportedCode(result.code)) {
+        setCatalogState({ phase: 'unsupported', detail: result.message });
+      } else {
+        setCatalogState({ phase: 'error', code: result.code, message: result.message });
+      }
+      return;
+    }
+    const catalog = normalizeDirectToolCatalog(result.value);
+    if (catalog === null) {
+      setCatalogState({ phase: 'error', code: 'invalid-shape', message: null });
+      return;
+    }
+    if (!catalog.listerReady) {
+      setCatalogState({
+        phase: 'not-ready',
+        detail: typeof catalog.listerError === 'string' && catalog.listerError.length > 0 ? catalog.listerError : null,
+      });
+      return;
+    }
+    setCatalogState({ phase: 'ready', catalog });
+  }, [api]);
+
+  React.useEffect(() => {
+    void loadCatalog();
+  }, [loadCatalog]);
+
+  const catalog = catalogState.phase === 'ready' ? catalogState.catalog : null;
+  const groups = React.useMemo(() => (catalog === null ? [] : groupDirectTools(catalog.entries)), [catalog]);
+
+  if (settings === null) {
+    return h(
+      Card,
+      { title: t('settings.directTools.title'), description: t('settings.directTools.desc') },
+      h(Empty, {}, t('common.loading')),
+    );
+  }
+
+  if (draft === null) {
+    // Older Host: the settings view carries no `directTools` block at all.
+    return h(
+      Card,
+      { title: t('settings.directTools.title'), description: t('settings.directTools.desc') },
+      h(Banner, { tone: 'warn' }, t('settings.directTools.unsupported')),
+    );
+  }
+
+  const editable = draft.enabled && busy === null;
+  const counts = catalog === null ? null : directToolCounts(catalog, draft.tools);
+  const limitExceeded = directToolLimitExceeded(draft.tools.length);
+  const timeoutValue = parseDirectToolInteger(timeoutText, DIRECT_TOOLS_TIMEOUT_RANGE);
+  const maxOutputValue = parseDirectToolInteger(maxOutputText, DIRECT_TOOLS_MAX_OUTPUT_RANGE);
+  const timeoutError = timeoutText.trim().length > 0 && timeoutValue === null ? t('settings.directTools.timeoutInvalid') : undefined;
+  const maxOutputError = maxOutputText.trim().length > 0 && maxOutputValue === null ? t('settings.directTools.maxOutputInvalid') : undefined;
+
+  const patchDraft = (next: Partial<DirectToolsSettings>): void => {
+    setDraft((current) => (current === null ? current : { ...current, ...next }));
+  };
+
+  // Tool-list edits always derive from the latest draft, so two events
+  // dispatched before a re-render compose instead of overwriting each other.
+  const patchTools = (transform: (tools: string[]) => string[]): void => {
+    setDraft((current) => (current === null ? current : { ...current, tools: transform(current.tools) }));
+  };
+
+  const selectAll = (groupEntries: readonly DirectToolCatalogEntry[], key: string): void => {
+    const skipped = bulkSelectGroup(groupEntries, draft.tools).skipped;
+    patchTools((tools) => bulkSelectGroup(groupEntries, tools).tools);
+    setBulkNotices((current) => ({ ...current, [key]: skipped }));
+  };
+
+  const clearGroup = (groupEntries: readonly { name: string }[], key: string): void => {
+    patchTools((tools) => clearGroupSelection(groupEntries, tools));
+    setBulkNotices((current) => {
+      if (!(key in current)) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const save = async (): Promise<void> => {
+    const timeoutMs = parseDirectToolInteger(timeoutText, DIRECT_TOOLS_TIMEOUT_RANGE);
+    if (timeoutMs === null) {
+      setMessage({ tone: 'danger', text: t('settings.directTools.timeoutInvalid') });
+      return;
+    }
+    const maxOutputCodePoints = parseDirectToolInteger(maxOutputText, DIRECT_TOOLS_MAX_OUTPUT_RANGE);
+    if (maxOutputCodePoints === null) {
+      setMessage({ tone: 'danger', text: t('settings.directTools.maxOutputInvalid') });
+      return;
+    }
+    setBusy('save');
+    setMessage(null);
+    // Checking a tool by hand counts as reviewing it; untouched new tools keep
+    // their newTool flag. The Host merges this with its own reviewed list.
+    const reviewed = mergeReviewedTools(draft.reviewed, draft.tools);
+    const patch = buildDirectToolsPatch({ ...draft, reviewed, timeoutMs, maxOutputCodePoints });
+    let result: ApiResult<SettingsUpdateResult>;
+    try {
+      result = await store.run('settings.set', () => api.setSettings({ directTools: patch }));
+    } catch (error) {
+      result = { ok: false, code: 'transport', message: errorMessage(error) };
+    }
+    if (result.ok) {
+      // Apply the normalized draft immediately, then sync with the Host's
+      // fresh settings view and refreshed catalog.
+      setDraft(patch);
+      setTimeoutText(String(patch.timeoutMs));
+      setMaxOutputText(String(patch.maxOutputCodePoints));
+      syncMode.current = 'full';
+      await reload('settings');
+      await loadCatalog();
+    }
+    if (!mounted.current) return;
+    setBusy(null);
+    if (result.ok) {
+      setBulkNotices({});
+      setMessage({ tone: 'success', text: t('settings.directTools.saved') });
+    } else {
+      setMessage({ tone: 'danger', text: t('settings.saveFailed', { message: result.message }) });
+    }
+  };
+
+  /**
+   * 「我已评审当前工具」: mark every real name in the current catalog as
+   * reviewed. Only `{ reviewed }` is submitted; unsaved draft edits (checks,
+   * timeout text, hide switch) are preserved across the settings reload.
+   */
+  const markReviewed = async (): Promise<void> => {
+    if (catalog === null) return;
+    const reviewed = mergeReviewedTools(draft.reviewed, catalog.entries.map((entry) => entry.name));
+    setBusy('review');
+    setMessage(null);
+    let result: ApiResult<SettingsUpdateResult>;
+    try {
+      result = await store.run('settings.set', () => api.setSettings({ directTools: { reviewed } }));
+    } catch (error) {
+      result = { ok: false, code: 'transport', message: errorMessage(error) };
+    }
+    if (result.ok) {
+      setDraft((current) => (current === null ? current : { ...current, reviewed }));
+      syncMode.current = 'reviewed';
+      await reload('settings');
+      await loadCatalog();
+    }
+    if (!mounted.current) return;
+    setBusy(null);
+    if (result.ok) {
+      setBulkNotices({});
+      setMessage({ tone: 'success', text: t('settings.directTools.reviewedSaved', { count: catalog.entries.length }) });
+    } else {
+      setMessage({ tone: 'danger', text: t('settings.saveFailed', { message: result.message }) });
+    }
+  };
+
+  return h(
+    Card,
+    { title: t('settings.directTools.title'), description: t('settings.directTools.desc') },
+    h(
+      'div',
+      {
+        className: 'mlg-direct-tools',
+        'data-enabled': draft.enabled ? 'true' : 'false',
+        'data-disabled': draft.enabled ? 'false' : 'true',
+      },
+      h(
+        'div',
+        { className: 'mlg-row mlg-wrap mlg-direct-master' },
+        h(Switch, {
+          id: 'mlg-direct-enabled',
+          checked: draft.enabled,
+          disabled: busy !== null,
+          label: t('settings.directTools.enable'),
+          onChange: (next: boolean) => patchDraft({ enabled: next }),
+        }),
+        h('span', null, t('settings.directTools.enable')),
+      ),
+      h('div', { className: 'mlg-small mlg-secondary' }, t('settings.directTools.enableHint')),
+      draft.enabled ? null : h(Banner, { tone: 'info' }, t('settings.directTools.disabledNotice')),
+      h(
+        'div',
+        { className: 'mlg-direct-body', 'data-disabled': draft.enabled ? 'false' : 'true' },
+        counts === null
+          ? null
+          : h(
+            'div',
+            { className: 'mlg-direct-summary' },
+            h(
+              'span',
+              { className: 'mlg-small mlg-secondary' },
+              draft.enabled
+                ? t('settings.directTools.count', { checked: counts.enabled, total: counts.total })
+                : t('settings.directTools.countDisabled', { checked: counts.enabled }),
+            ),
+            h(
+              Button,
+              {
+                size: 'sm',
+                busy: busy === 'review',
+                disabled: busy !== null,
+                onClick: () => void markReviewed(),
+              },
+              t('settings.directTools.markReviewed'),
+            ),
+          ),
+        limitExceeded
+          ? h(Banner, { tone: 'warn' }, t('settings.directTools.limitExceeded', {
+            enabled: draft.tools.length,
+            control: DIRECT_TOOL_CONTROL_TOOL_COUNT,
+            limit: DIRECT_TOOL_MOSS_LIMIT,
+          }))
+          : null,
+        catalogState.phase === 'loading'
+          ? h(Empty, {}, t('common.loading'))
+          : catalogState.phase === 'unsupported'
+            ? h(
+              'div',
+              { className: 'mlg-direct-unsupported' },
+              h(Banner, { tone: 'warn' }, t('settings.directTools.unsupported')),
+              catalogState.detail === null || catalogState.detail.length === 0
+                ? null
+                : h('div', { className: 'mlg-small mlg-muted' }, t('settings.directTools.unsupportedDetail', { message: catalogState.detail })),
+            )
+            : catalogState.phase === 'not-ready'
+              ? h(
+                'div',
+                { className: 'mlg-direct-unsupported' },
+                h(
+                  Banner,
+                  { tone: 'warn' },
+                  catalogState.detail === null
+                    ? t('settings.directTools.listerNotReady')
+                    : t('settings.directTools.listerNotReadyDetail', { message: catalogState.detail }),
+                ),
+                h('div', { className: 'mlg-row' }, h(Button, { size: 'sm', disabled: busy !== null, onClick: () => void loadCatalog() }, t('common.retry'))),
+              )
+              : catalogState.phase === 'error'
+                ? h(
+                  'div',
+                  { className: 'mlg-direct-unsupported' },
+                  h(
+                    Banner,
+                    { tone: 'danger' },
+                    catalogState.code === 'timeout'
+                      ? t('settings.directTools.catalogTimeout')
+                      : t('settings.directTools.catalogError', {
+                        message: catalogState.message !== null && catalogState.message.length > 0
+                          ? catalogState.message
+                          : t('settings.directTools.catalogInvalid'),
+                      }),
+                  ),
+                  h('div', { className: 'mlg-row' }, h(Button, { size: 'sm', disabled: busy !== null, onClick: () => void loadCatalog() }, t('common.retry'))),
+                )
+                : catalog === null
+                  ? null
+                  : h(
+                    'div',
+                    { className: 'mlg-direct-catalog' },
+                    catalog.droppedEntries !== undefined && catalog.droppedEntries > 0
+                      ? h(Banner, { tone: 'warn' }, t('settings.directTools.entriesTruncated', {
+                        limit: DIRECT_TOOLS_MAX_CATALOG_ENTRIES,
+                        count: catalog.droppedEntries,
+                      }))
+                      : null,
+                    isDirectToolsFirstRun(catalog, draft.reviewed)
+                      ? h(Banner, { tone: 'info' }, t('settings.directTools.firstRunHint'))
+                      : null,
+                    groups.length === 0
+                  ? h(Empty, {}, t('settings.directTools.empty'))
+                  : groups.map((group) =>
+                    h(
+                      'div',
+                      {
+                        key: group.key,
+                        className: 'mlg-direct-group',
+                        'data-group-kind': group.kind,
+                        'data-group-source': group.sourceName,
+                      },
+                      h(
+                        'div',
+                        { className: 'mlg-direct-group-head' },
+                        h('span', { className: 'mlg-direct-group-title' }, directToolGroupTitle(group, t)),
+                        h(
+                          'div',
+                          { className: 'mlg-direct-group-actions' },
+                          h(Button, { size: 'sm', disabled: !editable, onClick: () => selectAll(group.entries, group.key) }, t('settings.directTools.bulk.select')),
+                          h(
+                            Button,
+                            { size: 'sm', variant: 'ghost', disabled: !editable, onClick: () => clearGroup(group.entries, group.key) },
+                            t('settings.directTools.bulk.clear'),
+                          ),
+                        ),
+                      ),
+                      bulkNotices[group.key] === undefined
+                        ? null
+                        : h(
+                          'div',
+                          { className: 'mlg-small mlg-secondary mlg-direct-bulk-notice', role: 'status' },
+                          t('settings.directTools.bulk.skipped', { count: bulkNotices[group.key] }),
+                        ),
+                      ...group.entries.map((entry) => {
+                        const checked = draft.tools.includes(entry.name);
+                        const toggleable = isDirectToolToggleable(entry, checked);
+                        const rowDisabled = !toggleable || !editable;
+                        const badges = directToolBadges(entry, { checked, masterEnabled: draft.enabled });
+                        const displayName = entry.renamed ? entry.mossName : entry.name;
+                        const description = truncateDirectToolDescription(entry.description, DIRECT_TOOL_DESCRIPTION_MAX_CHARS);
+                        const details = badges
+                          .map((badge) => {
+                            const label = t(badge.labelKey);
+                            const text = badge.detail !== null && badge.detail.length > 0
+                              ? badge.detail
+                              : (badge.detailKey === undefined ? '' : t(badge.detailKey));
+                            return { badge, label, text };
+                          })
+                          .filter((item) => item.text.length > 0 && item.text !== item.label);
+                        return h(
+                          'label',
+                          {
+                            key: entry.name,
+                            className: 'mlg-check-row mlg-direct-row',
+                            'data-tool': entry.name,
+                            'data-disabled': rowDisabled ? 'true' : 'false',
+                            title: toggleable ? undefined : (entry.builtinExcluded ? entry.builtinExcludedReason : entry.unavailableReason),
+                          },
+                          h('input', {
+                            type: 'checkbox',
+                            checked,
+                            disabled: rowDisabled,
+                            'aria-label': displayName,
+                            onChange: (event: { currentTarget: HTMLInputElement }) => {
+                              if (!toggleable) return;
+                              patchTools((tools) => toggleToolEnabled(tools, entry.name, event.currentTarget.checked));
+                            },
+                          }),
+                          h(
+                            'span',
+                            { className: 'mlg-direct-row-main' },
+                            h(
+                              'span',
+                              { className: 'mlg-direct-row-name' },
+                              h('span', { className: 'mlg-mono mlg-direct-name' }, displayName),
+                              entry.renamed
+                                ? h('span', { className: 'mlg-small mlg-muted' }, t('settings.directTools.originalName', { name: entry.name }))
+                                : null,
+                            ),
+                            badges.length === 0
+                              ? null
+                              : h(
+                                'span',
+                                { className: 'mlg-direct-badges' },
+                                ...badges.map((badge) => h(Tag, { key: badge.kind, tone: DIRECT_TOOL_BADGE_TONES[badge.kind] }, t(badge.labelKey))),
+                              ),
+                            h(
+                              'span',
+                              { className: 'mlg-direct-desc', title: description.truncated && entry.description.length > 0 ? entry.description : undefined },
+                              description.text.length === 0 ? t('settings.directTools.noDescription') : description.text,
+                            ),
+                            ...details.map((item) =>
+                              h(
+                                'span',
+                                { key: `${item.badge.kind}:detail`, className: 'mlg-direct-reason' },
+                                t('settings.directTools.reasonLine', { label: item.label, detail: item.text }),
+                              ),
+                            ),
+                          ),
+                        );
+                      }),
+                    ),
+                  ),
+              ),
+        h(
+          'div',
+          { className: 'mlg-grid-2' },
+          h(
+            Field,
+            {
+              label: t('settings.directTools.timeout'),
+              htmlFor: 'mlg-direct-timeout',
+              hint: t('settings.directTools.timeoutHint'),
+              error: timeoutError,
+            },
+            h(TextInput, {
+              id: 'mlg-direct-timeout',
+              type: 'number',
+              min: DIRECT_TOOLS_TIMEOUT_RANGE.min,
+              max: DIRECT_TOOLS_TIMEOUT_RANGE.max,
+              step: 100,
+              value: timeoutText,
+              disabled: !editable,
+              onChange: setTimeoutText,
+            }),
+          ),
+          h(
+            Field,
+            {
+              label: t('settings.directTools.maxOutput'),
+              htmlFor: 'mlg-direct-max-output',
+              hint: t('settings.directTools.maxOutputHint'),
+              error: maxOutputError,
+            },
+            h(TextInput, {
+              id: 'mlg-direct-max-output',
+              type: 'number',
+              min: DIRECT_TOOLS_MAX_OUTPUT_RANGE.min,
+              max: DIRECT_TOOLS_MAX_OUTPUT_RANGE.max,
+              step: 100,
+              value: maxOutputText,
+              disabled: !editable,
+              onChange: setMaxOutputText,
+            }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'mlg-row mlg-wrap' },
+          h(Switch, {
+            id: 'mlg-direct-hide-agent',
+            checked: draft.hideDedicatedAgent,
+            disabled: !editable,
+            label: t('settings.directTools.hideDedicatedAgent'),
+            onChange: (next: boolean) => patchDraft({ hideDedicatedAgent: next }),
+          }),
+          h('span', null, t('settings.directTools.hideDedicatedAgent')),
+        ),
+        h('div', { className: 'mlg-small mlg-secondary' }, t('settings.directTools.hideDedicatedAgentHint')),
+      ),
+      h(
+        'div',
+        { className: 'mlg-row' },
+        h(Button, { variant: 'primary', busy: busy === 'save', disabled: busy !== null, onClick: () => void save() }, t('settings.directTools.save')),
+      ),
+      h(Feedback, { message }),
+    ),
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* Voice profile                                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -2288,6 +2848,7 @@ export function createSettingsSection({ api, store, t }: SettingsDeps): (props: 
       h(UserCredentialsCard, { ...shared, credentials: data.credentials }),
       h(TokensCard, { ...shared, tokens: data.tokens }),
       h(GatewayCard, { ...shared, settings: data.settings, tokens: data.tokens }),
+      h(DirectToolsCard, { ...shared, settings: data.settings }),
       h(ProfileCard, { ...shared, settings: data.settings }),
       h(SummarizerCard, { ...shared, settings: data.settings }),
     );

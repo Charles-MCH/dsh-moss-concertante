@@ -1,0 +1,791 @@
+/**
+ * Dedicated MOSS direct-tools Agent (lazy, hidden by default).
+ *
+ * The Agent is the *only* execution scope for MOSS direct tools. It lives in a
+ * fixed, empty workspace (`<dataDir>/direct-tools-workspace`), mounts the
+ * default Agent preset (never a home-grown one) and registers one guard in its
+ * own setup scope. DSH evaluates the guard for every call that names this
+ * Agent, including calls routed through an external `ctx.tools.execute`, so
+ * the guard is the real allowlist gate:
+ *
+ *   - allowed = the *frozen* real tool names offered to MOSS for the current
+ *               call (`setFrozenRealNames`, from `prepareDirectTools`) plus the
+ *               MCP on-demand loader name(s) the plugin is actively calling
+ *               itself;
+ *   - everything else is denied with a fixed Chinese reason.
+ *
+ * The frozen set is intentionally not recomputed from live settings on every
+ * call: MOSS holds the tool list that was prepared for this call, so the
+ * manager resolves its alias through the same frozen mapping and the executor
+ * re-checks the real name against a fresh catalog before executing. Turning
+ * the master switch off or deselecting a tool is therefore effective on the
+ * very next call without changing the guard's allow set.
+ *
+ * `ctx.tools.restrict()` is not used as the gate (it only filters inherited
+ * tools and cannot hide the Agent's own scope registrations).
+ *
+ * This module never exposes the MCP loader tool to MOSS: `listVisible()`
+ * filters `mcp__<server>__load_tools` out of the lister entries, while
+ * `loadMcpServer()` calls it internally with the plugin's own identity.
+ *
+ * Lifecycle hardening (real DSH `runMaintenance` is per-Agent mutually
+ * exclusive):
+ *  - a poisoned Agent (a tool ignored abort past the grace period) has its
+ *    guard withdrawn/deny-all first, its handle disposed with a bounded 2 s
+ *    wait, and its state cleared so the next `ensure()` rebuilds a fresh one;
+ *  - normal disposal disposes the handle first and then withdraws the guard;
+ *  - an external `agent/disposed` event for the current Agent clears local
+ *    state so the next `ensure()` rebuilds.
+ */
+import { promises as fs } from 'node:fs';
+import { randomUUID as nodeRandomUUID } from 'node:crypto';
+import * as path from 'node:path';
+
+import { isKnownDshBuiltin } from './builtin-policy.js';
+import { normalizeDirectToolSettings } from './settings.js';
+import type {
+  DirectToolLister,
+  DirectToolListerEntry,
+  DirectToolSettings,
+} from './types.js';
+
+export interface DirectToolsAgentLogger {
+  debug?: (...args: any[]) => void;
+  warn?: (...args: any[]) => void;
+}
+
+export interface DirectToolsAgentOptions {
+  /** Host plugin context (real Cordis ctx or structurally compatible fake). */
+  ctx: any;
+  /** Data directory; the dedicated workspace is `<dataDir>/direct-tools-workspace`. */
+  dataDir: string;
+  /** Reads the *current* normalized settings (called on ensure()/loader timeout). */
+  getSettings: () => DirectToolSettings;
+  logger?: DirectToolsAgentLogger;
+  randomUUID?: () => string;
+}
+
+export interface DirectToolsAgentStatus {
+  ready: boolean;
+  sessionId?: string;
+  error?: string;
+}
+
+/** Bounded wait for `handle.dispose()` on a poisoned Agent. */
+export const DIRECT_TOOLS_DISPOSE_WAIT_MS = 2000;
+/** Minimum grace period before a timed-out/cancelled Agent is judged poisoned. */
+export const DIRECT_TOOLS_STUCK_GRACE_MIN_MS = 3000;
+
+/** `mcp__<server>__<tool>` public MCP function name. */
+const MCP_PUBLIC_NAME_RE = /^mcp__(.+?)__(.+)$/;
+/** The per-server on-demand MCP loader tool name (`mcp__<server>__load_tools`). */
+const MCP_LOADER_NAME_RE = /^mcp__(.+?)__load_tools$/;
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string') return error;
+  try {
+    return String(error);
+  } catch {
+    return '未知错误';
+  }
+}
+
+/** True for the DSH on-demand MCP loader tool `mcp__<server>__load_tools`. */
+export function isMcpLoaderToolName(name: string): boolean {
+  return typeof name === 'string' && MCP_LOADER_NAME_RE.test(name);
+}
+
+/**
+ * Parse the raw tool names out of an on-demand MCP loader's prompt catalog
+ * (`- <rawName>: <summary>` or `- <rawName>` per line). Returns [] when the
+ * definition does not expose a readable catalog.
+ */
+export function parseOnDemandToolNames(catalogText: unknown): string[] {
+  if (typeof catalogText !== 'string' || catalogText.length === 0) return [];
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of catalogText.split('\n')) {
+    const line = rawLine.trim();
+    if (!line.startsWith('- ')) continue;
+    const match = /^-\s+([^\s:]+)(?::(?:\s|$)|$)/.exec(line);
+    if (match === null) continue;
+    const name = match[1];
+    if (name === undefined || name.length === 0) continue;
+    if (name === 'load_tools' || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return names;
+}
+
+/** Map one real DSH tool definition to a catalog lister entry. */
+export function definitionToListerEntry(definition: any): DirectToolListerEntry | undefined {
+  if (definition === null || typeof definition !== 'object') return undefined;
+  const name = definition.name;
+  if (typeof name !== 'string' || name.length === 0) return undefined;
+  const entry: DirectToolListerEntry = {
+    name,
+    description: typeof definition.description === 'string' ? definition.description : '',
+    parameters: definition.parameters,
+  };
+  try {
+    const kind = typeof definition.presentCall === 'function' ? definition.presentCall({})?.kind : undefined;
+    if (typeof kind === 'string' && kind.length > 0) entry.presentCallKind = kind;
+  } catch {
+    // presentCall is optional and may reject empty arguments: leave it out.
+  }
+  const mcpMatch = MCP_PUBLIC_NAME_RE.exec(name);
+  if (mcpMatch !== null) {
+    entry.sourceKind = 'mcp';
+    entry.sourceName = mcpMatch[1] ?? '';
+  } else if (isKnownDshBuiltin(name)) {
+    entry.sourceKind = 'dsh';
+    entry.sourceName = 'dsh';
+  } else {
+    entry.sourceKind = 'unknown';
+    entry.sourceName = '';
+  }
+  return entry;
+}
+
+/** Map a list of tool definitions (e.g. unscoped `ctx.tools.getAll()`) to lister entries. */
+export function definitionsToListerEntries(definitions: unknown): DirectToolListerEntry[] {
+  if (!Array.isArray(definitions)) return [];
+  const entries: DirectToolListerEntry[] = [];
+  for (const definition of definitions) {
+    const entry = definitionToListerEntry(definition);
+    if (entry !== undefined) entries.push(entry);
+  }
+  return entries;
+}
+
+/**
+ * Dedicated direct-tools Agent. Lazily created by `ensure()`; recreated on the
+ * next `ensure()` when `hideDedicatedAgent` changed, after a poison eviction,
+ * or after an external `agent/disposed`; disposed by `dispose()`.
+ */
+export class DirectToolsAgent implements DirectToolLister {
+  private readonly ctx: any;
+  private readonly dataDir: string;
+  private readonly getSettings: () => DirectToolSettings;
+  private readonly logger: DirectToolsAgentLogger;
+  private readonly uuid: () => string;
+
+  private agent: any = null;
+  private handle: { agent: any; dispose?: () => unknown } | null = null;
+  private guardDispose: (() => void) | null = null;
+  private createdHide: boolean | null = null;
+  private createdSessionId: string | null = null;
+  private ready = false;
+  private poisoned = false;
+  private failure: string | null = null;
+  private ensuring: Promise<DirectToolsAgentStatus> | null = null;
+  private disposing: Promise<void> | null = null;
+  private disposed = false;
+  /** On-demand MCP servers already successfully loaded for the current Agent. */
+  private readonly loadedServers = new Set<string>();
+  /** Loader tool names the plugin is actively calling right now (allowed by the guard). */
+  private readonly activeLoaderNames = new Map<string, number>();
+  /** Frozen real tool names offered to MOSS for the current call. */
+  private frozenRealNames: ReadonlySet<string> = new Set<string>();
+  /** External agent/disposed subscription and bounded poison disposals. */
+  private readonly disposeEventDispose: (() => void) | null;
+  private readonly lostDisposals = new Set<Promise<void>>();
+
+  constructor(options: DirectToolsAgentOptions) {
+    if (options === null || typeof options !== 'object') throw new TypeError('DirectToolsAgent requires an options object');
+    this.ctx = options.ctx;
+    this.dataDir = typeof options.dataDir === 'string' ? options.dataDir : '';
+    this.getSettings = options.getSettings;
+    this.logger = isRecordLike(options.logger) ? options.logger : {};
+    this.uuid = typeof options.randomUUID === 'function' ? options.randomUUID : nodeRandomUUID;
+    this.disposeEventDispose = this.subscribeExternalDisposal();
+  }
+
+  /** Fixed empty workspace directory for the dedicated Agent. */
+  get workspaceDir(): string {
+    return path.join(this.dataDir, 'direct-tools-workspace');
+  }
+
+  isReady(): boolean {
+    return !this.disposed && !this.poisoned && this.ready && this.agent !== null;
+  }
+
+  /** The live Agent, only while healthy (ready + not disposed/poisoned). */
+  getAgent(): any | undefined {
+    return this.isReady() ? this.agent : undefined;
+  }
+
+  sessionId(): string | undefined {
+    return this.isReady() ? this.createdSessionId ?? undefined : undefined;
+  }
+
+  status(): DirectToolsAgentStatus {
+    if (!this.isReady()) {
+      return {
+        ready: false,
+        ...(this.failure !== null ? { error: this.failure } : { error: '直供专用 Agent 未就绪' }),
+      };
+    }
+    return { ready: true, ...(this.createdSessionId !== null ? { sessionId: this.createdSessionId } : {}) };
+  }
+
+  /**
+   * Freeze the real tool names offered to MOSS for the current call. The guard
+   * only allows this set (plus the MCP loader names the plugin is actively
+   * calling). Pass []/null to close the gate (switch off, prepare failure,
+   * teardown).
+   */
+  setFrozenRealNames(names: Iterable<string> | null | undefined): void {
+    const next = new Set<string>();
+    if (names !== null && names !== undefined) {
+      for (const name of names) {
+        if (typeof name === 'string' && name.length > 0) next.add(name);
+      }
+    }
+    this.frozenRealNames = next;
+  }
+
+  getFrozenRealNames(): ReadonlySet<string> {
+    return this.frozenRealNames;
+  }
+
+  /**
+   * Idempotently make sure a healthy dedicated Agent exists. Only creates when
+   * needed (catalog listing while enabled, or the manager's call-start prepare
+   * when the master switch is on). `hideDedicatedAgent` changes rebuild on the
+   * next call.
+   */
+  async ensure(): Promise<DirectToolsAgentStatus> {
+    if (this.disposed) return { ready: false, error: '直供专用 Agent 已销毁' };
+    if (this.ensuring !== null) return this.ensuring;
+    const run = this.doEnsure();
+    this.ensuring = run;
+    try {
+      return await run;
+    } finally {
+      if (this.ensuring === run) this.ensuring = null;
+    }
+  }
+
+  private async doEnsure(): Promise<DirectToolsAgentStatus> {
+    let settings: DirectToolSettings;
+    try {
+      settings = normalizeDirectToolSettings(this.getSettings());
+    } catch (error) {
+      settings = normalizeDirectToolSettings(undefined);
+      this.failure = errorMessage(error);
+    }
+    if (this.agent !== null && this.createdHide === settings.hideDedicatedAgent) {
+      return this.status();
+    }
+    if (this.agent !== null || this.handle !== null || this.guardDispose !== null) {
+      await this.disposeCurrent();
+    }
+    try {
+      const cwd = this.workspaceDir;
+      // Fixed, empty dedicated workspace: create if missing, never write files into it.
+      await fs.mkdir(cwd, { recursive: true });
+      this.poisoned = false;
+      const presets = this.ctx?.agentPresets;
+      if (!presets || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') {
+        throw new Error('ctx.agentPresets 不可用');
+      }
+      const resolved = await presets.resolve();
+      const agentPreset = typeof resolved?.id === 'string' && resolved.id.length > 0 ? resolved.id : undefined;
+      if (agentPreset === undefined) throw new Error('解析默认 Agent preset 失败');
+      const agents = this.ctx?.agents;
+      if (!agents || typeof agents.create !== 'function') throw new Error('ctx.agents.create 不可用');
+      const sessionId = `moss-direct-tools-${this.uuid()}`;
+      let guardDisposer: (() => void) | null = null;
+      const meta: Record<string, unknown> = { cwd, agentPreset };
+      if (settings.hideDedicatedAgent) meta.origin = 'subagent';
+      let handle: { agent: any; dispose?: () => unknown };
+      try {
+        handle = await agents.create({
+          sessionId,
+          meta,
+          setup: async (agentCtx: any) => {
+            await presets.mount(agentCtx, agentPreset);
+            const scopedTools = agentCtx?.tools;
+            if (!scopedTools || typeof scopedTools.guard !== 'function') {
+              throw new Error('专用 Agent 作用域的 tools.guard 不可用');
+            }
+            const disposer = scopedTools.guard((exec: any) => this.guard(exec));
+            if (typeof disposer === 'function') guardDisposer = disposer as () => void;
+          },
+        });
+      } catch (error) {
+        const disposerAtFailure: unknown = guardDisposer;
+        if (typeof disposerAtFailure === 'function') {
+          try {
+            (disposerAtFailure as () => void)();
+          } catch {
+            /* ignore */
+          }
+        }
+        throw error;
+      }
+      if (!handle || !handle.agent) {
+        try {
+          await handle?.dispose?.();
+        } catch {
+          /* ignore */
+        }
+        throw new Error('ctx.agents.create 未返回 Agent');
+      }
+      this.handle = handle;
+      this.agent = handle.agent;
+      this.guardDispose = guardDisposer;
+      this.createdHide = settings.hideDedicatedAgent;
+      this.createdSessionId = sessionId;
+      this.loadedServers.clear();
+      this.activeLoaderNames.clear();
+      // Self-check: only a successful `getAll(agent)` makes the Agent ready.
+      const tools = this.ctx?.tools;
+      if (!tools || typeof tools.getAll !== 'function') throw new Error('ctx.tools.getAll 不可用');
+      const visible = tools.getAll(handle.agent);
+      if (!Array.isArray(visible)) throw new Error('ctx.tools.getAll 返回异常');
+      this.ready = true;
+      this.failure = null;
+      return this.status();
+    } catch (error) {
+      const reason = errorMessage(error);
+      await this.disposeCurrent();
+      this.failure = reason;
+      this.logger.debug?.('dsh-moss-concertante: direct-tools dedicated agent unavailable', { reason });
+      return { ready: false, error: reason };
+    }
+  }
+
+  /** Normal disposal: dispose the handle first, then withdraw the guard. Idempotent. */
+  private async disposeCurrent(): Promise<void> {
+    this.ready = false;
+    this.loadedServers.clear();
+    this.activeLoaderNames.clear();
+    const handle = this.handle;
+    const guard = this.guardDispose;
+    this.handle = null;
+    this.agent = null;
+    this.guardDispose = null;
+    this.createdHide = null;
+    this.createdSessionId = null;
+    if (handle !== null) {
+      try {
+        await handle.dispose?.();
+      } catch (error) {
+        this.logger.debug?.('dsh-moss-concertante: disposing direct-tools dedicated agent failed', {
+          reason: errorMessage(error),
+        });
+      }
+    }
+    if (guard !== null) {
+      try {
+        guard();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.poisoned = false;
+  }
+
+  /** Subscribe to DSH `agent/disposed` so external destruction is noticed immediately. */
+  private subscribeExternalDisposal(): (() => void) | null {
+    try {
+      const on = this.ctx?.on;
+      if (typeof on !== 'function') return null;
+      const disposer = on('agent/disposed', (payload: any) => {
+        const disposedAgent = payload !== null && typeof payload === 'object' ? payload.agent : undefined;
+        if (disposedAgent === undefined || disposedAgent !== this.agent) return;
+        this.handleExternalDisposal();
+      });
+      return typeof disposer === 'function' ? disposer as () => void : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Clear local state after the current Agent was disposed by someone else. */
+  private handleExternalDisposal(): void {
+    const guard = this.guardDispose;
+    this.ready = false;
+    this.poisoned = false;
+    this.agent = null;
+    this.handle = null;
+    this.guardDispose = null;
+    this.createdHide = null;
+    this.createdSessionId = null;
+    this.loadedServers.clear();
+    this.activeLoaderNames.clear();
+    this.failure = '直供专用 Agent 已不可用';
+    if (guard !== null) {
+      try {
+        guard();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /**
+   * Called by the executor when an invocation timed out / was cancelled and
+   * its underlying batch still had not settled after the grace period. Only
+   * poisons the Agent the stuck invocation actually used (never a newer one).
+   */
+  poisonIfCurrent(expectedAgent: any): void {
+    if (this.disposed) return;
+    if (expectedAgent === undefined || expectedAgent === null) return;
+    if (this.agent === null || this.agent !== expectedAgent) return;
+    this.evictPoisonedHandle();
+  }
+
+  /**
+   * Poison eviction: the state is detached first (the old guard closure now
+   * denies everything), the guard disposer is withdrawn, then the old handle
+   * is disposed with a bounded 2 s wait, and the next ensure() rebuilds.
+   */
+  private evictPoisonedHandle(): void {
+    const handle = this.handle;
+    const guard = this.guardDispose;
+    this.poisoned = true;
+    this.ready = false;
+    this.failure = '直供专用 Agent 已不可用';
+    this.agent = null;
+    this.handle = null;
+    this.guardDispose = null;
+    this.createdHide = null;
+    this.createdSessionId = null;
+    this.loadedServers.clear();
+    this.activeLoaderNames.clear();
+    // Poison path: withdraw the guard first.
+    if (guard !== null) {
+      try {
+        guard();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (handle !== null) {
+      const disposal = this.disposeHandleBounded(handle);
+      this.lostDisposals.add(disposal);
+      void disposal.finally(() => {
+        this.lostDisposals.delete(disposal);
+      });
+    }
+  }
+
+  private async disposeHandleBounded(handle: { agent: any; dispose?: () => unknown }): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let disposePromise: Promise<unknown>;
+    try {
+      // Invoke immediately (same tick after the guard was withdrawn).
+      disposePromise = Promise.resolve(handle.dispose?.());
+    } catch (error) {
+      disposePromise = Promise.reject(error);
+    }
+    try {
+      await Promise.race([
+        disposePromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, DIRECT_TOOLS_DISPOSE_WAIT_MS);
+          try {
+            (timer as any).unref?.();
+          } catch {
+            /* ignore */
+          }
+        }),
+      ]);
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: abandoning a poisoned direct-tools agent failed', {
+        reason: errorMessage(error),
+      });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Guard registered in the dedicated Agent's setup scope. Allows only the
+   * frozen real names for this call plus MCP loader names the plugin is
+   * actively invoking itself. Fails closed when detached/poisoned/disposed.
+   */
+  private guard(exec: any): string | undefined {
+    const rawName = exec?.name;
+    const name = typeof rawName === 'string' ? rawName : String(rawName ?? '');
+    const agent = this.agent;
+    if (agent !== null && !this.poisoned && !this.disposed && exec?.agent === agent) {
+      if (this.frozenRealNames.has(name)) return undefined;
+      if (this.activeLoaderNames.has(name)) return undefined;
+    }
+    return `工具「${name}」未开放给 MOSS 语音直供`;
+  }
+
+  /** Map the current Agent's visible definitions to lister entries (loaders filtered). */
+  private collectVisibleEntries(agent: any): DirectToolListerEntry[] {
+    const tools = this.ctx?.tools;
+    if (!tools || typeof tools.getAll !== 'function') throw new Error('ctx.tools.getAll 不可用');
+    const definitions = tools.getAll(agent);
+    if (!Array.isArray(definitions)) throw new Error('ctx.tools.getAll 返回异常');
+    return definitionsToListerEntries(definitions).filter((entry) => !isMcpLoaderToolName(entry.name));
+  }
+
+  /** Lazy ensure + the Agent's currently visible tools as lister entries. */
+  async listVisible(): Promise<DirectToolListerEntry[]> {
+    const status = await this.ensure();
+    if (!status.ready || this.agent === null) {
+      throw new Error(status.error ?? '直供专用 Agent 未就绪');
+    }
+    // The on-demand MCP loader is plugin-internal and must never be exposed to
+    // MOSS as a callable tool.
+    return this.collectVisibleEntries(this.agent);
+  }
+
+  /** `DirectToolLister.list()` alias. */
+  async list(): Promise<readonly DirectToolListerEntry[]> {
+    return this.listVisible();
+  }
+
+  /**
+   * Load every visible on-demand MCP server's offered tools into this Agent's
+   * scope (the loader itself is called by the plugin, never by MOSS). Failures
+   * are debug-logged only.
+   */
+  async loadOnDemandServers(): Promise<void> {
+    try {
+      if (!this.isReady() || this.agent === null) return;
+      const tools = this.ctx?.tools;
+      if (!tools || typeof tools.getAll !== 'function') return;
+      const definitions = tools.getAll(this.agent);
+      if (!Array.isArray(definitions)) return;
+      const servers = new Set<string>();
+      for (const definition of definitions) {
+        const name = definition?.name;
+        if (typeof name !== 'string') continue;
+        const match = MCP_LOADER_NAME_RE.exec(name);
+        const server = match?.[1];
+        if (typeof server === 'string' && server.length > 0) servers.add(server);
+      }
+      for (const server of servers) {
+        if (this.loadedServers.has(server)) continue;
+        await this.loadMcpServer(server);
+      }
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: listing on-demand MCP servers failed', {
+        reason: errorMessage(error),
+      });
+    }
+  }
+
+  private beginLoaderCall(loaderName: string): void {
+    this.activeLoaderNames.set(loaderName, (this.activeLoaderNames.get(loaderName) ?? 0) + 1);
+  }
+
+  private endLoaderCall(loaderName: string): void {
+    const count = this.activeLoaderNames.get(loaderName) ?? 0;
+    if (count <= 1) this.activeLoaderNames.delete(loaderName);
+    else this.activeLoaderNames.set(loaderName, count - 1);
+  }
+
+  /**
+   * If `mcp__<server>__load_tools` is visible to the dedicated Agent, call it
+   * with the plugin's own identity to load the server's offered tools, then
+   * re-read `getAll`. Never throws; failures only log debug. If the loader
+   * ignores abort past the grace period the Agent is poisoned so the next
+   * ensure() rebuilds.
+   */
+  async loadMcpServer(server: string, requestedTools?: readonly string[]): Promise<boolean> {
+    let loaderName = '';
+    let loaderRegistered = false;
+    let loaderMayStillRun = false;
+    try {
+      if (typeof server !== 'string' || server.length === 0) return false;
+      if (!this.isReady() || this.agent === null) return false;
+      loaderName = `mcp__${server}__load_tools`;
+      const tools = this.ctx?.tools;
+      if (!tools || typeof tools.get !== 'function' || typeof tools.execute !== 'function') return false;
+      const definition = tools.get(loaderName, this.agent);
+      if (definition === undefined) return false;
+      let names: string[] = Array.isArray(requestedTools)
+        ? requestedTools.filter((name): name is string => typeof name === 'string' && name.length > 0)
+        : [];
+      if (names.length === 0) {
+        // The loader's prompt catalog lists the offered raw tool names.
+        let catalogText: unknown;
+        try {
+          const guidance = (definition as any).guidance;
+          const text = guidance?.text;
+          catalogText = typeof text === 'function' ? text([]) : text;
+        } catch {
+          catalogText = undefined;
+        }
+        names = parseOnDemandToolNames(catalogText);
+      }
+      if (names.length === 0) {
+        // Fallback: names the user already allowlisted in this server's namespace.
+        const settings = normalizeDirectToolSettings(this.getSettings());
+        const prefix = `mcp__${server}__`;
+        names = settings.tools
+          .filter((name) => name.startsWith(prefix) && name.length > prefix.length && !isMcpLoaderToolName(name))
+          .map((name) => name.slice(prefix.length));
+      }
+      if (names.length === 0) {
+        this.logger.debug?.('dsh-moss-concertante: on-demand MCP server has no loadable tool names', { server });
+        return false;
+      }
+      const settings = normalizeDirectToolSettings(this.getSettings());
+      const timeoutMs = settings.timeoutMs > 0 ? settings.timeoutMs : 2500;
+      const agent = this.agent;
+      const agents = this.ctx?.agents;
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const task = async (maintenance: AbortSignal): Promise<any> => {
+        const signal = AbortSignal.any([maintenance, timeoutSignal]);
+        const runInside = () => tools.execute({
+          calls: [{
+            type: 'tool-call',
+            id: `moss-direct-load-${this.uuid()}`,
+            name: loaderName,
+            arguments: JSON.stringify({ tools: names }),
+          }],
+          agent,
+          signal,
+        });
+        return typeof agents?.withInitiator === 'function'
+          ? agents.withInitiator(agent, runInside)
+          : runInside();
+      };
+      this.beginLoaderCall(loaderName);
+      loaderRegistered = true;
+      const releaseLoader = (): void => {
+        if (!loaderRegistered) return;
+        loaderRegistered = false;
+        this.endLoaderCall(loaderName);
+      };
+      let runPromise: Promise<any>;
+      try {
+        runPromise = typeof agent.runMaintenance === 'function'
+          ? agent.runMaintenance(task)
+          : task(new AbortController().signal);
+        loaderMayStillRun = true;
+      } catch (error) {
+        releaseLoader();
+        const message = errorMessage(error);
+        this.logger.debug?.('dsh-moss-concertante: on-demand MCP loader failed', {
+          server,
+          ...(/already has active work/i.test(message) ? { code: 'AGENT_BUSY' } : {}),
+        });
+        return false;
+      }
+      let settled = false;
+      const settlePromise = runPromise.then(
+        (value: any) => {
+          settled = true;
+          releaseLoader();
+          return { ok: true as const, value };
+        },
+        (error: unknown) => {
+          settled = true;
+          releaseLoader();
+          return { ok: false as const, error };
+        },
+      );
+      const aborted = new Promise<'aborted'>((resolve) => {
+        if (timeoutSignal.aborted) {
+          resolve('aborted');
+          return;
+        }
+        timeoutSignal.addEventListener('abort', () => resolve('aborted'), { once: true });
+      });
+      const raced = await Promise.race([settlePromise, aborted]);
+      if (raced === 'aborted') {
+        const graceMs = Math.max(DIRECT_TOOLS_STUCK_GRACE_MIN_MS, timeoutMs * 2);
+        const graceTimer = setTimeout(() => {
+          if (settled || this.disposed) return;
+          this.poisonIfCurrent(agent);
+        }, graceMs);
+        try {
+          (graceTimer as any).unref?.();
+        } catch {
+          /* ignore */
+        }
+        void settlePromise.then(() => clearTimeout(graceTimer));
+        this.logger.debug?.('dsh-moss-concertante: on-demand MCP loader failed', { server, code: 'LOADER_TIMEOUT' });
+        return false;
+      }
+      if (!raced.ok) {
+        const message = errorMessage(raced.error);
+        this.logger.debug?.('dsh-moss-concertante: on-demand MCP loader failed', {
+          server,
+          ...(/already has active work/i.test(message) ? { code: 'AGENT_BUSY' } : {}),
+        });
+        return false;
+      }
+      const batch = raced.value;
+      const result = batch?.results?.[0]?.result;
+      if (result?.isError === true) {
+        this.logger.debug?.('dsh-moss-concertante: on-demand MCP loader failed', {
+          server,
+          ...(typeof result?.error?.info?.code === 'string' ? { code: result.error.info.code } : {}),
+        });
+        return false;
+      }
+      if (typeof tools.getAll === 'function') tools.getAll(agent);
+      this.loadedServers.add(server);
+      return true;
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: on-demand MCP loader failed', {
+        server: typeof server === 'string' ? server : '',
+        reason: errorMessage(error),
+      });
+      return false;
+    } finally {
+      // If execution never started, release the loader name here. Once it
+      // started, settlePromise's handler owns the release (even when this
+      // method returns early on timeout and the Agent is later poisoned).
+      if (loaderRegistered && !loaderMayStillRun && loaderName.length > 0) {
+        this.endLoaderCall(loaderName);
+      }
+    }
+  }
+
+  /** Dispose the Agent, its guard and life-cycle subscription. Idempotent; never throws. */
+  async dispose(): Promise<void> {
+    if (this.disposing !== null) return this.disposing;
+    this.disposed = true;
+    const run = (async () => {
+      if (this.ensuring !== null) {
+        try {
+          await this.ensuring;
+        } catch {
+          /* ignore */
+        }
+      }
+      await this.disposeCurrent();
+      if (this.lostDisposals.size > 0) {
+        try {
+          await Promise.allSettled([...this.lostDisposals]);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (this.disposeEventDispose !== null) {
+        try {
+          this.disposeEventDispose();
+        } catch {
+          /* ignore */
+        }
+      }
+      this.failure = '直供专用 Agent 已销毁';
+    })();
+    this.disposing = run;
+    try {
+      await run;
+    } finally {
+      if (this.disposing === run) this.disposing = null;
+    }
+  }
+}
+
+function isRecordLike(value: unknown): value is DirectToolsAgentLogger {
+  return typeof value === 'object' && value !== null;
+}

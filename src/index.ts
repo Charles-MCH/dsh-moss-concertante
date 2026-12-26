@@ -26,6 +26,7 @@ import {
 } from './gateway/index.js';
 import { VoiceActivityStreamSet, VOICE_EVENTS_PATH } from './voice-activity-sse.js';
 import type { VoiceActivityEvent } from './voice-activity.js';
+import { MOSS_ANNOUNCE_TOOL_NAME } from './announce/tool.js';
 
 export { GlobalVoiceManager, MOSS_KEY_REF, MOSS_DEFAULT_URL, MOSS_DEFAULT_MODEL, MOSS_VOICES_URL, buildInstructions } from './manager.js';
 export type { CallSnapshot, GlobalVoiceManagerOptions, ManagerStateFile, StopCallResult, VoiceAudioChunk } from './manager.js';
@@ -192,7 +193,12 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
   if (cfg.debugTranscriptFrames === true) options.debugTranscriptFrames = true;
   if (isRecord(cfg.timeline)) options.timeline = cfg.timeline as NonNullable<GlobalVoiceManagerOptions['timeline']>;
 
-  const manager = new GlobalVoiceManager(options);
+  // MOSS direct tools: expose the manager's own dedicated-Agent catalog to the
+  // read-only `directTools.catalog` RPC endpoint.
+  const manager: GlobalVoiceManager = new GlobalVoiceManager({
+    ...options,
+    directToolsCatalog: () => manager.directToolsCatalog(),
+  });
 
   // Read-only voice activity (contract v1): in-process Cordis service facade
   // and the owner-only SSE transport. Both are strictly read-only and own no
@@ -307,6 +313,23 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
     /* ignore */
   }
 
+  // Inbound notification entry: DSH tool `moss_announce` (scheduled reminders /
+  // task-result relays spoken by the MOSS voice foreground). Authorisation is
+  // enforced on every call by the manager's AnnounceService (owner whitelist);
+  // the registration disposer is released by the plugin effect below.
+  let unregisterAnnounceTool: (() => unknown) | null = null;
+  try {
+    const tools = ctx.tools;
+    if (tools && typeof tools.register === 'function') {
+      const remove = tools.register(manager.mossAnnounceTool);
+      if (typeof remove === 'function') unregisterAnnounceTool = remove as () => unknown;
+    } else {
+      ctx.logger?.warn?.(`[${PLUGIN_NAME}] ctx.tools.register is unavailable; ${MOSS_ANNOUNCE_TOOL_NAME} is disabled`);
+    }
+  } catch (error) {
+    ctx.logger?.warn?.(`[${PLUGIN_NAME}] registering ${MOSS_ANNOUNCE_TOOL_NAME} failed`, error);
+  }
+
   // Everything the manager owns is released on plugin unload; Cordis awaits
   // async disposers. Gateway closes first (reverse order), then the manager.
   if (typeof ctx.effect === 'function') {
@@ -317,6 +340,13 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
         // returns) → dispose the gateway → dispose the manager (drain).
         disposed = true;
         manager.setHasRemoteClient(() => false);
+        // Unregister the inbound announcement tool first; manager.dispose()
+        // below then releases the in-memory queue (the durable file stays).
+        try {
+          const removeTool = unregisterAnnounceTool;
+          unregisterAnnounceTool = null;
+          if (removeTool) await removeTool();
+        } catch { /* ignore */ }
         // Read-only voice status: remove the SSE route FIRST (awaited), then
         // close every connection (the stream set's permanent closed gate
         // refuses any late open even when route removal threw), and withdraw

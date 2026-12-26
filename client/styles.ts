@@ -447,6 +447,35 @@ div.mlg-root > * { pointer-events: auto; }
 .mlg-address-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .mlg-address-url { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 
+/* Voice direct tools (settings card): source groups, per-tool rows, hints. */
+.mlg-direct-tools { display: flex; flex-direction: column; gap: 12px; }
+.mlg-direct-master { gap: 8px; }
+.mlg-direct-body { display: flex; flex-direction: column; gap: 12px; }
+.mlg-direct-body[data-disabled="true"] { opacity: 0.55; }
+.mlg-direct-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.mlg-direct-unsupported { display: flex; flex-direction: column; gap: 8px; }
+.mlg-direct-catalog { display: flex; flex-direction: column; gap: 10px; }
+.mlg-direct-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--mlg-border-soft);
+  border-radius: var(--mlg-radius-sm);
+  background: var(--mlg-bg-base);
+}
+.mlg-direct-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.mlg-direct-group-title { font-size: 13px; font-weight: 600; color: var(--mlg-text); }
+.mlg-direct-group-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mlg-direct-row { align-items: flex-start; cursor: pointer; }
+.mlg-direct-row[data-disabled="true"] { cursor: not-allowed; opacity: 0.75; }
+.mlg-direct-row-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
+.mlg-direct-row-name { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.mlg-direct-name { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.mlg-direct-badges { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.mlg-direct-desc { font-size: 12px; color: var(--mlg-text-2); overflow-wrap: anywhere; }
+.mlg-direct-reason { font-size: 12px; color: var(--mlg-text-3); overflow-wrap: anywhere; }
+
 .mlg-modal-mask {
   position: fixed;
   inset: 0;
