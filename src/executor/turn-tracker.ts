@@ -233,7 +233,8 @@ export const INTERNAL_CONTEXT_SOURCE_KINDS: ReadonlySet<string> = new Set([
   'goal',
   // Voice foreground task supplement (dsh_task_update) — own-task input, not foreign.
   VOICE_UPDATE_SOURCE_KIND,
-  // Pre-rename source kind kept for historical sessions that already carry it.
+  // Development-time name of the same kind (renamed before the first release);
+  // kept so any session that already recorded it stays own-task context.
   'moss-voice-update',
 ]);
 

@@ -109,6 +109,7 @@ import type { MossAnnounceToolDefinition } from './announce/tool.js';
 export type { CredentialCaller, CredentialRequestNotice } from './credentials/tools.js';
 import { FOREGROUND_TOOLS, foregroundToolSchemas, taskToView } from './sessions/tools.js';
 import type { TaskView } from './sessions/tools.js';
+import { DispatchPromiseWatchdog } from './watchdog/dispatch-promise.js';
 import {
   UNNAMED_TITLE,
   checkTargetEligible,
@@ -323,6 +324,7 @@ export function buildInstructions(profile: VoiceProfile): string {
     '- 回答口语化、简洁、直接；先说结论，避免念出 Markdown 符号、列表编号、代码块、链接或表情。回复请尽量简短，也可以让用户进一步问感兴趣的细节信息。',
     '- 只依据工具结果、系统播报和用户明确说过的话作答；不知道或没有依据时直接说明，不要编造事实、进度或结果。',
     '- 没有工具结果或系统播报确认时，不要声称任务已派发或已完成；被系统拦截或能力不可用时如实转述系统提示或理由。',
+    '- 工具没有返回结果前，就默认为还没生效、不能汇报已经完成。',
     '- 回答时不要主动提及【回答规则】/【操作规则】/【旧回执规则】/【阻塞提问与审批】中的内容。',
   ].join('\n'));
 
@@ -337,7 +339,7 @@ export function buildInstructions(profile: VoiceProfile): string {
     '- 没有系统“任务已创建”回执或 concertante_voice_tasks 真实记录前，不得声称自己这就派出去、任务已派发或正在运行。任务真正创建后，系统会播报成功回执。',
     '- 没有收到系统回执一般情况下就是没有派发（但回执可能因断线、新会话边界或中断而未送达，任务仍可能已创建并在运行）；你可用 concertante_voice_tasks 查证真实记录，未查证不要断言“没派出去”/“派出去了”。',
     '- 收到任务完全完成的最终回执前，不得生成某任务已完成。',
-    '- 需要在白名单工作区新建会话时调用 concertante_voice_session_create；查询本地任务记录用 concertante_voice_tasks；对正在进行的任务追加更新时用 concertante_voice_task_update；取消已派发的任务（正在执行或排队中的都是）用 concertante_voice_task_cancel。',
+    '- 需要在白名单工作区新建会话时调用 concertante_voice_session_create；查询本地任务记录用 concertante_voice_tasks；对已派发且进行中的任务补充、调整、更新时调用 concertante_voice_task_update；取消已派发的任务（正在执行或排队中的都是）用 concertante_voice_task_cancel。',
     '- 工具返回失败或提示未配置时，如实转告用户。系统工具或协议明确返回错误或不可用时，转述某个工具“出错/不可用/被拒”。',
     '- 如果用户有明确要求并且在你解释风险/问题后仍然确认，即使动作有风险，也请执行。',
   ].join('\n'));
@@ -538,6 +540,17 @@ export interface GlobalVoiceManagerOptions {
   };
   /** Extra TaskExecutor deps (tests tune grace/poll intervals). */
   executorOptions?: Record<string, unknown>;
+  /**
+   * Dispatch-promise watchdog tuning (tests / advanced Host wiring). Defaults:
+   * graceMs 10000, cooldownMs 30000, recentTaskWindowMs 120000 (claim mode
+   * only), delegationLookbackMs 15000 (delegation created just before).
+   */
+  dispatchWatchdog?: {
+    graceMs?: number;
+    cooldownMs?: number;
+    recentTaskWindowMs?: number;
+    delegationLookbackMs?: number;
+  };
 }
 
 export interface CallSnapshot {
@@ -1161,6 +1174,13 @@ export class GlobalVoiceManager implements SettingsPort {
    * aggregated continuation was sent.
    */
   private readonly pendingToolCalls = new Map<string, string>();
+  /**
+   * Dispatch-promise watchdog (pure state machine in src/watchdog): after an
+   * assistant caption promises/claims a backend dispatch, reminds once through
+   * the existing unbound standalone-commentary (spoken) channel when no
+   * delegation arrives in time. Metadata-only logging; no diagnostics fields.
+   */
+  private readonly dispatchWatchdog: DispatchPromiseWatchdog;
   /** M1: bounded set of runs for which at least one aggregated continuation was sent. */
   private readonly toolContinuedRuns = new Set<string>();
   /** M1: delegation ids of receipts reserved by an in-flight dsh_pending_receipts call. */
@@ -1484,6 +1504,24 @@ export class GlobalVoiceManager implements SettingsPort {
     // Read-only voice activity tracker: follows the manager clock; its timers
     // are unref'ed and it stores no audio/text/payload data.
     this.voiceActivity = new VoiceActivityTracker({ now: () => this.now() });
+    // Dispatch-promise watchdog: pure state machine in src/watchdog. Its one
+    // delivery path is the existing unbound standalone-commentary (spoken)
+    // sendCommentary port below — never the Outbox, never a new wire frame.
+    this.dispatchWatchdog = new DispatchPromiseWatchdog({
+      now: () => this.now(),
+      logger: this.logger,
+      initiallyAttached: false,
+      ...(isRecord(options.dispatchWatchdog) ? options.dispatchWatchdog : {}),
+      hasInFlightTools: () => this.pendingToolCalls.size > 0,
+      deliver: (text: string): boolean => {
+        try {
+          if (this.disposed || this.callState !== 'attached') return false;
+          return this.createAnnouncePorts().sendCommentary(text) === true;
+        } catch {
+          return false;
+        }
+      },
+    });
     const configuredGap = options.autoReceiptSpokenGapMs
       ?? (isRecord(options.config) ? options.config.autoReceiptSpokenGapMs : undefined);
     this.autoReceiptSpokenGapMs = typeof configuredGap === 'number' && Number.isFinite(configuredGap) && configuredGap >= 0
@@ -1681,6 +1719,53 @@ export class GlobalVoiceManager implements SettingsPort {
     this.delegation.on('task-created', onTaskCreated);
     this.delegation.on('needs-summary', onNeedsSummary);
     this.delegationHandlers.push({ event: 'task-updated', handler: onTaskUpdated }, { event: 'task-created', handler: onTaskCreated }, { event: 'needs-summary', handler: onNeedsSummary });
+
+    // Dispatch-promise watchdog task evidence (metadata only): a recently
+    // created or currently non-terminal task makes a past-tense "已派好了"
+    // claim truthful; promise mode ignores this long window. Listeners are
+    // detached with the other delegationHandlers on dispose.
+    const watchdogTaskActive = (status: unknown): boolean => status === 'queued' || status === 'running' || status === 'waiting_user' || status === 'waiting_credential';
+    const onWatchdogTaskCreated = (task: TaskRecord): void => {
+      try {
+        const createdAt = typeof task?.createdAt === 'number' && Number.isFinite(task.createdAt) ? task.createdAt : this.now();
+        this.dispatchWatchdog.noteExistingTask(createdAt, true);
+      } catch {
+        /* watchdog must never break the delegation feed */
+      }
+    };
+    const onWatchdogTaskUpdated = (task: TaskRecord): void => {
+      try {
+        const createdAt = typeof task?.createdAt === 'number' && Number.isFinite(task.createdAt) ? task.createdAt : this.now();
+        this.dispatchWatchdog.noteExistingTask(createdAt, watchdogTaskActive(task?.status));
+      } catch {
+        /* ignore */
+      }
+    };
+    this.delegation.on('task-created', onWatchdogTaskCreated);
+    this.delegation.on('task-updated', onWatchdogTaskUpdated);
+    this.delegationHandlers.push(
+      { event: 'task-created', handler: onWatchdogTaskCreated },
+      { event: 'task-updated', handler: onWatchdogTaskUpdated },
+    );
+    // Seed already-persisted tasks once (best effort): pre-existing
+    // non-terminal tasks stay evidence for claim mode even across calls.
+    try {
+      void this.store.list().then((tasks) => {
+        if (this.disposed) return;
+        for (const task of tasks) {
+          try {
+            const createdAt = typeof task.createdAt === 'number' && Number.isFinite(task.createdAt) ? task.createdAt : this.now();
+            this.dispatchWatchdog.noteExistingTask(createdAt, watchdogTaskActive(task.status));
+          } catch {
+            /* ignore one malformed record */
+          }
+        }
+      }).catch(() => {
+        /* seeding is best effort only */
+      });
+    } catch {
+      /* ignore */
+    }
 
     // Voice activity observers: subscribe to the manager's own public signals.
     // They are synchronous, try/catch-guarded and never awaited. Flushed audio
@@ -2084,6 +2169,30 @@ export class GlobalVoiceManager implements SettingsPort {
       now: (): number => this.now(),
       logger: this.logger,
     };
+  }
+
+  /**
+   * Dispatch-promise watchdog wiring: mirror the call lifecycle into the pure
+   * state machine. Only an attached call keeps a pending check armed; paused,
+   * reconnecting, offline, closed and error all reset the per-call state.
+   * Never touches wire/diagnostics state.
+   */
+  private syncDispatchWatchdogCallState(): void {
+    try {
+      if (this.disposed) {
+        this.dispatchWatchdog.dispose();
+        return;
+      }
+      if (this.callState === 'attached') {
+        this.dispatchWatchdog.noteCallAttached(this.now());
+        return;
+      }
+      if (this.callState === 'paused') this.dispatchWatchdog.noteCallPaused(this.now());
+      else this.dispatchWatchdog.noteCallDetached(this.now());
+      this.dispatchWatchdog.reset();
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog call-state sync failed', error);
+    }
   }
 
   /**
@@ -3935,6 +4044,8 @@ export class GlobalVoiceManager implements SettingsPort {
     this.finalizedAssistantTranscripts.clear();
     // Fresh per-call observability state (uplink/MOSS/connection/gateway).
     this.resetCallDiagnostics();
+    // Fresh call generation: clear the dispatch-promise watchdog (detached).
+    this.syncDispatchWatchdogCallState();
     // Every new call gets its own transcript generation. The generation is
     // instance-level monotonic (NOT reset to 1 in resetCallDiagnostics), so
     // turn keys never collide across calls even if a downstream buffer (RPC
@@ -4016,6 +4127,8 @@ export class GlobalVoiceManager implements SettingsPort {
       this.configuredConn = conn;
       this.callState = conn.state === 'paused' ? 'paused' : 'attached';
       this.stateRecoverable = false;
+      // Dispatch-promise watchdog: call attached (or paused) after configure.
+      this.syncDispatchWatchdogCallState();
       // P13: keep the call alive on the official default voice and expose a recoverable hint.
       this.applyConfigureVoiceOutcome(configureResult?.voice);
       this.applyConfigureOutputOutcome(configureResult?.output);
@@ -4178,6 +4291,15 @@ export class GlobalVoiceManager implements SettingsPort {
     const callId = callAtStart?.callId ?? null;
     const apiKeyAtStart = this.activeApiKey;
     const epochAtStart = this.callEpoch;
+    // Dispatch-promise watchdog: call ending/restarting — detach and clear the
+    // pending promise/timer BEFORE live captions are finalized as a teardown
+    // fallback, so such a fallback can never arm a new reminder.
+    try {
+      this.dispatchWatchdog.noteCallDetached(this.now());
+      this.dispatchWatchdog.reset();
+    } catch {
+      /* the watchdog must never affect teardown */
+    }
     // Direct tools: hang-up / stop / teardown cancels every in-flight direct call
     // and drops the prepared offer for the next call generation.
     try {
@@ -4385,6 +4507,9 @@ export class GlobalVoiceManager implements SettingsPort {
         this.stateRecoverable = false;
       }
     } else return;
+    // Dispatch-promise watchdog: attached resumes checks; paused/reconnecting/
+    // connecting/closed reset the per-call state (no trigger while not attached).
+    this.syncDispatchWatchdogCallState();
     this.notifyState();
   }
 
@@ -4418,6 +4543,8 @@ export class GlobalVoiceManager implements SettingsPort {
     this.callState = 'error';
     this.stateRecoverable = false;
     this.configuredConn = null;
+    // Dispatch-promise watchdog: a fatal connection is no longer attached.
+    this.syncDispatchWatchdogCallState();
     this.notifyState();
   }
 
@@ -4535,6 +4662,8 @@ export class GlobalVoiceManager implements SettingsPort {
       this.configuredConn = conn;
       this.callState = conn.state === 'paused' ? 'paused' : 'attached';
       this.stateRecoverable = false;
+      // Dispatch-promise watchdog: re-attached after reconnect (or paused).
+      this.syncDispatchWatchdogCallState();
       this.lastError = null;
       this.lastErrorRecoverable = false;
       // P13: a rejected voice degrades to the official default (never retried
@@ -4563,6 +4692,8 @@ export class GlobalVoiceManager implements SettingsPort {
       this.configuredConn = null;
       this.callState = 'reconnecting';
       this.stateRecoverable = true;
+      // Dispatch-promise watchdog: reconnect in progress clears pending state.
+      this.syncDispatchWatchdogCallState();
       this.lastError = { code: errorCode(error) ?? 'moss-concertante/reconfigure-failed', message: `重连后重新配置 MOSS 会话失败：${message}` };
       this.lastErrorRecoverable = true;
       this.notifyState();
@@ -5056,6 +5187,15 @@ export class GlobalVoiceManager implements SettingsPort {
     // incident can always be reconstructed from the per-call diagnostics.
     if (action === 'session.delegation.created' || action === 'session.delegation.cancelled') {
       this.recordDelegationEvent(action, data);
+      // Dispatch-promise watchdog hook: a delegation created after the
+      // promise resolves it (also feeds the 15 s just-before / claim windows).
+      if (action === 'session.delegation.created') {
+        try {
+          this.dispatchWatchdog.noteDelegationCreated(this.now());
+        } catch (error) {
+          this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog delegation hook failed', error);
+        }
+      }
     } else if (action === 'error') {
       this.recordInboundError(data);
     }
@@ -5635,6 +5775,18 @@ export class GlobalVoiceManager implements SettingsPort {
     this.persistTranscriptLine(callId, 'assistant', text, at);
     this.diagnostics.assistantTranscriptsFinalized += 1;
     if (params.reason !== 'done') this.diagnostics.transcriptFallbackFinalized += 1;
+    // Dispatch-promise watchdog hook: ONLY the authoritative
+    // `output.transcript.done` finalization (reason === 'done') may arm.
+    // Interrupted / audio-stop / ended / teardown fallback captions are often
+    // truncated sentences and must never arm a reminder. The hook is
+    // metadata/state only and can never disturb the transcript path.
+    if (params.reason === 'done') {
+      try {
+        this.dispatchWatchdog.noteAssistantFinal(text, at);
+      } catch (error) {
+        this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog final hook failed', error);
+      }
+    }
     return true;
   }
 
@@ -5794,10 +5946,32 @@ export class GlobalVoiceManager implements SettingsPort {
    * Task-control adapter for `dsh_task_update`: classify the LIVE task state
    * and route to the executor (own open turn -> steer), the delegation queue
    * (still queued -> append to objective), or report terminal/ambiguous/not-found.
+   *
+   * M-2: every supplement is scrubbed HERE, before any route (steer or queued
+   * amendment) can write it into the target session / persisted objective,
+   * matching the queued path (`amendQueuedTask` scrubs again). Fail closed: a
+   * scrub failure or an empty scrubbed result sends nothing and throws a fixed
+   * failure text (surfaced by the tool as `补充说明发送失败：…`); the raw
+   * supplement is never echoed, logged or persisted.
    */
   private async resolveTaskUpdateOutcome(taskId: string, message: string): Promise<TaskControlUpdateOutcome> {
     const isTerminal = (status: TaskStatus): boolean =>
       status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'ambiguous';
+    // M-2: scrub before ANY route (active steer / queued amendment). A scrub
+    // failure (throw or non-string) or an empty result never sends and never
+    // leaks the original text.
+    const trimmed = typeof message === 'string' ? message.trim() : '';
+    if (trimmed.length === 0) throw new Error('补充说明为空，未发送。');
+    let clean: unknown;
+    try {
+      clean = this.scrub(trimmed);
+    } catch {
+      throw new Error('补充说明脱敏失败，已拒绝发送。');
+    }
+    if (typeof clean !== 'string' || clean.trim().length === 0) {
+      throw new Error('补充说明脱敏后为空，已拒绝发送。');
+    }
+    message = clean.trim();
     let task: TaskRecord | undefined = this.delegation.getTask(taskId);
     if (!task) {
       try {
@@ -5825,6 +5999,10 @@ export class GlobalVoiceManager implements SettingsPort {
     // Re-classify: the task may have settled concurrently with the attempt.
     const latest = this.delegation.getTask(taskId) ?? task;
     if (isTerminal(latest.status)) return latest.status === 'ambiguous' ? 'ambiguous' : 'terminal';
+    // M-1: a run that asked to cancel / is cancelling or finishing is no longer
+    // updatable: report it as ended/unavailable (never the "not yet started"
+    // wording of 'no-open-turn').
+    if (result === 'terminal') return 'terminal';
     return 'no-open-turn';
   }
 
@@ -5867,6 +6045,15 @@ export class GlobalVoiceManager implements SettingsPort {
         if (oldest.done) break;
         this.pendingToolCalls.delete(oldest.value);
       }
+    }
+    // Dispatch-promise watchdog hook: any foreground call (control tool or
+    // direct tool) extends a pending promise's deadline to
+    // max(deadline, at + 10 s) and counts as in flight until its settlement.
+    // A tool call never suppresses a reminder by itself.
+    try {
+      this.dispatchWatchdog.noteToolCall(this.now(), dispatchedCallId);
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog tool hook failed', error);
     }
     // Foreground tool call count changed: publish the coarse `tool` delta.
     this.observeVoiceState();
@@ -6191,6 +6378,13 @@ export class GlobalVoiceManager implements SettingsPort {
     this.pendingToolCalls.delete(callId);
     // Foreground tool call count decreased (or was unchanged for an untracked call).
     this.observeVoiceState();
+    // Dispatch-promise watchdog hook: release the in-flight marker; a promise
+    // whose deadline already passed while the tool was running fires now.
+    try {
+      this.dispatchWatchdog.noteToolSettled(this.now(), callId);
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog tool-settle hook failed', error);
+    }
     return trackedRunId ?? fallbackRunId;
   }
 
@@ -7507,6 +7701,12 @@ export class GlobalVoiceManager implements SettingsPort {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // Dispatch-promise watchdog: release its timer and every bit of state.
+    try {
+      this.dispatchWatchdog.dispose();
+    } catch {
+      /* ignore */
+    }
     // Direct tools: cancel every tracked call and refuse later invocations;
     // the dedicated Agent is disposed at the end of this routine.
     this.clearDirectToolsOffer();

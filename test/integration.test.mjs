@@ -491,11 +491,11 @@ test('dispatch prompt static: no spoken-line templates, no "reply first / wait f
   assert.match(text, /权限审批不能由语音代答/);
   assert.match(text, /没有收到系统回执一般情况下就是没有派发/);
   // The earlier fix trimmed the prompt to 1640 -> <1500 code points; the current copy adds the
-  // 「语音直供」 and task-control (concertante_voice_task_update / concertante_voice_task_cancel) rules
-  // and longer concertante_* tool names (1996 code points), so the regression bound is 2000; the
-  // built-in <=16000 MOSS limit is unchanged.
+  // 「语音直供」 and task-control (concertante_voice_task_update / concertante_voice_task_cancel) rules,
+  // longer concertante_* tool names, and a newly added rule sentence (2035 code points). The 3000 bound
+  // below is only this test's self-imposed regression limit; the built-in <=16000 MOSS hard limit is unchanged.
   const length = Array.from(text).length;
-  assert.ok(length <= 2000, `instructions should stay within the 2000-codepoint regression bound, got ${length}`);
+  assert.ok(length <= 3000, `instructions should stay within the 3000-codepoint regression bound, got ${length}`);
   assert.ok(length <= 16000, `instructions must stay within the 16000-codepoint limit, got ${length}`);
 });
 

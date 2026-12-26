@@ -452,21 +452,81 @@ export function createMockDsh(options = {}) {
   const initiatorCalls = [];
   const presetResolveCalls = [];
   const presetMountCalls = [];
-  /** Every `agent.steer(message)` call: { sessionId, agent, message }. */
+  /** Every `agent.steer(message)` call: { sessionId, agent, message, target }. */
   const steerCalls = [];
+  /**
+   * DSH driver turn reservation: `turn()` runs inside a live `running` phase
+   * (with its own abort controller). Idle/maintenance agents have no open turn.
+   */
+  function markAgentRunning(agent, turn) {
+    if (!agent || typeof agent !== 'object') return;
+    if (!('phase' in agent)) return;
+    agent.phase = { kind: 'running', abort: new AbortController(), turn, step: 0, wakeRequested: false };
+  }
   function makeAgent(sessionId) {
-    const agent = { id: `agent:${sessionId}`, sessionId, kind: 'mock-agent', status: 'idle' };
+    const agent = {
+      id: `agent:${sessionId}`,
+      sessionId,
+      kind: 'mock-agent',
+      // Mirrors DSH ReactLoopAgent: `phase` is idle until a driver/turn starts.
+      phase: { kind: 'idle', lastTurn: 0 },
+    };
+    // DSH `Agent.status`: 'running' only while a driver phase is active; both
+    // `idle` and `maintenance` report 'idle'.
+    Object.defineProperty(agent, 'status', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        const kind = agent.phase && typeof agent.phase === 'object' ? agent.phase.kind : 'idle';
+        return kind === 'idle' || kind === 'maintenance' ? 'idle' : 'running';
+      },
+    });
     agent.session = { id: sessionId, sessionId, agent };
     /**
-     * DSH `Agent.steer(message)` → next-step inbox, claimed at the next step
-     * boundary of the current turn (`preStep` → `user/message`). The mock
-     * records the call and queues the message on the session; tests simulate
-     * the step boundary with `claimSteer(sessionId)`.
+     * DSH `Agent.steer(message)` = `send(msg, 'next-step', true)`:
+     *  - normal running phase: next-step inbox of the SAME turn, claimed at
+     *    the next step boundary (`claimSteer`). It never opens a turn itself.
+     *  - idle Agent: `wakeDriver()` opens a BRAND-NEW turn immediately and
+     *    claims the message there (a ghost turn: no TaskRecord owns it).
+     *  - already-aborted running phase / maintenance: the waking input is
+     *    re-targeted to `next-turn` and a wake is latched (`wakeRequested`);
+     *    at convergence (`endTurn`) the driver opens a brand-new turn when the
+     *    next-turn inbox still holds a message.
      */
     agent.steer = (message) => {
-      steerCalls.push({ sessionId, agent, message });
       const record = records.get(sessionId);
-      if (record) record.nextStepInbox.push(message);
+      const phase = agent.phase && typeof agent.phase === 'object' ? agent.phase : undefined;
+      const wakingAfterAbort = !!phase && phase.kind !== 'idle' && phase.abort?.signal?.aborted === true;
+      const target = !phase || phase.kind === 'idle' || phase.kind === 'maintenance' || wakingAfterAbort
+        ? 'next-turn'
+        : 'next-step';
+      steerCalls.push({ sessionId, agent, message, target });
+      if (!record) return;
+      if (target === 'next-step') {
+        record.nextStepInbox.push(message);
+        return;
+      }
+      record.nextTurnInbox.push(message);
+      if (phase && phase.kind !== 'idle') {
+        // Maintenance / aborted driver cannot deliver the wake now: latch it.
+        phase.wakeRequested = true;
+        return;
+      }
+      // Idle wake: opens the new turn boundary right away.
+      openWokenTurn(record);
+    };
+    /** DSH `Agent.cancel(cause)`: clears the inbox and aborts the running phase. */
+    agent.abort = (cause = { kind: 'user' }) => {
+      const record = records.get(sessionId);
+      if (record) {
+        record.nextStepInbox.length = 0;
+        record.nextTurnInbox.length = 0;
+      }
+      const phase = agent.phase;
+      if (phase && typeof phase === 'object' && phase.kind !== 'idle') {
+        phase.wakeRequested = false;
+        if (phase.abort && phase.abort.signal && !phase.abort.signal.aborted) phase.abort.abort(cause);
+      }
     };
     return agent;
   }
@@ -612,6 +672,28 @@ export function createMockDsh(options = {}) {
     }
   }
 
+  /**
+   * DSH driver wake (`wakeDriver() -> kick() -> turn()`): open a brand-new
+   * turn for the pending next-turn inbox: running phase, `turn/start`, claim
+   * every waking message (`agent/inbox/claimed` + `user/message`), then the
+   * first `step/start`. The turn stays open until the test ends it.
+   */
+  function openWokenTurn(record) {
+    const agent = record.agent;
+    const pending = record.nextTurnInbox.splice(0, record.nextTurnInbox.length);
+    if (pending.length === 0) return undefined;
+    const turn = record.turnCounter + 1;
+    markAgentRunning(agent, turn);
+    setRunning(record.sessionId, true);
+    emit(record.sessionId, 'turn/start', { turn });
+    for (const message of pending) {
+      if (agent) fireClaim({ agent, message, turn });
+      emit(record.sessionId, 'user/message', message);
+    }
+    emit(record.sessionId, 'step/start', { turn, step: 1 });
+    return turn;
+  }
+
   // --- sessions -----------------------------------------------------------
   function projectionsFor(init) {
     if (init.titleProjection === false) return undefined;
@@ -652,9 +734,14 @@ export function createMockDsh(options = {}) {
       frozenSummary: null,
       /** Messages inserted into DSH's next-step inbox via `agent.steer()`. */
       nextStepInbox: [],
+      /** Messages parked in DSH's next-turn inbox (aborted/idle/maintenance wakes). */
+      nextTurnInbox: [],
     };
     records.set(sessionId, record);
     boundaryOf(sessionId).lastTurn = init.lastTurn ?? 0;
+    if (record.agent && typeof record.agent === 'object' && record.agent.phase && typeof record.agent.phase === 'object' && record.agent.phase.kind === 'idle') {
+      record.agent.phase = { kind: 'idle', lastTurn: init.lastTurn ?? 0 };
+    }
     return record;
   }
 
@@ -981,6 +1068,14 @@ export function createMockDsh(options = {}) {
       if (record.subagentOrigin === true || record.origin === 'subagent') {
         throw makeError('session is a subagent session', 'session/agent-busy');
       }
+      // Real DSH: `sessionController.cancel()` aborts the live Agent's phase
+      // (`agent.cancel(cause)`) synchronously; the turn then converges to
+      // `turn/end` asynchronously. Between the two, `agent.status` is still
+      // 'running' and the turn boundary is still open — the exact window in
+      // which a `steer()` is re-targeted to next-turn + latched wake.
+      if (record.agent && typeof record.agent === 'object' && typeof record.agent.abort === 'function') {
+        record.agent.abort({ kind: 'user' });
+      }
       const handlers = [...cancelHandlers, ...(typeof record.cancelHandler === 'function' ? [record.cancelHandler] : [])];
       for (const handler of handlers) {
         try {
@@ -1154,6 +1249,10 @@ export function createMockDsh(options = {}) {
   function startTurn(sessionId, opts = {}) {
     const record = getRecord(sessionId);
     const turn = opts.turn ?? ++record.turnCounter;
+    const turnAgent = opts.agent ?? record.agent;
+    // Opening a turn reserves a live DSH driver phase: `agent.status` is
+    // 'running' until this turn is ended (`endTurn`) or aborted.
+    markAgentRunning(turnAgent, turn);
     // Opening/claiming a turn consumes the matching inbox item (a real queue no longer lists it).
     if (Array.isArray(record.queue) && opts.rpcId) {
       const queuedIndex = record.queue.findIndex((item) => item.rpcId === opts.rpcId);
@@ -1161,6 +1260,13 @@ export function createMockDsh(options = {}) {
     }
     if (opts.setRunning !== false) setRunning(sessionId, true);
     const event = emit(sessionId, 'turn/start', { turn });
+    // A new turn's first preStep targets the next-turn inbox (a followup or a
+    // steer parked while idle/aborted is claimed here).
+    const waking = record.nextTurnInbox.splice(0, record.nextTurnInbox.length);
+    for (const message of waking) {
+      if (turnAgent) fireClaim({ agent: turnAgent, message, turn });
+      emit(sessionId, 'user/message', message);
+    }
     if (opts.claim !== false && opts.rpcId) {
       const agent = opts.agent ?? record.agent;
       if (agent) {
@@ -1232,6 +1338,17 @@ export function createMockDsh(options = {}) {
     else reason = { kind };
     const event = emit(sessionId, 'turn/end', { turn, reason });
     if (opts.stopRunning !== false) setRunning(sessionId, false);
+    // DSH driver convergence (`kick()` finally): the running phase settles to
+    // idle; a wake latched while the phase was aborted (or in maintenance)
+    // opens a BRAND-NEW turn when the next-turn inbox still has a message.
+    // Without a latched wake (or with an empty inbox) the Agent simply idles.
+    const phaseAgent = record.agent;
+    const phase = phaseAgent && typeof phaseAgent === 'object' ? phaseAgent.phase : undefined;
+    if (phase && typeof phase === 'object' && phase.kind === 'running' && (phase.turn === undefined || phase.turn === turn)) {
+      const wake = phase.wakeRequested === true;
+      phaseAgent.phase = { kind: 'idle', lastTurn: turn };
+      if (wake && record.nextTurnInbox.length > 0) openWokenTurn(record);
+    }
     return event;
   }
 

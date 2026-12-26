@@ -82,6 +82,7 @@ export function buildTaskPrompt(task: Pick<TaskRecord, 'objective'>): string {
     `若需要向语音用户播报已确认的阶段性进展，可调用 ${VOICE_PROGRESS_TOOL_NAME} 工具上报简短、可公开的进展（仅在本次语音任务执行期间可用；不要包含推理过程、工具日志、凭据或密码）。`,
     `${VOICE_PROGRESS_TOOL_NAME} 只用于阶段性进展：不要把最终结论或任务结果通过它播报；任务即将完成时直接输出最终答复，不要再用 ${VOICE_PROGRESS_TOOL_NAME} 复述结果。`,
     '最终结果由系统取你本轮最后一条完整回复并单独播报一次，请直接给出最终答复。',
+    '汇报时请概括重点，保持简短，超过2000码点的内容将被截断。',
   ].join('\n');
 }
 
@@ -197,6 +198,12 @@ interface ActiveRun {
   agent?: AgentHandle;
   turn?: number;
   state: 'submitting' | 'active' | 'cancelling' | 'finishing';
+  /**
+   * M-1: the run's cancellation signal (the delegation run controller, combined
+   * with the executor dispose signal). It aborts synchronously when the task
+   * is cancelled, before the cancellation cleanup flips `state`.
+   */
+  readonly signal: AbortSignal;
   readonly reportProgress: ProgressReporter;
   /** Attribution fold for this task; proves whether our own turn is still open. */
   tracker?: TurnTracker;
@@ -309,20 +316,49 @@ export class TaskExecutor implements ExecutorPort {
    * next-step inbox), so it is claimed at the next step boundary of the same
    * turn — never queued as a followup for a later turn.
    *
-   * Allowed ONLY while the run is active and the tracker proves the task's own
-   * turn is still open (claimed and not `turn/end`). Otherwise returns
-   * `'no-open-turn'`: steering an idle Agent would open a brand-new turn with
-   * no TaskRecord tracking it. The supplement uses the dedicated
-   * `moss-voice-update` source kind (no rpcId), which the TurnTracker treats
-   * as own-task context — neither foreign input nor a second claim.
+   * M-1: the decision is taken on LIVE evidence only, never on the lagging
+   * event tracker alone. In DSH `agent.steer()` is `send(msg, 'next-step',
+   * true)`: an idle Agent opens a brand-new turn, and a running phase whose
+   * abort signal is already aborted re-targets the message to `next-turn` and
+   * latches `wakeRequested`, so the driver opens a fresh turn after winding
+   * down. Either way that turn belongs to no TaskRecord: it cannot be
+   * cancelled, has no final receipt and its result is never announced.
+   * Therefore steering is refused unless:
+   *   - the run was not aborted (cancellation requested) and is still in an
+   *     active state (`submitting`/`active`; not `cancelling`/`finishing`),
+   *   - the tracker proves this task's claimed turn is still open,
+   *   - the live Agent is the one that claimed the task, `live.status ===
+   *     'running'` (DSH `Agent.status`: idle/maintenance report 'idle'), and
+   *   - the live turn boundary of `live.session` proves the claimed turn is
+   *     still 'open' (`'unknown'`/read failure fails closed).
+   * The same live check is repeated AFTER `steer()`; if the turn is no longer
+   * open the supplement is reported as not delivered (never `'steered'`).
+   *
+   * Outcomes (all existing `TaskControlUpdateOutcome` values, no new port
+   * outcome was added):
+   *   - `'steered'`: the supplement is in the next-step inbox of the own turn.
+   *   - `'terminal'`: the tracked run for this request is ending or ended
+   *     (cancel requested / `cancelling` / `finishing`): the task is no longer
+   *     updatable — callers report "已结束/不可补充", never "wait until it
+   *     starts".
+   *   - `'no-open-turn'`: no own open turn could be proven on the live Agent,
+   *     or the run is unknown/already settled.
+   *
+   * The supplement uses the dedicated `concertante-voice-update` source kind (no
+   * rpcId), which the TurnTracker treats as own-task context — neither
+   * foreign input nor a second claim.
    */
-  steerTaskUpdate(requestId: string, text: string): 'steered' | 'no-open-turn' {
+  steerTaskUpdate(requestId: string, text: string): 'steered' | 'no-open-turn' | 'terminal' {
     if (this.disposed) return 'no-open-turn';
     if (typeof requestId !== 'string' || requestId.length === 0) return 'no-open-turn';
     if (typeof text !== 'string' || text.trim().length === 0) return 'no-open-turn';
     const run = this.active.get(requestId);
     if (!run) return 'no-open-turn';
-    if (run.state !== 'active' && run.state !== 'submitting') return 'no-open-turn';
+    // M-1: a cancellation request (the run controller aborts synchronously) or
+    // a run that is already winding down is NOT updatable. Steer on an aborted
+    // DSH phase is re-targeted to next-turn + latched wake, i.e. a ghost turn.
+    if (run.signal.aborted || run.state === 'cancelling' || run.state === 'finishing') return 'terminal';
+    if (run.state !== 'active' && run.state !== 'submitting') return 'terminal';
     const tracker = run.tracker;
     if (!tracker) return 'no-open-turn';
     const turn = tracker.claimedTurn;
@@ -342,6 +378,7 @@ export class TaskExecutor implements ExecutorPort {
     if (live === undefined || live === null) return 'no-open-turn';
     // Only the Agent that claimed this task may receive the steer.
     if (run.agent !== undefined && run.agent !== live) return 'no-open-turn';
+    if (!this.liveOwnTurnOpen(run, live, turn)) return 'no-open-turn';
     const steer = (live as { steer?: unknown }).steer;
     if (typeof steer !== 'function') return 'no-open-turn';
     const message = createVoiceUpdateMessage(text.trim());
@@ -350,7 +387,47 @@ export class TaskExecutor implements ExecutorPort {
     } catch {
       return 'no-open-turn';
     }
+    // Post-check: the live state may have changed while steering (e.g. a
+    // reentrant cancel from an inbox observer, or the turn ending in the same
+    // tick). Never claim delivery when the own turn is no longer open.
+    if (!this.liveOwnTurnOpen(run, live, turn)) return 'no-open-turn';
     return 'steered';
+  }
+
+  /**
+   * M-1: real-time proof that this task's own turn is still open on the LIVE
+   * Agent — independent of the asynchronous tracker/observe pump.
+   *   - the run was aborted (cancellation requested) or is no longer active;
+   *   - the tracker no longer proves the claimed turn open;
+   *   - `live.status !== 'running'` (DSH: idle and maintenance both report
+   *     'idle'; a missing/unknown status fails closed);
+   *   - the live Agent's running phase was already aborted (DSH would route
+   *     `steer()` to `next-turn` and latch a wake that opens a ghost turn).
+   *     `phase` is an internal field of the DSH ReactLoopAgent; when it is not
+   *     observable the status + boundary checks below still apply;
+   *   - `turnBoundaryStatus(claimedTurn, live.session, sessionId)` is not
+   *     'open' — `'closed'` and `'unknown'` both fail closed.
+   */
+  private liveOwnTurnOpen(run: ActiveRun, live: AgentHandle, turn: number): boolean {
+    if (this.disposed) return false;
+    if (run.signal.aborted) return false;
+    if (run.state !== 'active' && run.state !== 'submitting') return false;
+    const tracker = run.tracker;
+    if (!tracker || tracker.isEnded(turn)) return false;
+    if ((live as { status?: unknown }).status !== 'running') return false;
+    let phase: unknown;
+    try {
+      phase = (live as { phase?: unknown }).phase;
+    } catch {
+      return false;
+    }
+    if (phase !== undefined && phase !== null) {
+      if (typeof phase !== 'object') return false;
+      const p = phase as { kind?: unknown; abort?: { signal?: { aborted?: unknown } } };
+      if (p.kind === 'maintenance') return false;
+      if (p.kind !== undefined && p.kind !== 'idle' && p.abort?.signal?.aborted === true) return false;
+    }
+    return this.turnBoundaryStatus(turn, this.sessionObjectOf(live), run.sessionId) === 'open';
   }
 
   /**
@@ -686,6 +763,7 @@ export class TaskExecutor implements ExecutorPort {
       sessionId,
       targetTitle,
       state: 'submitting',
+      signal,
       reportProgress,
       tracker,
       progressCalls: 0,

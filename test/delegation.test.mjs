@@ -1,12 +1,17 @@
 // Unit tests for src/delegation/manager.ts (DelegationStateManager + Outbox driver).
-// Uses only self-written fake ports; imports the compiled ESM output in dist/.
+// Uses only self-written fake ports; imports the TypeScript source directly via
+// Node's built-in type stripping (no build needed).
 //
-//   npx tsc -p tsconfig.json && node --test test/delegation.test.mjs
+//   node --test --test-concurrency=4 test/delegation.test.mjs
 //
 import test from 'node:test';
 import assert from 'node:assert/strict';
+// Registers the resolve hook that remaps the sources' `.js` specifiers to `.ts`
+// (the same helper the other source-importing suites use); it must run before
+// the dynamic import of the manager below.
+import './helpers/mock-dsh.mjs';
 
-import {
+const {
   DelegationStateManager,
   APPEND_MAX_CHARS,
   NO_TARGET_MESSAGE,
@@ -28,7 +33,10 @@ import {
   TOMBSTONE_TASK_PREFIX,
   DEFAULT_MIN_SPOKEN_INTERVAL_MS,
   DEFAULT_SPOKEN_PROGRESS_HOLD_MS,
-} from '../dist/delegation/manager.js';
+  APPEND_TRUNCATION_MARKER,
+  FINAL_TRUNCATION_HINT_MAX_CHARS,
+  buildFinalTruncationHint,
+} = await import('../src/delegation/manager.ts');
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -720,42 +728,232 @@ test('length guard: every append is clamped to 2000 Unicode code points (Array.f
   // exactly 2000 CJK chars: unchanged
   const cjk2000 = '进'.repeat(2000);
   assert.equal(call.reportProgress(cjk2000), true);
-  // 2001 ASCII chars -> first 2000
+  // 2001 ASCII chars -> 1994 body code points + `…（已截断）` marker, total 2000
   assert.equal(call.reportProgress('a'.repeat(2001)), true);
-  // 2100 astral-plane emoji -> 2000 whole code points (no broken surrogate pair)
+  // 2100 astral-plane emoji -> whole code points only (no broken surrogate pair), marker inside the budget
   const emoji = '😀'.repeat(2100);
   assert.equal(call.reportProgress(emoji, { spoken: true }), true);
-  // mixed: 1999 CJK + 10 ASCII -> 2000 code points
+  // mixed: 1999 CJK + 10 ASCII -> marked 2000-code-point frame
   const mixed = '想'.repeat(1999) + '0123456789';
   assert.equal(call.reportProgress(mixed), true);
   await drain(h.manager);
 
+  const marker = '…（已截断）';
+  const markerLen = Array.from(marker).length;
+  assert.equal(markerLen, 6);
+  assert.equal(APPEND_TRUNCATION_MARKER, marker);
+  const bodyKeep = 2000 - markerLen; // code points of body kept before the marker
   const frames = h.connection.sent;
   assert.equal(frames.length, 4);
   assert.equal(frames[0].content, cjk2000);
   assert.equal(Array.from(frames[0].content).length, 2000);
-  assert.equal(frames[1].content, 'a'.repeat(2000));
+  assert.equal(frames[0].content.endsWith(marker), false, 'exactly 2000 code points is not truncated');
+  assert.equal(frames[1].content, 'a'.repeat(bodyKeep) + marker);
   assert.equal(Array.from(frames[1].content).length, 2000);
-  assert.equal(frames[2].content, '😀'.repeat(2000));
+  assert.equal(frames[2].content, '😀'.repeat(bodyKeep) + marker);
   assert.equal(Array.from(frames[2].content).length, 2000);
-  assert.equal(frames[2].content.length, 4000, 'UTF-16 length is double for astral chars; limit is Unicode chars');
+  assert.equal(frames[2].content.length, bodyKeep * 2 + markerLen, 'astral body keeps two UTF-16 units per code point; the marker is BMP');
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(frames[2].content), false, 'no lone high surrogate at the cut');
+  assert.equal(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(frames[2].content), false, 'no lone low surrogate at the cut');
   assert.equal(frames[2].kind, 'commentary');
-  assert.equal(frames[3].content, '想'.repeat(1999) + '0');
+  assert.equal(frames[3].content, '想'.repeat(bodyKeep) + marker);
   assert.equal(Array.from(frames[3].content).length, 2000);
   for (const frame of frames) assert.ok(Array.from(frame.content).length <= 2000);
-  // persisted frames carry the clamped content too
-  assert.equal(h.outbox.byEventId(frames[1].eventId).content, 'a'.repeat(2000));
-  assert.equal(h.outbox.byEventId(frames[2].eventId).content, '😀'.repeat(2000));
+  // persisted frames carry the marked, clamped content too
+  assert.equal(h.outbox.byEventId(frames[1].eventId).content, 'a'.repeat(bodyKeep) + marker);
+  assert.equal(h.outbox.byEventId(frames[2].eventId).content, '😀'.repeat(bodyKeep) + marker);
 
-  // final result is clamped the same way
-  call.resolve({ status: 'completed', result: '好'.repeat(2500) });
+  // final result: pointer hint reserved inside the same 2000-code-point budget
+  // (default target title 会话A标题 -> hint is 29 code points, body keeps 1971)
+  const hint = '……（回执较长已截断，完整结果在目标会话《会话A标题》里）';
+  assert.equal(Array.from(hint).length, 29);
+  const finalBody = 2000 - Array.from(hint).length;
+  const longFinal = '好'.repeat(2500);
+  call.resolve({ status: 'completed', result: longFinal });
   await drain(h.manager);
   const final = h.connection.sent.at(-1);
   assert.equal(final.status, 'completed');
   assert.equal(final.kind, 'commentary');
-  assert.equal(final.content, '好'.repeat(2000));
+  assert.equal(final.content, '好'.repeat(finalBody) + hint);
   assert.equal(Array.from(final.content).length, 2000);
-  assert.equal(h.outbox.byEventId(final.eventId).content, '好'.repeat(2000));
+  assert.equal(h.outbox.byEventId(final.eventId).content, '好'.repeat(finalBody) + hint);
+  assert.equal(h.tasks.byDelegation('d1').result, longFinal, 'local task.result keeps the full pre-clamp result');
+});
+
+test('long final receipt: pointer hint names the target session inside the 2000 code point budget; task.result stays complete; truncation logs metadata only', async () => {
+  const body = '好'.repeat(2500);
+  const hint = '……（回执较长已截断，完整结果在目标会话《会话A标题》里）';
+  const warnCalls = [];
+  const logger = { warn: (...args) => warnCalls.push(args), info: () => {}, debug: () => {}, error: () => {} };
+  const h = setup({ logger });
+  h.connection.emit('delegation-created', created('dlg-long-final'));
+  await drain(h.manager);
+  const call = h.executor.calls[0];
+  assert.equal(warnCalls.length, 0, 'nothing is logged before a truncation happens');
+  call.resolve({ status: 'completed', result: body });
+  await drain(h.manager);
+
+  const task = h.tasks.byDelegation('dlg-long-final');
+  assert.equal(task.status, 'completed');
+  assert.equal(task.result, body, 'task.result keeps the complete pre-truncation result');
+
+  const final = h.connection.sent.find((f) => f.status === 'completed');
+  assert.ok(final);
+  const expected = '好'.repeat(2000 - Array.from(hint).length) + hint;
+  assert.equal(final.kind, 'commentary');
+  assert.equal(final.content, expected);
+  assert.equal(Array.from(final.content).length, 2000, 'hint is budgeted inside the 2000 code point limit');
+  assert.equal(final.content.endsWith(hint), true, 'pointer hint is at the tail');
+  assert.equal(final.content.startsWith('好'.repeat(100)), true, 'body prefix is preserved as far as the budget allows');
+  assert.equal(h.outbox.byEventId(final.eventId).content, expected, 'persisted final frame carries the same hinted content');
+
+  // One metadata-only warning: taskId, original code points, final code points. Never the body.
+  const truncationWarn = warnCalls.filter((args) => args[0] === 'final receipt truncated');
+  assert.equal(truncationWarn.length, 1, 'exactly one truncation warning for this run');
+  assert.deepEqual(truncationWarn[0][1], { taskId: task.taskId, originalChars: 2500, finalChars: 2000 });
+  assert.equal(JSON.stringify(truncationWarn[0]).includes('好'), false, 'logger never receives the receipt body');
+  h.manager.dispose();
+});
+
+test('long final receipt with attributionWarning: warning stays at the very front, body + pointer hint still total 2000 code points, raw task.result complete', async () => {
+  const WARNING = '注意：任务运行期间检测到本任务之外的输入，以下结果可能包含归属不确定的文本。';
+  const result = '结'.repeat(2600);
+  const executor = createExecutor(() => ({ status: 'completed', result, attributionWarning: WARNING }));
+  const h = setup({ executor });
+  h.connection.emit('delegation-created', created('dlg-long-warned'));
+  await drain(h.manager);
+
+  const task = h.tasks.byDelegation('dlg-long-warned');
+  assert.equal(task.result, result, 'task.result keeps the full raw result');
+  assert.equal(task.attributionWarning, WARNING);
+
+  const final = h.connection.sent.find((f) => f.status === 'completed');
+  assert.ok(final);
+  const hint = '……（回执较长已截断，完整结果在目标会话《会话A标题》里）';
+  const full = `${WARNING}\n\n${result}`;
+  const expected = Array.from(full).slice(0, 2000 - Array.from(hint).length).join('') + hint;
+  assert.equal(final.content, expected);
+  assert.equal(final.content.startsWith(WARNING), true, 'attributionWarning remains at the very front');
+  assert.equal(final.content.endsWith(hint), true, 'pointer hint is at the tail');
+  assert.equal(Array.from(final.content).length, 2000);
+  assert.ok(Array.from(final.content).length <= APPEND_MAX_CHARS);
+  assert.equal(h.outbox.byEventId(final.eventId).content, expected, 'persisted final keeps warning first + hint');
+  h.manager.dispose();
+});
+
+test('final receipt boundary: exactly 2000 code points is untouched (no hint, no warning); 2001 gets the pointer hint', async () => {
+  const warnCalls = [];
+  const logger = { warn: (...args) => warnCalls.push(args) };
+  const h = setup({ logger });
+  const exact = 'a'.repeat(2000);
+  h.connection.emit('delegation-created', created('dlg-exact'));
+  await drain(h.manager);
+  h.executor.calls[0].resolve({ status: 'completed', result: exact });
+  await drain(h.manager);
+
+  const exactFinal = h.connection.sent.find((f) => f.status === 'completed');
+  assert.ok(exactFinal);
+  assert.equal(exactFinal.content, exact, 'exactly 2000 code points is not truncated');
+  assert.equal(Array.from(exactFinal.content).length, 2000);
+  assert.equal(exactFinal.content.includes('已截断'), false);
+  assert.equal(exactFinal.content.includes('完整结果在'), false);
+  assert.equal(h.tasks.byDelegation('dlg-exact').result, exact);
+  assert.equal(
+    warnCalls.filter((args) => args[0] === 'final receipt truncated').length,
+    0,
+    'no truncation warning at exactly 2000 code points',
+  );
+
+  // one code point over the limit -> pointer hint, still <= 2000 total
+  const over = 'b'.repeat(2001);
+  h.connection.emit('delegation-created', created('dlg-over'));
+  await drain(h.manager);
+  h.executor.calls[1].resolve({ status: 'completed', result: over });
+  await drain(h.manager);
+
+  const hint = '……（回执较长已截断，完整结果在目标会话《会话A标题》里）';
+  const overFinal = h.connection.sent.filter((f) => f.status === 'completed' && f.delegationId === 'dlg-over');
+  assert.equal(overFinal.length, 1);
+  assert.equal(overFinal[0].content, 'b'.repeat(2000 - Array.from(hint).length) + hint);
+  assert.equal(Array.from(overFinal[0].content).length, 2000);
+  const overTask = h.tasks.byDelegation('dlg-over');
+  assert.equal(overTask.result, over, 'full result preserved locally');
+  const truncationWarn = warnCalls.filter((args) => args[0] === 'final receipt truncated');
+  assert.equal(truncationWarn.length, 1);
+  assert.deepEqual(truncationWarn[0][1], { taskId: overTask.taskId, originalChars: 2001, finalChars: 2000 });
+  h.manager.dispose();
+});
+
+test('progress and "任务已创建" receipt use only the `…（已截断）` marker (never the final pointer hint)', async () => {
+  const longTitle = '会'.repeat(2500);
+  const h = setup({ taskCreatedReceipt: true, target: { sessionId: 'sess-A', title: longTitle } });
+  h.connection.emit('delegation-created', created('dlg-marker-only'));
+  await drain(h.manager);
+  const call = h.executor.calls[0];
+  const marker = '…（已截断）';
+
+  const receipt = h.connection.sent.find((f) => String(f.content).includes('任务已创建'));
+  assert.ok(receipt, 'created receipt was sent');
+  assert.equal(Array.from(receipt.content).length, APPEND_MAX_CHARS);
+  assert.equal(receipt.content.endsWith(marker), true, 'created receipt carries only the generic marker');
+  assert.equal(receipt.content.includes('回执较长'), false);
+  assert.equal(receipt.content.includes('完整结果在'), false);
+
+  // 2500 CJK progress -> marked prefix, no pointer hint
+  assert.equal(call.reportProgress('进'.repeat(2500)), true);
+  await drain(h.manager);
+  const progress = h.connection.sent.find((f) => f.content.startsWith('进'));
+  assert.ok(progress);
+  assert.equal(progress.status, 'in_progress');
+  assert.equal(progress.content, '进'.repeat(2000 - Array.from(marker).length) + marker);
+  assert.equal(Array.from(progress.content).length, 2000);
+  assert.equal(progress.content.includes('回执较长'), false, 'progress never carries the final pointer hint');
+  assert.equal(progress.content.includes('完整结果在'), false);
+  h.manager.dispose();
+});
+
+test('final receipt pointer hint without a target title uses the first 8 code points of the session id, then generic wording', async () => {
+  assert.equal(
+    buildFinalTruncationHint('', 'sess-1234567890'),
+    '……（回执较长已截断，完整结果在目标会话《sess-123》里）',
+  );
+  assert.equal(
+    buildFinalTruncationHint('   \n\t ', 'abc123456789'),
+    '……（回执较长已截断，完整结果在目标会话《abc12345》里）',
+  );
+  assert.equal(
+    buildFinalTruncationHint(undefined, undefined),
+    '……（回执较长已截断，完整结果在目标会话里）',
+  );
+  assert.equal(buildFinalTruncationHint('', ''), '……（回执较长已截断，完整结果在目标会话里）');
+
+  // A long title is clamped so the whole hint stays within FINAL_TRUNCATION_HINT_MAX_CHARS.
+  const longHint = buildFinalTruncationHint('长'.repeat(100), 'sess-A');
+  assert.equal(Array.from(longHint).length, FINAL_TRUNCATION_HINT_MAX_CHARS);
+  assert.equal(FINAL_TRUNCATION_HINT_MAX_CHARS, 40);
+  assert.equal(longHint.includes('长'.repeat(16)), false);
+  assert.equal(longHint.endsWith('…》里）'), true);
+  for (const hint of [
+    buildFinalTruncationHint('会话A标题', 'sess-A'),
+    buildFinalTruncationHint('', 'sess-1234567890'),
+    buildFinalTruncationHint(undefined, undefined),
+    longHint,
+  ]) {
+    assert.ok(Array.from(hint).length <= FINAL_TRUNCATION_HINT_MAX_CHARS, `hint <= 40 code points: ${Array.from(hint).length}`);
+  }
+
+  // End-to-end: no title -> session id fallback inside the final frame.
+  const executor = createExecutor(() => ({ status: 'completed', result: '果'.repeat(2400) }));
+  const h = setup({ executor, target: { sessionId: 'sess-1234567890', title: '' } });
+  h.connection.emit('delegation-created', created('dlg-no-title'));
+  await drain(h.manager);
+  const final = h.connection.sent.find((f) => f.status === 'completed');
+  assert.ok(final);
+  const hint = '……（回执较长已截断，完整结果在目标会话《sess-123》里）';
+  assert.equal(final.content, '果'.repeat(2000 - Array.from(hint).length) + hint);
+  assert.equal(Array.from(final.content).length, 2000);
+  assert.equal(h.tasks.byDelegation('dlg-no-title').result, '果'.repeat(2400));
+  h.manager.dispose();
 });
 
 test('same-task identical progress text is deduped; different tasks are independent; final is not deduped; late calls after terminal are dropped', async () => {

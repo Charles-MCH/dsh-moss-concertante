@@ -1,0 +1,1062 @@
+// Dispatch-promise watchdog: pure detection + state machine + lightweight
+// manager integration (fake connection, real GlobalVoiceManager).
+//
+// Everything is imported straight from ../src (Node built-in type stripping);
+// dist/ is intentionally untouched by this change.
+//
+//   node --test --test-concurrency=4 test/watchdog-dispatch.test.mjs
+//
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+import {
+  DispatchPromiseWatchdog,
+  DISPATCH_PROMISE_REMINDER_TEXT,
+  DISPATCH_PROMISE_REMINDER_ALTERNATIVES,
+  DISPATCH_PROMISE_GRACE_MS,
+  DISPATCH_REMINDER_COOLDOWN_MS,
+  DISPATCH_RECENT_TASK_WINDOW_MS,
+  DISPATCH_DELEGATION_LOOKBACK_MS,
+  detectDispatchPromise,
+} from '../src/watchdog/dispatch-promise.ts';
+import { createMockDsh, waitUntil } from './helpers/mock-dsh.mjs';
+
+const { GlobalVoiceManager } = await import('../src/manager.ts');
+const { JsonStore } = await import('../src/store.ts');
+const { DEFAULT_PROFILE } = await import('../src/types.ts');
+
+const API_KEY = 'sk-test-watchdog-SECRET-123456';
+const REMINDER = DISPATCH_PROMISE_REMINDER_TEXT;
+const INCIDENT_TEXT = '好，那我把这条交给后端，用 Horizon 去查最近的实训。';
+
+/* -------------------------------------------------------------------------- */
+/* Fake clock + timers (injected into the pure state machine)                 */
+/* -------------------------------------------------------------------------- */
+
+function createClock(start = 0) {
+  let now = start;
+  let seq = 0;
+  const timers = new Map();
+  const clock = {
+    now: () => now,
+    setTimer: (cb, delayMs) => {
+      assert.equal(typeof cb, 'function');
+      assert.ok(typeof delayMs === 'number' && Number.isFinite(delayMs) && delayMs >= 0, `bad delay ${delayMs}`);
+      const id = ++seq;
+      timers.set(id, { at: now + delayMs, cb });
+      return id;
+    },
+    clearTimer: (handle) => {
+      timers.delete(handle);
+    },
+    advanceTo(target) {
+      let guard = 0;
+      for (;;) {
+        let nextId = null;
+        let next = null;
+        for (const [id, timer] of timers) {
+          if (timer.at <= target && (next === null || timer.at < next.at || (timer.at === next.at && id < nextId))) {
+            nextId = id;
+            next = timer;
+          }
+        }
+        if (next === null) break;
+        timers.delete(nextId);
+        now = Math.max(now, next.at);
+        next.cb();
+        guard += 1;
+        if (guard > 10_000) throw new Error('fake clock: timer loop');
+      }
+      if (target > now) now = target;
+    },
+    pending: () => timers.size,
+  };
+  return clock;
+}
+
+function createHarness(overrides = {}) {
+  const clock = createClock(0);
+  const reminders = [];
+  const logs = [];
+  const log = (level) => (message, meta) => {
+    logs.push({ level, message, meta });
+  };
+  const raw = new DispatchPromiseWatchdog({
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    deliver: (text, info) => {
+      reminders.push({ text, ...info, deliveredAt: clock.now() });
+      return true;
+    },
+    logger: { debug: log('debug'), info: log('info'), warn: log('warn') },
+    ...overrides,
+  });
+  // Explicit `at` timestamps in these tests are wall-clock times. Move the fake
+  // clock to that time before the call (firing anything already due, exactly
+  // like real time passing) and flush zero-delay wake-ups afterwards (like the
+  // event loop running a just-scheduled setTimeout(0)).
+  const watchdog = {
+    noteAssistantFinal(text, at) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      const result = raw.noteAssistantFinal(text, at);
+      clock.advanceTo(clock.now());
+      return result;
+    },
+    noteToolCall(at, callId) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      raw.noteToolCall(at, callId);
+      clock.advanceTo(clock.now());
+    },
+    noteToolSettled(at, callId) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      raw.noteToolSettled(at, callId);
+      clock.advanceTo(clock.now());
+    },
+    noteDelegationCreated(at) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      raw.noteDelegationCreated(at);
+      clock.advanceTo(clock.now());
+    },
+    noteExistingTask(at, active) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      raw.noteExistingTask(at, active);
+    },
+    noteCallAttached(at) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      raw.noteCallAttached(at);
+      clock.advanceTo(clock.now());
+    },
+    noteCallPaused(at) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      raw.noteCallPaused(at);
+    },
+    noteCallDetached(at) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      raw.noteCallDetached(at);
+    },
+    reset: () => raw.reset(),
+    dispose: () => raw.dispose(),
+    snapshot: () => raw.snapshot(),
+  };
+  return { watchdog, clock, reminders, logs };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Detection                                                                  */
+/* -------------------------------------------------------------------------- */
+
+test('detection: promise patterns with and without punctuation', () => {
+  const positives = [
+    INCIDENT_TEXT,
+    '安排到后端。',
+    '让后端去查一下。',
+    '派给后端。',
+    '交给后台处理。',
+    '我这就去派。',
+    '马上派。',
+    '立刻派。',
+    '重新派。',
+    '再派一遍。',
+    '派一下。',
+    '我来派。',
+    '给你派。',
+    '我把它派出去。',
+    '派出去。',
+    // no punctuation at all
+    '我马上派',
+    '好的我马上派给后端',
+    '那我现在就派出去',
+    '我来派吧',
+    // exclamation is not a negation/question
+    '好的，我马上派！',
+  ];
+  for (const text of positives) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'promise' }, `expected promise: ${text}`);
+  }
+});
+
+test('detection: past-tense claim patterns with and without punctuation', () => {
+  const positives = [
+    '已经派了。',
+    '派好了。',
+    '派出去了。',
+    '已安排了。',
+    '已经安排好了。',
+    '已经交给后端了。',
+    '已经交给后台了。',
+    '交上去了。',
+    '已经派好了',
+    '已经派给后端了。',
+    '已经安排到后端了。',
+    '已安排',
+    '已经派',
+  ];
+  for (const text of positives) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'claim' }, `expected claim: ${text}`);
+  }
+  // The short promise pattern 派出去 must not steal the claim 派出去了.
+  assert.deepEqual(detectDispatchPromise('派出去了。'), { kind: 'claim' });
+  assert.deepEqual(detectDispatchPromise('派出去。'), { kind: 'promise' });
+});
+
+test('detection: past-time markers and completed aspect are claims, not future promises', () => {
+  const past = [
+    // Past-time markers: a promise-shaped phrase about something that already
+    // happened is a claim (claim-mode 120s / non-terminal task window).
+    '那条任务派出去很久了。',
+    '上次交给后端了。',
+    '之前派出去的那个。',
+    '昨天安排到后端的。',
+    '前天派给后端的。',
+    '那时让后端去查了。',
+    '刚才我把它派出去。',
+    '之前交给后台过。',
+    // Completed aspect right after the promise-shaped phrase (0-4 chars then 了/过).
+    '派出去很久了。',
+    '派出去过。',
+    '交给后端了。',
+    '交给后台了。',
+    '交给后端很久了。',
+    '安排到后端了。',
+    '安排到后端好几天了。',
+    '派给后端了。',
+    '派给后端很久了。',
+    '让后端去查了。',
+    '让后端去过。',
+    // Same forms without punctuation.
+    '那条任务派出去很久了',
+    '上次交给后端了',
+    '交给后端了',
+    '派给后端了',
+  ];
+  for (const text of past) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'claim' }, `expected claim (past/completed): ${text}`);
+  }
+  // Genuine future commitments still classify as promise (no past marker, no
+  // completion aspect within the short distance).
+  for (const text of ['我马上派出去。', '等下我就交给后端。', '我现在把这条交给后端去查。', '我这就去派给后端。']) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'promise' }, `expected promise: ${text}`);
+  }
+});
+
+test('detection: negation and question markers suppress the whole sentence', () => {
+  const negatives = [
+    '我不派。',
+    '还没派呢。',
+    '未派。',
+    '没有派出去。',
+    '不用派了。',
+    '先不派了。',
+    '暂不安排。',
+    '要不要派？',
+    '是否马上派？',
+    '需不需要马上派？',
+    '我马上派吗？',
+    '能不能马上派？',
+    '已经派好了吗？',
+    '派好了？',
+    '已经交给后端了吗？',
+    '没有交给后端。',
+    '没安排到后端。',
+    '不让后端去查。',
+    '不要马上派。',
+    '这个就不交给后端了。',
+    '已经派好了？',
+    '派一下?',
+    // No-punctuation question forms for the dispatch verbs.
+    '派出去没',
+    '派出去没有',
+    '交给后端没',
+    '交给后端没有',
+    '交给后台没',
+    '交给后台没有',
+    '派给后端没',
+    '派给后端没有',
+    '派出去没？',
+    '交给后端没有？',
+    '派给后端没？',
+  ];
+  for (const text of negatives) {
+    assert.equal(detectDispatchPromise(text), undefined, `must not match: ${text}`);
+  }
+  assert.equal(detectDispatchPromise(''), undefined);
+  assert.equal(detectDispatchPromise('   '), undefined);
+  assert.equal(detectDispatchPromise('今天天气不错，我们继续聊新闻。'), undefined);
+  assert.equal(detectDispatchPromise(null), undefined);
+  assert.equal(detectDispatchPromise(undefined), undefined);
+});
+
+test('detection: sentence-level semantics, mixed sentences, cross-sentence and no punctuation', () => {
+  assert.deepEqual(detectDispatchPromise('好的。我把这条交给后端。'), { kind: 'promise' });
+  assert.deepEqual(detectDispatchPromise('这件事先不派了。我马上派给后端。'), { kind: 'promise' });
+  // Per-sentence rule: the first sentence is a clean promise even though a
+  // later sentence retracts it.
+  assert.deepEqual(detectDispatchPromise('我马上派。不过先不派了。'), { kind: 'promise' });
+  // In one sentence a negation marker skips the whole sentence.
+  assert.equal(detectDispatchPromise('我马上派不过先不派了'), undefined);
+  assert.equal(detectDispatchPromise('我马上派，但是先不派了。'), undefined);
+  // Claim + non-overlapping future promise in one sentence -> promise wins.
+  assert.deepEqual(detectDispatchPromise('已经派好了，我马上再派一遍。'), { kind: 'promise' });
+  assert.deepEqual(detectDispatchPromise('我马上派，不过已经派好了。'), { kind: 'promise' });
+  // Claim-only with overlapping promise substring stays a claim.
+  assert.deepEqual(detectDispatchPromise('已经交给后端了。'), { kind: 'claim' });
+  // Semicolon and newline split sentences too.
+  assert.deepEqual(detectDispatchPromise('先不派；我马上派。'), { kind: 'promise' });
+  assert.deepEqual(detectDispatchPromise('不派\n我立刻派'), { kind: 'promise' });
+  assert.equal(detectDispatchPromise('先不派；暂不安排'), undefined);
+  // No punctuation at all: the whole text is one sentence.
+  assert.deepEqual(detectDispatchPromise('好的我马上派给后端'), { kind: 'promise' });
+  assert.equal(detectDispatchPromise('好的我马上派不过先不派了'), undefined);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Reminder text                                                              */
+/* -------------------------------------------------------------------------- */
+
+test('reminder text: fact first, then the user-approved instruction to create the task through client delegation; alternatives are present', () => {
+  assert.equal(
+    REMINDER,
+    '还没有检测到任何后台任务被创建，如果你在派发任务，请现在显式通过 client delegation 行为拉起后台任务。',
+  );
+  assert.ok(Array.from(REMINDER).length <= 80, 'within the ~80 code point budget');
+  assert.equal(Array.from(REMINDER).filter((ch) => ch === '。').length, 1);
+  // The fact must come first and the mechanism must be named for the model.
+  assert.ok(REMINDER.startsWith('还没有检测到任何后台任务被创建'));
+  assert.ok(REMINDER.includes('client delegation'));
+  assert.ok(Array.isArray(DISPATCH_PROMISE_REMINDER_ALTERNATIVES));
+  assert.ok(DISPATCH_PROMISE_REMINDER_ALTERNATIVES.length >= 1 && DISPATCH_PROMISE_REMINDER_ALTERNATIVES.length <= 2);
+  for (const alternative of DISPATCH_PROMISE_REMINDER_ALTERNATIVES) {
+    assert.notEqual(alternative, REMINDER);
+    assert.ok(Array.from(alternative).length <= 60);
+  }
+  // Contracted defaults.
+  assert.equal(DISPATCH_PROMISE_GRACE_MS, 10_000);
+  assert.equal(DISPATCH_REMINDER_COOLDOWN_MS, 30_000);
+  assert.equal(DISPATCH_RECENT_TASK_WINDOW_MS, 120_000);
+  assert.equal(DISPATCH_DELEGATION_LOOKBACK_MS, 15_000);
+});
+
+/* -------------------------------------------------------------------------- */
+/* State machine                                                              */
+/* -------------------------------------------------------------------------- */
+
+test('state machine: promise with no delegation fires exactly once after 10s', () => {
+  const { watchdog, clock, reminders } = createHarness();
+  assert.deepEqual(watchdog.noteAssistantFinal(INCIDENT_TEXT, 1_000), { kind: 'promise', armed: true, reason: 'armed' });
+  assert.equal(watchdog.snapshot().armed.deadlineAt, 11_000);
+  clock.advanceTo(10_999);
+  assert.equal(reminders.length, 0, 'not before the 10 s deadline');
+  clock.advanceTo(11_000);
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].text, REMINDER);
+  assert.equal(reminders[0].kind, 'promise');
+  assert.equal(reminders[0].promiseAt, 1_000);
+  assert.equal(reminders[0].deadlineAt, 11_000);
+  assert.equal(reminders[0].triggeredAt, 11_000);
+  assert.equal(reminders[0].triggerReason, 'deadline');
+  assert.equal(reminders[0].reminderIndex, 1);
+  assert.equal(reminders[0].graceMs, 10_000);
+  assert.equal(reminders[0].cooldownMs, 30_000);
+  // Never repeated for the same promise.
+  clock.advanceTo(600_000);
+  assert.equal(reminders.length, 1);
+  assert.equal(watchdog.snapshot().armed.status, 'reminded');
+  assert.equal(watchdog.snapshot().timerScheduled, false);
+  // Repeating the same sentence does not arm again.
+  assert.deepEqual(watchdog.noteAssistantFinal(INCIDENT_TEXT, 700_000), { kind: 'promise', armed: false, reason: 'duplicate-sentence' });
+  clock.advanceTo(1_000_000);
+  assert.equal(reminders.length, 1);
+});
+
+test('state machine: a delegation created after the promise resolves it (no reminder)', () => {
+  const { watchdog, clock, reminders, logs } = createHarness();
+  assert.equal(watchdog.noteAssistantFinal('我马上派。', 1_000).armed, true);
+  watchdog.noteDelegationCreated(4_000);
+  assert.equal(watchdog.snapshot().armed.status, 'resolved');
+  assert.equal(watchdog.snapshot().timerScheduled, false);
+  clock.advanceTo(100_000);
+  assert.equal(reminders.length, 0);
+  const resolved = logs.find((entry) => entry.meta && entry.meta.resolvedReason === 'delegation-created');
+  assert.ok(resolved, 'logs the resolve reason (metadata only)');
+  assert.equal(resolved.meta.resolved, true);
+  assert.equal(resolved.meta.promiseAt, 1_000);
+  assert.equal('sentence' in resolved.meta, false);
+  assert.equal('text' in resolved.meta, false);
+});
+
+test('state machine: delegation created up to 15s before the sentence resolves it; 15s is not a 120s promise window', () => {
+  // Just before the sentence (promise kind): treated as already dispatched.
+  {
+    const { watchdog, clock, reminders, logs } = createHarness();
+    watchdog.noteDelegationCreated(5_000);
+    assert.deepEqual(watchdog.noteAssistantFinal('我马上派。', 20_000), { kind: 'promise', armed: false, reason: 'delegation-just-before' });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+    const resolved = logs.find((entry) => entry.meta && entry.meta.resolvedReason === 'delegation-just-before');
+    assert.ok(resolved);
+    assert.equal(resolved.meta.resolved, true);
+    assert.equal(resolved.meta.lookbackMs, 15_000);
+  }
+  // Claim kind, just before.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteDelegationCreated(5_000);
+    assert.deepEqual(watchdog.noteAssistantFinal('已经派好了。', 20_000), { kind: 'claim', armed: false, reason: 'delegation-just-before' });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // A delegation 15.001s earlier does NOT silence a new PROMISE (only 15s look-back).
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteDelegationCreated(5_000);
+    assert.equal(watchdog.noteAssistantFinal('我马上派。', 20_001).armed, true);
+    clock.advanceTo(30_001);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].triggeredAt, 30_001);
+  }
+  // A delegation 20s earlier DOES silence a CLAIM (120s claim window).
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteDelegationCreated(5_000);
+    assert.deepEqual(watchdog.noteAssistantFinal('已经派好了。', 25_000), { kind: 'claim', armed: false, reason: 'existing-task' });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // A delegation older than 120s no longer silences a CLAIM.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteDelegationCreated(5_000);
+    assert.equal(watchdog.noteAssistantFinal('已经派好了。', 126_001).armed, true);
+    clock.advanceTo(136_001);
+    assert.equal(reminders.length, 1);
+  }
+});
+
+test('state machine: a newly armed pending promise is superseded by a new promise sentence', () => {
+  const { watchdog, clock, reminders } = createHarness();
+  watchdog.noteAssistantFinal('我马上派。', 1_000); // deadline 11000
+  assert.equal(watchdog.noteAssistantFinal('好，我这就去派。', 4_000).armed, true); // replaces, deadline 14000
+  assert.equal(watchdog.snapshot().armed.deadlineAt, 14_000);
+  clock.advanceTo(13_999);
+  assert.equal(reminders.length, 0);
+  clock.advanceTo(14_000);
+  assert.equal(reminders.length, 1, 'the superseded promise does not fire separately');
+  assert.equal(reminders[0].promiseAt, 4_000);
+});
+
+test('state machine: tool calls after the promise only extend the deadline (max(deadline, callAt+10s)); before-promise calls never suppress', () => {
+  // Promise -> call at 4000 extends to 14000.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteAssistantFinal('我马上派。', 1_000); // deadline 11000
+    watchdog.noteToolCall(4_000, 'call-a'); // deadline max(11000, 14000)
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 14_000);
+    watchdog.noteToolSettled(4_500, 'call-a');
+    clock.advanceTo(13_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(14_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].triggeredAt, 14_000);
+    assert.equal(reminders[0].triggerReason, 'deadline');
+  }
+  // Chained calls extend again: 4000 -> 14000, then 9000 -> 19000.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteAssistantFinal('我马上派。', 1_000);
+    watchdog.noteToolCall(4_000, 'call-a');
+    watchdog.noteToolSettled(4_500, 'call-a');
+    watchdog.noteToolCall(9_000, 'call-b');
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 19_000);
+    watchdog.noteToolSettled(9_500, 'call-b');
+    clock.advanceTo(18_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(19_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].triggeredAt, 19_000);
+  }
+  // A tool call BEFORE the promise neither suppresses nor pushes the deadline.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteToolCall(500, 'call-query');
+    watchdog.noteToolSettled(700, 'call-query');
+    assert.equal(watchdog.noteAssistantFinal('我马上派。', 2_000).armed, true);
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 12_000);
+    clock.advanceTo(11_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(12_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].triggeredAt, 12_000);
+  }
+});
+
+test('state machine: no trigger while a foreground tool call is in flight; settlement re-evaluates a due promise', () => {
+  // In-flight tracked via the callId.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteAssistantFinal('我马上派。', 1_000); // deadline 11000
+    watchdog.noteToolCall(2_000, 'call-long'); // in flight, deadline max(11000, 12000)=12000
+    clock.advanceTo(11_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(12_000); // timer fires while still in flight -> blocked, not reminded
+    assert.equal(reminders.length, 0);
+    assert.equal(watchdog.snapshot().armed.status, 'armed');
+    clock.advanceTo(30_000);
+    assert.equal(reminders.length, 0, 'still in flight at 30s');
+    watchdog.noteToolSettled(30_000, 'call-long'); // re-evaluates immediately (deadline passed)
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].triggeredAt, 30_000);
+    assert.equal(reminders[0].triggerReason, 'tool-in-flight-cleared');
+    clock.advanceTo(60_000);
+    assert.equal(reminders.length, 1);
+  }
+  // In-flight tracked only by the external probe (e.g. pendingToolCalls.size > 0).
+  {
+    let busy = false;
+    const { watchdog, clock, reminders } = createHarness({ hasInFlightTools: () => busy });
+    watchdog.noteAssistantFinal('我马上派。', 1_000); // deadline 11000
+    busy = true;
+    clock.advanceTo(11_000);
+    assert.equal(reminders.length, 0, 'blocked by the external in-flight probe');
+    clock.advanceTo(20_000);
+    assert.equal(reminders.length, 0);
+    busy = false;
+    watchdog.noteToolSettled(25_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].triggeredAt, 25_000);
+  }
+  // Settlement BEFORE the deadline reschedules for the deadline, not earlier.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteAssistantFinal('我马上派。', 1_000); // deadline 11000
+    watchdog.noteToolCall(2_000, 'call-short'); // deadline 12000
+    watchdog.noteToolSettled(3_000, 'call-short');
+    clock.advanceTo(11_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(12_000);
+    assert.equal(reminders.length, 1);
+  }
+});
+
+test('state machine: triggerReason is deadline when a timer merely fires late; only a real in-flight wait marks tool-in-flight-cleared', () => {
+  let now = 1_000;
+  let fire = null;
+  const reminders = [];
+  const watchdog = new DispatchPromiseWatchdog({
+    now: () => now,
+    setTimer: (cb) => {
+      fire = cb;
+      return 1;
+    },
+    clearTimer: () => {
+      fire = null;
+    },
+    deliver: (text, info) => {
+      reminders.push(info);
+      return true;
+    },
+  });
+  assert.equal(watchdog.noteAssistantFinal('我马上派。', 1_000).armed, true);
+  assert.equal(typeof fire, 'function');
+  // Simulate timer jitter: the callback runs 500 ms after the 11000 deadline
+  // although no tool call was ever in flight.
+  now = 11_500;
+  fire();
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].triggeredAt, 11_500);
+  assert.equal(reminders[0].triggerReason, 'deadline', 'late timer without an in-flight wait stays deadline');
+});
+
+test('state machine: cooldown is a 30s minimum spacing (deferred, not dropped); new sentences re-arm', () => {
+  const { watchdog, clock, reminders } = createHarness();
+  watchdog.noteAssistantFinal('我马上派。', 0);
+  clock.advanceTo(10_000);
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].triggeredAt, 10_000);
+  // New promise at 12000 -> deadline 22000, but cooldown runs until 40000.
+  assert.equal(watchdog.noteAssistantFinal('好，我这就去派。', 12_000).armed, true);
+  assert.equal(watchdog.snapshot().armed.deadlineAt, 22_000);
+  clock.advanceTo(22_000);
+  assert.equal(reminders.length, 1, 'within cooldown: deferred');
+  clock.advanceTo(39_999);
+  assert.equal(reminders.length, 1);
+  clock.advanceTo(40_000);
+  assert.equal(reminders.length, 2);
+  assert.equal(reminders[1].triggeredAt, 40_000);
+  assert.equal(reminders[1].triggerReason, 'cooldown-elapsed');
+  assert.equal(reminders[1].reminderIndex, 2);
+  assert.equal(reminders[1].promiseAt, 12_000);
+  assert.equal(reminders[1].deadlineAt, 22_000);
+  assert.ok(reminders[1].triggeredAt - reminders[0].triggeredAt >= 30_000);
+  // Third promise at 41000 -> deadline 51000, cooldown until 70000.
+  assert.equal(watchdog.noteAssistantFinal('交给我来派。', 41_000).armed, true);
+  clock.advanceTo(51_000);
+  assert.equal(reminders.length, 2);
+  clock.advanceTo(69_999);
+  assert.equal(reminders.length, 2);
+  clock.advanceTo(70_000);
+  assert.equal(reminders.length, 3);
+  assert.equal(reminders[2].triggeredAt, 70_000);
+  assert.ok(reminders[2].triggeredAt - reminders[1].triggeredAt >= 30_000);
+});
+
+test('state machine: no per-call cap — six distinct promises in one call each remind once', () => {
+  const { watchdog, clock, reminders } = createHarness();
+  for (let index = 1; index <= 6; index += 1) {
+    const at = (index - 1) * 40_000;
+    const text = `第${index}条：好，那我把这条交给后端去查。`;
+    const decision = watchdog.noteAssistantFinal(text, at);
+    assert.equal(decision?.armed, true, `promise #${index} armed`);
+    clock.advanceTo(at + 10_000);
+    assert.equal(reminders.length, index, `reminder #${index} fired`);
+    assert.equal(reminders[index - 1].triggeredAt, at + 10_000);
+    assert.equal(reminders[index - 1].reminderIndex, index);
+    assert.equal(reminders[index - 1].kind, 'promise');
+    // No duplicate while waiting for the next sentence.
+    clock.advanceTo(at + 39_999);
+    assert.equal(reminders.length, index);
+  }
+  assert.equal(reminders.length, 6);
+  assert.equal(watchdog.snapshot().reminderCount, 6);
+  clock.advanceTo(1_000_000);
+  assert.equal(reminders.length, 6, 'each promise is reminded at most once; there is no total cap, only 6 promises');
+});
+
+test('state machine: claim mode is suppressed by recent task / current non-terminal task; promise mode is not', () => {
+  // Recent terminal task (within 120s) suppresses a claim.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(1_000, false);
+    assert.deepEqual(watchdog.noteAssistantFinal('已经派好了。', 20_000), { kind: 'claim', armed: false, reason: 'existing-task' });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Task created exactly 120s before the claim is still recent enough.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(1_000, false);
+    assert.equal(watchdog.noteAssistantFinal('已经派好了。', 121_000).armed, false);
+    clock.advanceTo(200_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Old but still non-terminal task suppresses a claim regardless of age.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(1_000, true);
+    assert.deepEqual(watchdog.noteAssistantFinal('已经派好了。', 500_000), { kind: 'claim', armed: false, reason: 'existing-task' });
+    clock.advanceTo(600_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Old terminal task: neither recent nor non-terminal -> claim arms and fires.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(1_000, false);
+    assert.equal(watchdog.noteAssistantFinal('已经派好了。', 125_001).armed, true);
+    clock.advanceTo(135_001);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].kind, 'claim');
+    assert.equal(reminders[0].triggeredAt, 135_001);
+  }
+  // Promise mode ignores the 120s task window: a recent task does not silence "我马上派".
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(1_000, true);
+    assert.equal(watchdog.noteAssistantFinal('我马上派。', 2_000).armed, true);
+    clock.advanceTo(12_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].kind, 'promise');
+  }
+  // A task that became terminal is updated by the manager's task-updated feed.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(1_000, true);
+    assert.equal(watchdog.noteAssistantFinal('已经派好了。', 20_000).armed, false);
+    watchdog.noteExistingTask(1_000, false); // task updated to a terminal status
+    assert.equal(watchdog.noteAssistantFinal('现在已经派好了。', 130_001).armed, true);
+    clock.advanceTo(140_001);
+    assert.equal(reminders.length, 1);
+  }
+});
+
+test('state machine: past-tense / completed forms use claim mode — suppressed by task evidence, still remind when there is none', () => {
+  // No task evidence at all: a past-tense claim still reminds (as a claim).
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.deepEqual(watchdog.noteAssistantFinal('那条任务派出去很久了。', 1_000), { kind: 'claim', armed: true, reason: 'armed' });
+    clock.advanceTo(10_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(11_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].kind, 'claim');
+    assert.equal(reminders[0].triggeredAt, 11_000);
+  }
+  // Recent task evidence suppresses the completed-aspect form in claim mode.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(1_000, true);
+    assert.deepEqual(watchdog.noteAssistantFinal('上次交给后端了。', 2_000), { kind: 'claim', armed: false, reason: 'existing-task' });
+    clock.advanceTo(50_000);
+    assert.equal(reminders.length, 0);
+  }
+  // A recent delegation (within 120s) suppresses the past-marker form too.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteDelegationCreated(1_000);
+    assert.deepEqual(watchdog.noteAssistantFinal('昨天派出去的那个。', 20_000), { kind: 'claim', armed: false, reason: 'existing-task' });
+    clock.advanceTo(50_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Future promise wording is still a promise and ignores the claim window.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(1_000, true);
+    assert.equal(watchdog.noteAssistantFinal('我马上派出去。', 2_000).armed, true);
+    clock.advanceTo(12_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].kind, 'promise');
+  }
+});
+
+test('state machine: reset clears pending promise, timer, seen sentences, cooldown and delegation lookback; task evidence survives', () => {
+  const { watchdog, clock, reminders } = createHarness();
+  assert.equal(watchdog.noteAssistantFinal('我马上派。', 1_000).armed, true);
+  clock.advanceTo(5_000);
+  watchdog.reset();
+  assert.equal(watchdog.snapshot().armed, null);
+  assert.equal(watchdog.snapshot().timerScheduled, false);
+  assert.equal(watchdog.snapshot().reminderCount, 0);
+  assert.equal(watchdog.snapshot().lastReminderAt, null);
+  clock.advanceTo(100_000);
+  assert.equal(reminders.length, 0, 'reset pending promise never fires');
+  // Seen sentences were cleared: the same sentence can arm again after reset.
+  assert.equal(watchdog.noteAssistantFinal('我马上派。', 100_000).armed, true);
+  clock.advanceTo(110_000);
+  assert.equal(reminders.length, 1);
+  // A new promise 5s after that reminder is still subject to the 30s cooldown
+  // (deferred to 140000), proving the cooldown is per-reminder and not a cap.
+  assert.equal(watchdog.noteAssistantFinal('好，我这就去派。', 115_000).armed, true);
+  clock.advanceTo(125_000);
+  assert.equal(reminders.length, 1, 'within 30s of the post-reset reminder: deferred');
+  clock.advanceTo(140_000);
+  assert.equal(reminders.length, 2);
+  assert.equal(reminders[1].triggeredAt, 140_000);
+  assert.equal(REMINDER, reminders[1].text);
+  // Delegation lookback cleared by reset: a delegation before reset does not
+  // silence a sentence after reset.
+  watchdog.noteDelegationCreated(141_000);
+  watchdog.reset();
+  assert.equal(watchdog.noteAssistantFinal('已经派好了。', 145_000).armed, true);
+  clock.advanceTo(155_000);
+  assert.equal(reminders.length, 3);
+  // Task evidence is backend state and survives reset.
+  watchdog.reset();
+  watchdog.noteExistingTask(1_000, true);
+  watchdog.reset();
+  assert.equal(watchdog.noteAssistantFinal('现在已经派好了。', 200_000).armed, false);
+  clock.advanceTo(300_000);
+  assert.equal(reminders.length, 3);
+});
+
+test('state machine: reset clears the cooldown history (a reminder before reset does not delay one after it)', () => {
+  const { watchdog, clock, reminders } = createHarness();
+  assert.equal(watchdog.noteAssistantFinal('我马上派。', 0).armed, true);
+  clock.advanceTo(10_000);
+  assert.equal(reminders.length, 1);
+  assert.equal(watchdog.snapshot().lastReminderAt, 10_000);
+  watchdog.reset();
+  assert.equal(watchdog.snapshot().lastReminderAt, null);
+  // New sentence at 12000 would have been deferred to 40000 by the old
+  // cooldown; after reset it fires at its own deadline 22000.
+  assert.equal(watchdog.noteAssistantFinal('好，我这就去派。', 12_000).armed, true);
+  clock.advanceTo(21_999);
+  assert.equal(reminders.length, 1);
+  clock.advanceTo(22_000);
+  assert.equal(reminders.length, 2);
+  assert.equal(reminders[1].triggeredAt, 22_000);
+  assert.equal(reminders[1].triggerReason, 'deadline');
+});
+
+test('state machine: paused / detached calls never trigger; manager pause via reset clears the pending promise', () => {
+  // Pure suspension: paused at the deadline means no trigger; attaching again resumes.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('我马上派。', 1_000).armed, true);
+    watchdog.noteCallPaused(2_000);
+    assert.equal(watchdog.snapshot().paused, true);
+    assert.equal(watchdog.snapshot().timerScheduled, false);
+    clock.advanceTo(50_000);
+    assert.equal(reminders.length, 0, 'never triggers while paused');
+    watchdog.noteCallAttached(50_000);
+    clock.advanceTo(50_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].triggeredAt, 50_000);
+  }
+  // Manager behavior: pause = noteCallPaused + reset; resume needs a NEW promise.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteAssistantFinal('我马上派。', 1_000);
+    watchdog.noteCallPaused(2_000);
+    watchdog.reset();
+    clock.advanceTo(50_000);
+    watchdog.noteCallAttached(50_000);
+    clock.advanceTo(80_000);
+    assert.equal(reminders.length, 0, 'the paused promise was cleared and does not fire after resume');
+    assert.equal(watchdog.noteAssistantFinal('好，我立刻派。', 80_000).armed, true);
+    clock.advanceTo(90_000);
+    assert.equal(reminders.length, 1);
+  }
+  // Detached (call ended): no trigger; reset clears.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteAssistantFinal('我马上派。', 1_000);
+    watchdog.noteCallDetached(2_000);
+    watchdog.reset();
+    clock.advanceTo(50_000);
+    assert.equal(reminders.length, 0);
+    assert.equal(watchdog.noteAssistantFinal('我马上派。', 60_000), undefined, 'no arming while detached');
+  }
+});
+
+test('state machine: duplicate sentences do not re-arm or move the deadline; dispose clears the timer and stays inert', () => {
+  const { watchdog, clock, reminders } = createHarness();
+  assert.equal(watchdog.noteAssistantFinal('我马上派。', 1_000).armed, true);
+  assert.deepEqual(watchdog.noteAssistantFinal('我马上派！', 6_000), { kind: 'promise', armed: false, reason: 'duplicate-sentence' });
+  assert.equal(watchdog.snapshot().armed.deadlineAt, 11_000, 'duplicate did not move the deadline');
+  clock.advanceTo(11_000);
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].triggeredAt, 11_000);
+  // Dispose clears an armed timer and ignores everything afterwards.
+  const second = createHarness();
+  assert.equal(second.watchdog.noteAssistantFinal('我马上派。', 1_000).armed, true);
+  second.watchdog.dispose();
+  assert.equal(second.watchdog.snapshot().disposed, true);
+  assert.equal(second.watchdog.snapshot().timerScheduled, false);
+  second.clock.advanceTo(100_000);
+  assert.equal(second.reminders.length, 0);
+  assert.equal(second.watchdog.noteAssistantFinal('已经派好了。', 200_000), undefined);
+  second.watchdog.dispose(); // idempotent
+  second.watchdog.reset();
+  second.watchdog.noteDelegationCreated(300_000);
+  second.clock.advanceTo(400_000);
+  assert.equal(second.reminders.length, 0);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Lightweight manager integration (fake MOSS connection)                     */
+/* -------------------------------------------------------------------------- */
+
+const FAST_EXECUTOR = {
+  pickupGraceMs: 15,
+  pollIntervalMs: 5,
+  catchUpTimeoutMs: 400,
+  cancelGraceMs: 100,
+  waitTimeoutMs: 500,
+};
+
+const quietLogger = { debug() {}, info() {}, warn() {}, error() {} };
+
+function createFakeCtx(dsh) {
+  const credentials = new Map([['MOSS_LIVE_API_KEY', API_KEY]]);
+  return {
+    sessionController: dsh.sessions,
+    workspaceRegistry: dsh.workspaceRegistry,
+    sessionQuery: dsh.titles,
+    tools: dsh.tools,
+    agents: dsh.agents,
+    llm: { listProviders: () => [], listModels: async () => [] },
+    agentDefaultModel: { currentSelection: () => undefined },
+    credentials: {
+      async resolve(ref) { return credentials.has(String(ref)) ? { value: credentials.get(String(ref)), source: 'file' } : undefined; },
+      async describe(ref) { return credentials.has(String(ref)) ? { configured: true } : { configured: false }; },
+      async set(ref, value) { credentials.set(String(ref), value); },
+      async unset(ref) { credentials.delete(String(ref)); },
+    },
+    connection: { rpc: { handle: () => () => {} } },
+    logger: quietLogger,
+    on: () => () => {},
+    get: () => undefined,
+    effect(fn) { const disposer = fn(); return () => { try { disposer?.(); } catch { /* ignore */ } }; },
+    fiber: {},
+  };
+}
+
+class FakeConnection extends EventEmitter {
+  constructor() {
+    super();
+    this.state = 'idle';
+    this.sessionId = null;
+    this.commentary = [];
+    this.appends = [];
+    this.submitted = [];
+  }
+  async connect(sessionId) {
+    this.sessionId = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : 'moss-fake-watchdog-1';
+    this.state = 'attached';
+    return { sessionId: this.sessionId, requested: null, reconnected: false, sameSession: false };
+  }
+  async configure() { return { ok: true }; }
+  async close() {
+    this.state = 'closed';
+    return { graceful: true, sessionClosed: true, forced: false };
+  }
+  /** Existing unbound standalone commentary (the only voice path the watchdog may use). */
+  sendStandaloneCommentary(text) {
+    this.commentary.push(text);
+    return true;
+  }
+  async sendAppend(request) { this.appends.push({ ...request }); }
+  sendDelegationCancel() { return true; }
+  async submitToolResult(callId, output) {
+    this.submitted.push({ callId, output });
+    return { ok: true, callId };
+  }
+  sendPlaybackCompleted() { return true; }
+  sendPlaybackRunCompleted() { return true; }
+  sendPlaybackStopped() { return true; }
+}
+
+const REMINDER_FILTER = (text) => text === REMINDER;
+
+async function withManager(fn) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'moss-watchdog-dispatch-'));
+  const dsh = createMockDsh({
+    allowed: ['s1'],
+    snapshots: { s1: '测试会话' },
+    sessions: [{ sessionId: 's1', title: '测试会话', cwd: 'D:\\work\\watchdog', updatedAt: 1000 }],
+    workspaces: [{ id: 'ws-watchdog', path: 'D:\\work\\watchdog', title: 'Watchdog', sessionIds: ['s1'] }],
+  });
+  const store = new JsonStore({ dataDir: dir });
+  const conn = new FakeConnection();
+  const manager = new GlobalVoiceManager({
+    ctx: createFakeCtx(dsh),
+    store,
+    connectionFactory: () => conn,
+    mossUrl: 'ws://fake.invalid/realtime',
+    logger: quietLogger,
+    now: Date.now,
+    createToolRegistry: () => dsh.tools,
+    executorOptions: FAST_EXECUTOR,
+    playbackCompletedGraceMs: 60_000,
+    disposeDrainMs: 800,
+    // Keep the real default 10s/30s/120s/15s out of the test loop only.
+    dispatchWatchdog: { graceMs: 60, cooldownMs: 150, recentTaskWindowMs: 2_000, delegationLookbackMs: 400 },
+  });
+  try {
+    await manager.ensureReady();
+    await manager.updateSettings({
+      allowedSessionIds: ['s1'],
+      profile: { ...DEFAULT_PROFILE, wakePolicy: 'none' },
+      timelineReceipts: false,
+    });
+    await manager.startCall();
+    await fn({ manager, dsh, store, conn, dir });
+  } finally {
+    try { await manager.stopCall(); } catch { /* ignore */ }
+    try { await manager.dispose(); } catch { /* ignore */ }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Deliver one finalized assistant caption through the normal inbound frame path. */
+function finalAssistant(conn, text, runId) {
+  conn.emit('frame', { action: 'output.transcript.done', data: { text, run_id: runId } });
+}
+
+/** Deliver one inbound delegation-created frame through the normal frame path. */
+function delegationCreated(conn, id) {
+  conn.emit('frame', {
+    action: 'session.delegation.created',
+    data: {
+      event_id: `evt_${id}`,
+      delegation: { id, target: 'client', type: 'delegation' },
+      purpose: 'task',
+      objective: 'mock objective',
+      offset_ms: 100,
+      owner_turn_id: '1',
+    },
+  });
+}
+
+function reminderCount(conn) {
+  return conn.commentary.filter(REMINDER_FILTER).length;
+}
+
+test('integration: promise with no delegation -> the existing unbound commentary path receives the factual reminder (Outbox untouched); a prior read-only query tool call does not suppress it', async () => {
+  await withManager(async ({ manager, conn }) => {
+    assert.equal(manager.getCallState(), 'attached');
+    // A read-only foreground tool call BEFORE the promise: the exact
+    // "checked tasks, then said I would dispatch, then did not" path.
+    conn.emit('function-call', { callId: 'call_query_1', name: 'concertante_voice_tasks', arguments: '{}', responseId: 'run_query_1' });
+    await waitUntil(() => conn.submitted.length >= 1, { timeoutMs: 3000, intervalMs: 5 });
+
+    const before = conn.commentary.filter(REMINDER_FILTER).length;
+    finalAssistant(conn, INCIDENT_TEXT, 'run_watchdog_positive_1');
+    await waitUntil(() => reminderCount(conn) === before + 1, { timeoutMs: 3000, intervalMs: 5 });
+    await delay(200);
+    assert.equal(reminderCount(conn), before + 1, 'exactly one reminder for the promise');
+    const sent = conn.commentary.filter(REMINDER_FILTER);
+    assert.equal(sent[sent.length - 1], REMINDER);
+    // It went through sendStandaloneCommentary (unbound commentary), never the
+    // delegation Outbox: no append frame carries the reminder.
+    assert.equal(conn.appends.some((frame) => JSON.stringify(frame).includes(REMINDER)), false, 'reminder is not an Outbox/append frame');
+    assert.equal(conn.appends.some((frame) => JSON.stringify(frame).includes('后台任务被创建')), false);
+    // No new diagnostics fields were added.
+    const state = await manager.getState();
+    assert.equal(state.diagnostics.moss.dispatchPromiseWatchdog, undefined);
+  });
+});
+
+test('integration: a delegation created after the promise -> no reminder reaches the commentary path', async () => {
+  await withManager(async ({ manager, conn }) => {
+    assert.equal(manager.getCallState(), 'attached');
+    finalAssistant(conn, '好，我马上派给后端去查。', 'run_watchdog_negative_after');
+    await delay(20);
+    delegationCreated(conn, 'dlg_watchdog_after_1');
+    await delay(250);
+    assert.equal(reminderCount(conn), 0);
+    const state = await manager.getState();
+    assert.equal(state.diagnostics.moss.delegationEvents.length, 1);
+  });
+});
+
+test('integration: a delegation created shortly before the sentence -> treated as already dispatched, no reminder', async () => {
+  await withManager(async ({ manager, conn }) => {
+    assert.equal(manager.getCallState(), 'attached');
+    delegationCreated(conn, 'dlg_watchdog_before_1');
+    await delay(10);
+    finalAssistant(conn, '已经派好了，都安排好了。', 'run_watchdog_negative_before');
+    await delay(250);
+    assert.equal(reminderCount(conn), 0);
+  });
+});
+
+test('integration: a fallback (reason !== done) finalization containing a promise never arms; an authoritative done caption with the same promise does', async () => {
+  await withManager(async ({ manager, conn }) => {
+    assert.equal(manager.getCallState(), 'attached');
+    const before = reminderCount(conn);
+    // response.interrupted without output.transcript.done -> the manager
+    // finalizes the caption through finalizeAssistantFallback with
+    // reason='interrupted' (not 'done'). Even though the text is a clean
+    // promise, it must NOT arm the watchdog.
+    conn.emit('frame', {
+      action: 'response.interrupted',
+      data: { text: '好，那我马上派给后端去查。', run_id: 'run_watchdog_fallback_1', reason: 'user_interrupt' },
+    });
+    await delay(250);
+    assert.equal(reminderCount(conn), before, 'fallback finalization never arms the watchdog');
+    const afterFallback = await manager.getState();
+    assert.equal(afterFallback.diagnostics.transcriptFallbackFinalized, 1, 'the interrupted fallback really finalized a caption');
+    assert.ok(afterFallback.diagnostics.assistantTranscriptsFinalized >= 1);
+    // Control: the authoritative output.transcript.done path (reason='done')
+    // with a promise still arms and fires after the grace.
+    finalAssistant(conn, INCIDENT_TEXT, 'run_watchdog_fallback_control_1');
+    await waitUntil(() => reminderCount(conn) === before + 1, { timeoutMs: 3000, intervalMs: 5 });
+    await delay(150);
+    assert.equal(reminderCount(conn), before + 1, 'done caption armed exactly one reminder');
+  });
+});

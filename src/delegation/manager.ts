@@ -34,6 +34,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { MOSS_LIMITS } from '../types.js';
+import { clampAppendContent } from '../util.js';
 import type { TaskControlCancelOutcome } from '../sessions/ports.js';
 import type {
   DelegationId,
@@ -193,12 +194,64 @@ function isCancelDispatchSuccess(value: unknown): boolean {
   return Boolean(value);
 }
 
-/** Clamp to at most 2000 Unicode code points (Array.from based, never splits surrogate pairs). */
+/**
+ * Explicit omission marker for clamped non-final appends (progress frames and
+ * the "任务已创建" receipt). It is reserved INSIDE the 2000-code-point budget via
+ * `clampAppendContent`: the trailing `…` is the helper's own ellipsis and the
+ * remaining `（已截断）` tail is reserved before calling it. The final receipt
+ * does not use this marker; it carries a pointer hint instead (see
+ * `buildFinalTruncationHint`).
+ */
+export const APPEND_TRUNCATION_MARKER = '…（已截断）';
+/** Part of the marker not produced by `clampAppendContent` (its `…` is). */
+const APPEND_TRUNCATION_MARKER_TAIL = '（已截断）';
+/** The whole final-receipt pointer hint stays within this many code points. */
+export const FINAL_TRUNCATION_HINT_MAX_CHARS = 40;
+/** 24 fixed hint code points + 16 title code points = 40. */
+export const FINAL_TRUNCATION_TITLE_MAX_CHARS = 16;
+/** Hint used when neither a target title nor a session id is available. */
+export const FINAL_TRUNCATION_GENERIC_HINT = '……（回执较长已截断，完整结果在目标会话里）';
+
+/**
+ * Clamp to at most 2000 Unicode code points (Array.from based, never splits
+ * surrogate pairs). A truncated non-final append ends with the explicit
+ * `…（已截断）` marker, counted inside the same budget so the total never
+ * exceeds the protocol limit and a cut frame can never read as complete.
+ */
 function clampAppend(text: string): string {
   if (typeof text !== 'string' || text.length === 0) return '';
   const chars = Array.from(text);
   if (chars.length <= APPEND_MAX_CHARS) return text;
-  return chars.slice(0, APPEND_MAX_CHARS).join('');
+  const tailChars = Array.from(APPEND_TRUNCATION_MARKER_TAIL).length;
+  return clampAppendContent(text, APPEND_MAX_CHARS - tailChars) + APPEND_TRUNCATION_MARKER_TAIL;
+}
+
+/** Collapse whitespace/control chars and trim: only used to render a hint title. */
+function normalizeHintTitle(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim();
+}
+
+/**
+ * Pointer appended INSIDE the 2000-code-point budget when a final receipt is
+ * too long: `……（回执较长已截断，完整结果在目标会话《标题》里）`.
+ *
+ *  - the target session title is collapsed to one line and clamped to
+ *    `FINAL_TRUNCATION_TITLE_MAX_CHARS` code points, so the whole hint is
+ *    always <= `FINAL_TRUNCATION_HINT_MAX_CHARS` (40) code points;
+ *  - no title -> the first 8 code points of the target session id;
+ *  - neither -> the generic "目标会话" wording (no empty 《》).
+ */
+export function buildFinalTruncationHint(targetTitle?: string, targetSessionId?: string): string {
+  const rawTitle = normalizeHintTitle(targetTitle);
+  let title = rawTitle;
+  if (title.length === 0) {
+    const id = normalizeHintTitle(targetSessionId);
+    title = id.length > 0 ? Array.from(id).slice(0, 8).join('') : '';
+  }
+  if (title.length === 0) return FINAL_TRUNCATION_GENERIC_HINT;
+  const clampedTitle = clampAppendContent(title, FINAL_TRUNCATION_TITLE_MAX_CHARS);
+  return `……（回执较长已截断，完整结果在目标会话《${clampedTitle}》里）`;
 }
 
 /**
@@ -2344,6 +2397,14 @@ export class DelegationStateManager {
    * Persist + send the single final commentary frame for a delegation. The
    * frame is kept in the outbox for replay when the transport is down, and is
    * still persisted (but never sent) for delegations of an abandoned session.
+   *
+   * A final receipt that fits in 2000 Unicode code points is sent unchanged.
+   * When it is longer, the tail is replaced by a pointer hint
+   * (`buildFinalTruncationHint`) reserved INSIDE the same budget, so the whole
+   * frame never exceeds 2000 code points. The hint names the target DSH
+   * session where the complete result lives; `task.result` is never modified
+   * here. Anything `buildFinalContent` prepended (the soft attributionWarning)
+   * stays at the very front because only the tail is cut.
    */
   private _emitFinalFrame(
     delegationId: DelegationId,
@@ -2368,7 +2429,25 @@ export class DelegationStateManager {
       return;
     }
     if (typeof content !== 'string') return;
-    const clamped = clampAppend(this._scrub(content));
+    const scrubbed = this._scrub(content);
+    const originalChars = Array.from(scrubbed).length;
+    let clamped: string;
+    if (originalChars <= APPEND_MAX_CHARS) {
+      clamped = scrubbed;
+    } else {
+      // Long final receipt: keep as much body prefix as fits and append the
+      // pointer hint whose own code points are subtracted from the budget.
+      const task = this._taskForDelegation(delegationId);
+      const hint = buildFinalTruncationHint(task?.targetTitle, task?.targetSessionId);
+      const bodyBudget = Math.max(0, APPEND_MAX_CHARS - Array.from(hint).length);
+      clamped = Array.from(scrubbed).slice(0, bodyBudget).join('') + hint;
+      // Metadata only: task id and code-point counts; never the receipt body.
+      this._log('warn', 'final receipt truncated', {
+        taskId: task?.taskId ?? delegationId,
+        originalChars,
+        finalChars: Array.from(clamped).length,
+      });
+    }
     if (clamped.length === 0) {
       this._log('warn', `refusing to append empty final for delegation ${delegationId}`);
       return;
@@ -2391,6 +2470,12 @@ export class DelegationStateManager {
     this._enqueue(async () => {
       await this._persistAndSend(tracked);
     });
+  }
+
+  /** Task record of a delegation, used only to render the final-receipt pointer hint. */
+  private _taskForDelegation(delegationId: DelegationId): TaskRecord | undefined {
+    const taskId = this.taskIdByDelegation.get(delegationId);
+    return taskId !== undefined ? this.tasksById.get(taskId) : undefined;
   }
 
   // -------------------------------------------------------------------------
