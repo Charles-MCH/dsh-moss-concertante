@@ -382,6 +382,9 @@ test('concertante_voice_tasks returns local task records: target, status, times,
   assert.equal(parsed.activeCount, 0);
   assert.equal(parsed.activeOmittedCount, 0);
   assert.match(parsed.listNote, /顺序为进行中（active）在前，组内按更新时间从新到旧/);
+  assert.match(parsed.listNote, /要补充或取消请用状态为进行中（运行中、排队中或等待审批\/回答）的 taskId。/);
+  assert.equal(parsed.listNote.includes('列表按活动优先排序'), false, 'no duplicate ordering sentence');
+  assert.equal(parsed.listNote.includes('状态为运行中或排队中的 taskId'), false, 'waiting_user/waiting_credential tasks are usable too');
   const first = parsed.tasks.find((task) => task.taskId === 'task-0001');
   assert.ok(first, 'task-0001 must be present');
   assert.equal(first.taskId, 'task-0001');

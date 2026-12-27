@@ -8,9 +8,13 @@ import type {
   SessionSummary,
   SessionToolContext,
   Workspace,
+  WorkspaceRegistryPort,
 } from './ports.js';
+import { clampAppendContent, shortId } from '../util.js';
 
 export const UNNAMED_TITLE = '(未命名)';
+/** Last-resort workspace display name, only used when even the id is unusable. */
+export const UNNAMED_WORKSPACE = '(未命名工作区)';
 
 /** True when a thrown value is an abort/cancellation (or the signal has aborted). */
 export function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
@@ -42,7 +46,11 @@ export interface SessionInventory {
 export interface VisibleSession {
   readonly sessionId: string;
   readonly title: string;
-  /** Basename of the matched workspace path (or of row.cwd), never the full path. */
+  /**
+   * Non-empty short name: sanitized resolved workspace directory base →
+   * sanitized title → sanitized cwd base (unattributed sessions only) →
+   * sanitized id prefix (every candidate ≤80 code points).
+   */
   readonly workspace: string;
   readonly workspaceId?: string;
   readonly updatedAt: number;
@@ -58,8 +66,11 @@ export interface VisibleSessionResult {
 
 export interface DerivedWorkspace {
   readonly id: string;
-  readonly path: string;
+  /** Resolved workspace directory; absent when neither shape yields one. */
+  readonly path?: string;
+  /** Non-empty display name: sanitized directory base → sanitized title → sanitized id prefix (≤80 code points). */
   readonly base: string;
+  /** Original workspace title, kept verbatim (display names sanitize separately). */
   readonly title?: string;
 }
 
@@ -96,6 +107,113 @@ export function pathBaseName(value: string | undefined): string {
   return p;
 }
 
+/**
+ * Resolve the directory a workspace record points at, across both DSH shapes:
+ * - legacy 0.3.x / pre-tag local trees / test fixtures: the record itself
+ *   carries `path`.
+ * - DSH 0.4.0+ workspace storage v3 (since alpha.1, including rc.1): the
+ *   record carries `defaultEnvironmentId`; the directory is read synchronously
+ *   from `environments.mainDirectory(id)`.
+ *
+ * No official DSH 0.4.0-alpha.1+ record carries `path` (workspace storage v3);
+ * the shape exists only in 0.3.x, pre-tag local trees and test fixtures, so
+ * the `path` branch is unreachable on every supported runtime
+ * (`engines.dsh ^0.4.0-alpha.1`).
+ *
+ * Purely best-effort: a missing service, a missing method, or a throwing read
+ * (e.g. `EnvironmentUnknownError`) yields `undefined` and never propagates.
+ */
+export function resolveWorkspaceDirectory(
+  ws: Workspace | undefined,
+  registry?: Pick<WorkspaceRegistryPort, 'environments'> | undefined,
+): string | undefined {
+  if (!ws) return undefined;
+  if (typeof ws.path === 'string' && ws.path.trim().length > 0) return ws.path;
+  const environmentId = ws.defaultEnvironmentId;
+  if (typeof environmentId !== 'string' || environmentId.trim().length === 0) return undefined;
+  try {
+    const environments = registry?.environments;
+    if (!environments || typeof environments.mainDirectory !== 'function') return undefined;
+    const directory = environments.mainDirectory(environmentId);
+    return typeof directory === 'string' && directory.trim().length > 0 ? directory : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Display budget for a workspace display-name candidate (Unicode code points). */
+const WORKSPACE_NAME_MAX_CODE_POINTS = 80;
+
+/**
+ * Sanitize ONE workspace display-name candidate before it becomes a display
+ * name: fold all whitespace (newlines / tabs included) to single spaces, drop
+ * control characters, replace `（` `）` `、` with spaces (they collide with
+ * listing and candidate-hint syntax), trim, then clamp to 80 code points with
+ * `…` inside the budget. Applied uniformly to every candidate (directory
+ * basename, title, cwd basename, id prefix): a directory name like
+ * `项目（甲）、乙` or one containing newlines must not break or forge the
+ * `${base}（workspaceId=${id}）` candidate syntax.
+ */
+function sanitizeWorkspaceDisplayName(value: string | undefined): string {
+  if (typeof value !== 'string') return '';
+  const cleaned = value
+    .replace(/\s+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/[（）、]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clampAppendContent(cleaned, WORKSPACE_NAME_MAX_CODE_POINTS);
+}
+
+/**
+ * Pick a non-empty workspace display name from ordered candidates:
+ * sanitized directory basename → sanitized title → sanitized cwd basename →
+ * sanitized id prefix (all ≤80 code points). A candidate that sanitizes to the
+ * empty string falls through to the next one, so the result is never empty.
+ */
+function pickWorkspaceName(parts: {
+  readonly directory?: string;
+  readonly title?: string;
+  readonly cwd?: string;
+  readonly id?: string;
+}): string {
+  const candidates = [
+    pathBaseName(parts.directory),
+    parts.title,
+    pathBaseName(parts.cwd),
+    typeof parts.id === 'string' ? shortId(parts.id.trim()) : '',
+  ];
+  for (const candidate of candidates) {
+    const name = sanitizeWorkspaceDisplayName(candidate);
+    if (name.length > 0) return name;
+  }
+  return UNNAMED_WORKSPACE;
+}
+
+/**
+ * Non-empty display name for a session's (or derived) workspace:
+ * sanitized resolved directory basename → sanitized `ws.title` → sanitized
+ * `cwd` basename (unattributed sessions only; callers omit `cwd` for
+ * attributed sessions and derived workspaces so one workspace never shows
+ * different names) → sanitized id prefix (every candidate ≤80 code points).
+ * Never empty: candidates that sanitize to '' fall through. `fallbackId` is
+ * used when `ws` is absent, or when its own id is empty/whitespace.
+ */
+export function workspaceDisplayName(
+  ws: Workspace | undefined,
+  registry?: Pick<WorkspaceRegistryPort, 'environments'> | undefined,
+  cwd?: string,
+  fallbackId?: string,
+): string {
+  const wsId = typeof ws?.id === 'string' && ws.id.trim().length > 0 ? ws.id : fallbackId;
+  return pickWorkspaceName({
+    directory: resolveWorkspaceDirectory(ws, registry),
+    title: ws?.title,
+    cwd,
+    id: wsId,
+  });
+}
+
 export async function loadSessionInventory(ctx: SessionToolContext): Promise<SessionInventory> {
   throwIfAborted(ctx.signal);
   const allowedRaw = await ctx.settings.getAllowedSessionIds();
@@ -125,7 +243,15 @@ export async function loadSessionInventory(ctx: SessionToolContext): Promise<Ses
   return { allowedIds, archived, workspaces, rows, order };
 }
 
-/** Workspace that a session belongs to: by membership first, then by cwd equality. */
+/**
+ * Workspace that a session belongs to. Membership in `sessionIds` is the sole
+ * authority. The cwd equality fallback exists only for the legacy record shape
+ * that carries a non-empty `path` (0.3.x, pre-tag local trees and test
+ * fixtures). Supported DSH 0.4.0+ (workspace storage v3, since alpha.1,
+ * including rc.1) records carry no directory and may share one, so on every
+ * supported runtime this fallback never executes and cwd never decides
+ * ownership.
+ */
 export function workspaceOfSession(
   workspaces: readonly Workspace[],
   sessionId: string,
@@ -134,7 +260,10 @@ export function workspaceOfSession(
   const byMembership = workspaces.find((ws) => Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sessionId));
   if (byMembership) return byMembership;
   if (typeof cwd === 'string' && cwd.length > 0) {
-    return workspaces.find((ws) => typeof ws.path === 'string' && normalizePathForCompare(ws.path) === normalizePathForCompare(cwd));
+    return workspaces.find((ws) =>
+      typeof ws.path === 'string'
+      && ws.path.trim().length > 0
+      && normalizePathForCompare(ws.path) === normalizePathForCompare(cwd));
   }
   return undefined;
 }
@@ -199,7 +328,9 @@ export async function computeVisibleSessions(
     if (row.blank === true && options.includeBlank !== true) continue;
     const title = titleFromRow.get(sessionId) ?? UNNAMED_TITLE;
     const ws = workspaceOfSession(inventory.workspaces, sessionId, row.cwd);
-    const workspace = pathBaseName(ws?.path ?? row.cwd);
+    // A session that resolved to a workspace shares that workspace's name:
+    // only unattributed sessions may fall back to their own cwd.
+    const workspace = workspaceDisplayName(ws, ctx.workspaces, ws === undefined ? row.cwd : undefined, sessionId);
     sessions.push({
       sessionId,
       title,
@@ -256,6 +387,7 @@ export function checkTargetEligible(
 export function deriveWorkspaces(
   visible: readonly VisibleSession[],
   workspaces: readonly Workspace[],
+  registry?: Pick<WorkspaceRegistryPort, 'environments'> | undefined,
 ): DerivedWorkspace[] {
   const out: DerivedWorkspace[] = [];
   const seen = new Set<string>();
@@ -263,7 +395,13 @@ export function deriveWorkspaces(
     const ws = workspaceOfSession(workspaces, session.sessionId, session.row.cwd);
     if (!ws || seen.has(ws.id)) continue;
     seen.add(ws.id);
-    out.push({ id: ws.id, path: ws.path, base: pathBaseName(ws.path), ...(ws.title !== undefined ? { title: ws.title } : {}) });
+    const directory = resolveWorkspaceDirectory(ws, registry);
+    out.push({
+      id: ws.id,
+      path: directory,
+      base: pickWorkspaceName({ directory, title: ws.title, id: ws.id }),
+      ...(ws.title !== undefined ? { title: ws.title } : {}),
+    });
   }
   return out;
 }

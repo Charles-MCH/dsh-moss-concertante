@@ -1,4 +1,5 @@
-// Unit tests for src/store.ts — run against the compiled dist/store.js.
+// Unit tests for src/store.ts — imported directly from the TypeScript source
+// (Node type stripping via the shared resolve hook), so no build is needed.
 // Every test uses its own temporary data directory under os.tmpdir() and
 // removes it afterwards.
 import test from 'node:test';
@@ -8,12 +9,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { registerTsSourceImports } from './helpers/mock-dsh.mjs';
 
-import {
+registerTsSourceImports();
+const {
   JsonStore,
   createDefaultStore,
   defaultDataDir,
   validateSettings,
+  normalizeSessionCreatePermission,
+  SESSION_CREATE_PERMISSION_MODES,
   MAX_TASKS,
   MAX_OUTBOX_FRAMES,
   OUTBOX_TTL_MS,
@@ -21,9 +26,9 @@ import {
   MAX_SUMMARIES,
   DEFAULT_STORE_LIMITS,
   PROFILE_LIMITS,
-} from '../dist/store.js';
-import { DEFAULT_SETTINGS } from '../dist/types.js';
-import { sha256Hex } from '../dist/util.js';
+} = await import('../src/store.ts');
+const { DEFAULT_SETTINGS } = await import('../src/types.ts');
+const { sha256Hex } = await import('../src/util.ts');
 
 const T = 1_700_000_000_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -523,6 +528,64 @@ test('P15 legacy settings migration: stored volume 0..1 is dropped (treated as n
   const fallback = await new JsonStore({ dataDir: dir, now: () => fixedNow }).loadSettings();
   assert.deepEqual(fallback, DEFAULT_SETTINGS);
   assert.equal(await readText(dir, `settings.json.corrupt-${fixedNow}`), corruptText);
+});
+
+test('settings.sessionCreatePermission: default auto, missing field defaults to auto, illegal values normalize to auto, all three modes round-trip', async (t) => {
+  const dir = await makeTmp(t);
+  const store = makeStore(t, dir, { now: () => T });
+
+  assert.equal(DEFAULT_SETTINGS.sessionCreatePermission, 'auto');
+  assert.deepEqual([...SESSION_CREATE_PERMISSION_MODES], ['auto', 'workspace-write', 'default']);
+  assert.equal(normalizeSessionCreatePermission('auto'), 'auto');
+  assert.equal(normalizeSessionCreatePermission('workspace-write'), 'workspace-write');
+  assert.equal(normalizeSessionCreatePermission('default'), 'default');
+  for (const bad of [undefined, null, 42, true, {}, [], '', 'bogus', 'AUTO', ' workspace-write ']) {
+    assert.equal(normalizeSessionCreatePermission(bad), 'auto', `illegal value ${JSON.stringify(bad)}`);
+  }
+
+  // Older settings files without the field take the default 'auto'.
+  await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({ allowedSessionIds: ['s1'] }));
+  const merged = await store.loadSettings();
+  assert.equal(merged.sessionCreatePermission, 'auto');
+  assert.deepEqual(await dirNames(dir), ['settings.json'], 'valid partial file is not quarantined');
+
+  // An illegal stored value normalizes to 'auto' instead of corrupting the file.
+  const illegalStored = { ...structuredClone(DEFAULT_SETTINGS), sessionCreatePermission: 'bogus' };
+  await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify(illegalStored));
+  const normalized = await store.loadSettings();
+  assert.equal(normalized.sessionCreatePermission, 'auto');
+  assert.equal(await fileExists(path.join(dir, 'settings.json')), true);
+  assert.deepEqual(await dirNames(dir), ['settings.json'], 'illegal value is normalized, not quarantined');
+
+  // validateSettings normalizes in place (never throws for this field).
+  for (const bad of ['bogus', '', 'AUTO', null, 42, true, {}, []]) {
+    const candidate = structuredClone(DEFAULT_SETTINGS);
+    candidate.sessionCreatePermission = bad;
+    assert.doesNotThrow(() => validateSettings(candidate));
+    assert.equal(candidate.sessionCreatePermission, 'auto');
+  }
+
+  // saveSettings normalizes an illegal value and persists 'auto'.
+  const savedIllegal = await store.saveSettings({ ...structuredClone(DEFAULT_SETTINGS), sessionCreatePermission: 'whatever' });
+  assert.equal(savedIllegal.sessionCreatePermission, 'auto');
+  assert.equal((await store.loadSettings()).sessionCreatePermission, 'auto');
+  assert.equal((await readRaw(dir, 'settings.json')).sessionCreatePermission, 'auto');
+
+  // All three documented modes round-trip through disk and a fresh store.
+  for (const mode of ['auto', 'workspace-write', 'default']) {
+    const custom = structuredClone(DEFAULT_SETTINGS);
+    custom.sessionCreatePermission = mode;
+    const saved = await store.saveSettings(custom);
+    assert.equal(saved.sessionCreatePermission, mode);
+    assert.equal((await store.loadSettings()).sessionCreatePermission, mode);
+    assert.equal((await readRaw(dir, 'settings.json')).sessionCreatePermission, mode);
+    const other = new JsonStore({ dataDir: dir });
+    try {
+      assert.equal((await other.loadSettings()).sessionCreatePermission, mode);
+    } finally {
+      await other.dispose();
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -76,6 +76,26 @@ export interface VoicePreviewResult {
   cached?: boolean;
 }
 
+/**
+ * Result of `mossLlm.preflight`: pure metadata from the read-only text-model
+ * connectivity check (GET /models + one minimal JSON chat). The Host never
+ * returns the API key, the probe prompts or the model output.
+ */
+export interface MossLlmPreflightResult {
+  ok: boolean;
+  baseUrl: string;
+  model: string;
+  modelVisible: boolean;
+  chatOk: boolean;
+  latencyMs: { models: number; chat: number };
+  usage: { promptTokens: number; completionTokens: number; totalTokens: number } | null;
+  finishReason: string | null;
+  errorCode: string | null;
+}
+
+/** Value of `mossLlm.status`: the last preflight, or `not-run` before the first one. */
+export type MossLlmStatus = MossLlmPreflightResult | { ok: false; errorCode: string };
+
 export interface VoiceApi {
   state(signal?: AbortSignal): Promise<ApiResult<VoiceState>>;
   startCall(sessionId?: string, signal?: AbortSignal): Promise<ApiResult<CallSnapshot>>;
@@ -120,6 +140,13 @@ export interface VoiceApi {
    * live call; `text` defaults to a short Chinese sentence on the Host.
    */
   previewVoice(voiceId: string, text?: string, signal?: AbortSignal): Promise<ApiResult<VoicePreviewResult>>;
+  /**
+   * Owner-only read-only text-model connectivity check (GET /models + one
+   * minimal JSON chat). Returns pure metadata only; independent of the call.
+   */
+  mossLlmPreflight(signal?: AbortSignal): Promise<ApiResult<MossLlmPreflightResult>>;
+  /** Last completed preflight result kept in Host memory (`not-run` before the first). */
+  mossLlmStatus(signal?: AbortSignal): Promise<ApiResult<MossLlmStatus>>;
   /** Owner-only, short-lived single-use ticket for the loopback audio WS. */
   audioTicket(signal?: AbortSignal): Promise<ApiResult<AudioTicketGrant>>;
   /** Tailscale address candidates + gateway runtime facts + pending auto token. */
@@ -190,6 +217,8 @@ export function createApi(rpc: RpcCaller, options: CreateApiOptions = {}): Voice
     verifyVoice: (voiceId, signal) => call<VoiceVerifyResult>('voices.verify', { voiceId }, signal),
     previewVoice: (voiceId, text, signal) =>
       call<VoicePreviewResult>('voices.preview', text === undefined ? { voiceId } : { voiceId, text }, signal),
+    mossLlmPreflight: (signal) => call<MossLlmPreflightResult>('mossLlm.preflight', undefined, signal),
+    mossLlmStatus: (signal) => call<MossLlmStatus>('mossLlm.status', undefined, signal),
     audioTicket: (signal) => call<AudioTicketGrant>('audio.ticket', undefined, signal),
     gatewayCandidates: (signal) => call<GatewayCandidates>('gateway.candidates', undefined, signal),
     // Low-5: a catalog request that hangs must not leave the card in

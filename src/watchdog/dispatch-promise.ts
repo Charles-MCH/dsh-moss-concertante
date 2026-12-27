@@ -20,6 +20,25 @@
  *    ran". A read-only query (e.g. concertante_voice_tasks) before the
  *    sentence does not suppress anything; calls after it only extend the
  *    deadline. An in-flight call only delays the check.
+ *  - Exception (broad commitment phrases such as 一起办 / 我来办 / 马上办):
+ *    only when the same sentence also carries backend intent (后端/后台/
+ *    任务/会话/派/交给/它/他) does it count as a dispatch promise. A broad
+ *    commitment is NOT armed when a foreground tool call already ran earlier
+ *    in the same turn (reason `tool-activity-in-turn`); any foreground tool
+ *    call arriving after arming resolves it as `tool-activity` (no reminder),
+ *    regardless of the call's timestamp. Explicit dispatch phrases
+ *    (派/交给后端…) keep the original behaviour (tool calls only extend the
+ *    deadline).
+ *  - Multi-action promises: only an explicit task unit counts — a numeral
+ *    (两/二/三/四/五/六/七/八/九/十 or 2-10, not preceded by a digit), an
+ *    optional quantifier (个/件/项/份/条) and a task unit
+ *    (任务|件事|事情|工作|活儿|活), e.g. 两条任务 / 两件事 / 两个任务 /
+ *    三份工作; capped at 5. Loose item counts (这两个问题, 三步) and
+ *    coordinated lists (结果和日志一起) do not count: N stays 1. An action is
+ *    a delegation created (noteDelegationCreated) or a successful
+ *    task-control tool call (noteTaskControlAction: cancel/update), counted
+ *    in [promiseAt - 15 s, deadline]. Reaching N resolves; otherwise one
+ *    reminder fires, with the count-aware text when 0 < count < N.
  *  - A delegation created AFTER the sentence resolves it. A delegation
  *    created at most 15 s BEFORE the sentence (same-turn "create, then
  *    speak") resolves it as `delegation-just-before`. The 15 s look-back is
@@ -29,9 +48,12 @@
  *    created within 120 s before the sentence, a task created within 120 s,
  *    or a task that is still non-terminal. PROMISE mode ignores that long
  *    window.
- *  - Past-time markers (刚才/之前/上次/昨天/前天/那时) or a completed aspect
- *    right after a promise-shaped phrase make the sentence a CLAIM, never a
- *    future promise. "派出去没(有)" style questions are rejected outright.
+ *  - A past-time marker (刚才/之前/上次/昨天/前天/那时) makes the sentence a
+ *    CLAIM only when it sits within 8 code points BEFORE the matched explicit
+ *    dispatch phrase with no punctuation/newline in between (so "刚才派出去
+ *    的那个" is a claim but "刚才那条补不上，我重新派一条" is a promise). A
+ *    completed aspect right after a promise-shaped phrase still makes it a
+ *    CLAIM. "派出去没(有)" style questions are rejected outright.
  *  - The manager arms only on the authoritative `done` final transcript;
  *    interrupted/fallback captions never arm.
  *  - No per-call reminder cap. Every new promise sentence can arm again; two
@@ -72,6 +94,21 @@ export const DISPATCH_PROMISE_REMINDER_ALTERNATIVES: readonly string[] = [
   '还没有检测到任何后台任务被创建。',
   '目前还没有检测到新的后台任务。',
 ];
+
+/**
+ * Reminder for a multi-action promise (N > 1) when some but not all backend
+ * actions were detected by the deadline (0 < detectedActions < requiredActions).
+ * Only the numbers are interpolated; no transcript text is included.
+ *
+ * Alternatives kept for easy swapping:
+ *   1. 「你承诺了 N 件事，目前只检测到 count 个后台动作；还差 N-count 个，请通过 client delegation 行为把剩下的也拉起。」
+ *   2. 「你承诺了 N 件事，目前只检测到 count 个。请把剩下的也通过 client delegation 行为拉起后台任务。」
+ */
+export const DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT = (requiredActions: number, detectedActions: number): string =>
+  `你承诺了 ${requiredActions} 件事，目前只检测到 ${detectedActions} 个后台动作；请把剩下的也通过 client delegation 行为拉起。`;
+
+/** Upper bound on promised actions recognized from an item count (default 1). */
+export const DISPATCH_PROMISE_MAX_ACTIONS = 5;
 
 /** Default observation window for "was a task created just before the claim?". */
 export const DISPATCH_RECENT_TASK_WINDOW_MS = 120_000;
@@ -125,13 +162,61 @@ const PROMISE_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Past-time markers: a sentence containing one of these is about something
- * that already happened, so a promise-shaped phrase in it is a CLAIM (past
- * tense), never a future promise. It then goes through the claim-mode long
- * window (120 s delegation/task, or a non-terminal task); with no real task
- * evidence at all it still reminds.
+ * Broad "commit to handle it" phrases. These alone may describe a direct
+ * foreground tool ("我帮您查一下"), so a hit only counts when the SAME
+ * sentence also carries backend intent (BACKEND_INTENT_PATTERN).
  */
-const PAST_TIME_MARKER_PATTERN = /刚才|之前|上次|昨天|前天|那时/;
+const BROAD_COMMITMENT_PATTERNS: readonly RegExp[] = [
+  /一起办/,
+  /一起派/,
+  /一起交给后端/,
+  /都派/,
+  /都交给后端/,
+  /我来办/,
+  /我这就办/,
+  /马上办/,
+  /这就去办/,
+  /我去办/,
+  /我来处理/,
+  /我这就处理/,
+];
+
+/** Backend-intent tokens required for a broad commitment phrase to count. */
+const BACKEND_INTENT_PATTERN = /后端|后台|任务|会话|派|交给|它|他/;
+
+/**
+ * Past-time markers. A marker only downgrades a promise to a CLAIM when it
+ * sits within 8 code points BEFORE the matched explicit dispatch phrase and
+ * nothing but non-punctuation text lies in between. A marker far away or
+ * separated by punctuation (e.g. "刚才那条补不上，我重新派一条") is about
+ * something else and leaves the future promise intact.
+ */
+const PAST_TIME_MARKER_GLOBAL_PATTERN = /刚才|之前|上次|昨天|前天|那时/g;
+const PAST_TIME_ADJACENCY_MAX_CODE_POINTS = 8;
+/** Any Unicode punctuation / symbol or line break breaks marker adjacency. */
+const ADJACENCY_BREAK_PATTERN = /[\p{P}\p{S}\n\r]/u;
+
+/**
+ * Multi-action item count: ONLY an explicit task unit counts. A numeral
+ * (两/二/三/四/五/六/七/八/九/十 or 2-10, not preceded by a digit) followed
+ * directly by an optional quantifier (个/件/项/份/条) and a task unit
+ * (任务|件事|事情|工作|活儿|活): 两条任务 / 两件事 / 两个任务 / 三份工作.
+ * Loose items (这两个问题 / 三步) or coordinated lists (结果和日志一起) are
+ * NOT counts; N stays 1.
+ */
+const ACTION_COUNT_NUMERAL_PATTERN = /(?<!\d)(10|[2-9]|[两二三四五六七八九十])(?:个|件|项|份|条)?(?:任务|件事|事情|工作|活儿|活)/;
+const CHINESE_NUMERAL_VALUES: Readonly<Record<string, number>> = {
+  两: 2,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
+};
 
 /**
  * Completed promise phrases: the promise-shaped phrase is immediately
@@ -147,8 +232,9 @@ const PROMISE_COMPLETED_PATTERNS: readonly RegExp[] = [
   /让后端去.{0,4}?(?:了|过)/,
 ];
 
-/** Mask (remove) claim spans before looking for a future promise. */
+/** Mask claim spans (same length, NUL-filled) before looking for a future promise. */
 const CLAIM_MASK_PATTERN = /已(?:经)?派|派好了|派出去了|已(?:经)?安排|已(?:经)?交给(?:后端|后台)|交上去了/g;
+const CLAIM_MASK_CHAR = '\u0000';
 
 /**
  * Negation / question markers. This is a superset of the agreed list
@@ -202,15 +288,70 @@ const SENTENCE_CHUNK_PATTERN = /[^。！？；\n]+[。！？；\n]*/g;
 interface ScannedSentence {
   kind: DispatchPromiseKind;
   sentence: string;
+  /** True when the hit came from a broad commitment word (explicit phrase absent). */
+  broad: boolean;
+  /** Backend actions required by this sentence (1..DISPATCH_PROMISE_MAX_ACTIONS). */
+  requiredActions: number;
 }
 
-function firstMatchIndex(sentence: string, patterns: readonly RegExp[]): number {
-  let best = -1;
+interface PatternHit {
+  index: number;
+  text: string;
+}
+
+function firstPatternHit(text: string, patterns: readonly RegExp[]): PatternHit | null {
+  let best: PatternHit | null = null;
   for (const pattern of patterns) {
-    const match = pattern.exec(sentence);
-    if (match !== null && (best < 0 || match.index < best)) best = match.index;
+    const match = pattern.exec(text);
+    if (match !== null && (best === null || match.index < best.index)) {
+      best = { index: match.index, text: match[0] };
+    }
   }
   return best;
+}
+
+function firstMatchIndex(text: string, patterns: readonly RegExp[]): number {
+  const hit = firstPatternHit(text, patterns);
+  return hit === null ? -1 : hit.index;
+}
+
+/** Replace claim spans with NULs of the same length so indices stay aligned. */
+function maskClaimSpans(sentence: string): string {
+  return sentence.replace(CLAIM_MASK_PATTERN, (span) => CLAIM_MASK_CHAR.repeat(span.length));
+}
+
+/**
+ * True when a past-time marker ends within 8 code points before `phraseStart`
+ * with no punctuation/symbol/newline in between.
+ */
+function hasAdjacentPastMarker(sentence: string, phraseStart: number): boolean {
+  PAST_TIME_MARKER_GLOBAL_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PAST_TIME_MARKER_GLOBAL_PATTERN.exec(sentence)) !== null) {
+    const markerEnd = match.index + match[0].length;
+    if (markerEnd > phraseStart) continue;
+    const between = sentence.slice(markerEnd, phraseStart);
+    if (Array.from(between).length > PAST_TIME_ADJACENCY_MAX_CODE_POINTS) continue;
+    if (ADJACENCY_BREAK_PATTERN.test(between)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Recognized promised-action count for one sentence (always 1..MAX_ACTIONS).
+ * Returns 1 when no explicit task-unit count is recognized.
+ */
+function detectActionCount(sentence: string): number {
+  const numeral = ACTION_COUNT_NUMERAL_PATTERN.exec(sentence);
+  if (numeral !== null) {
+    const token = numeral[1] ?? '';
+    const value = /^\d+$/.test(token) ? Number(token) : (CHINESE_NUMERAL_VALUES[token] ?? 0);
+    if (Number.isFinite(value) && value >= 2) {
+      return Math.min(value, DISPATCH_PROMISE_MAX_ACTIONS);
+    }
+  }
+  return 1;
 }
 
 /**
@@ -228,17 +369,35 @@ function scanDispatchPromise(text: string): ScannedSentence | undefined {
     if (sentence.length === 0) continue;
     if (NEGATION_OR_QUESTION_PATTERN.test(sentence)) continue;
     const claimIndex = firstMatchIndex(sentence, CLAIM_PATTERNS);
-    // Remove claim spans so "派出去了" is a claim, not the promise "派出去".
-    const promiseText = sentence.replace(CLAIM_MASK_PATTERN, '');
-    const promiseIndex = firstMatchIndex(promiseText, PROMISE_PATTERNS);
-    if (promiseIndex >= 0) {
-      // Past tense / completed aspect is NOT a promise: route it to claim mode
-      // (so the 120 s / non-terminal task evidence can suppress it).
-      const pastTime = PAST_TIME_MARKER_PATTERN.test(sentence);
+    // Mask claim spans (same length) so "派出去了" is a claim, not the promise
+    // "派出去", while regex match indices still map onto the original sentence.
+    const promiseText = maskClaimSpans(sentence);
+    const promiseHit = firstPatternHit(promiseText, PROMISE_PATTERNS);
+    if (promiseHit !== null) {
+      // Past-time marker (only when adjacent to the matched dispatch phrase) or
+      // completed aspect is NOT a promise: route it to claim mode (so the
+      // 120 s / non-terminal task evidence can suppress it).
+      const pastAdjacent = hasAdjacentPastMarker(sentence, promiseHit.index);
       const completed = PROMISE_COMPLETED_PATTERNS.some((pattern) => pattern.test(promiseText));
-      return { kind: pastTime || completed ? 'claim' : 'promise', sentence };
+      return {
+        kind: pastAdjacent || completed ? 'claim' : 'promise',
+        sentence,
+        broad: false,
+        requiredActions: detectActionCount(sentence),
+      };
     }
-    if (claimIndex >= 0) return { kind: 'claim', sentence };
+    const broadHit = firstPatternHit(promiseText, BROAD_COMMITMENT_PATTERNS);
+    if (broadHit !== null && BACKEND_INTENT_PATTERN.test(sentence)) {
+      return {
+        kind: 'promise',
+        sentence,
+        broad: true,
+        requiredActions: detectActionCount(sentence),
+      };
+    }
+    if (claimIndex >= 0) {
+      return { kind: 'claim', sentence, broad: false, requiredActions: detectActionCount(sentence) };
+    }
   }
   return undefined;
 }
@@ -252,9 +411,27 @@ export function detectDispatchPromise(text: string): DispatchPromiseMatch | unde
   return hit === undefined ? undefined : { kind: hit.kind };
 }
 
+/**
+ * Number of backend actions promised by the first matching sentence (1..5).
+ * Returns 1 when no sentence matches or no multi-action cue is recognized.
+ */
+export function detectDispatchPromiseCount(text: string): number {
+  const hit = scanDispatchPromise(text);
+  return hit === undefined ? 1 : hit.requiredActions;
+}
+
 /** Stable key for "the same sentence" (ignores whitespace and trailing punctuation). */
 function sentenceKey(sentence: string): string {
   return sentence.replace(/\s+/g, '').replace(/[。！？；!?]+$/g, '');
+}
+
+/**
+ * Key for the "already seen" set: the sentence text PLUS its classification
+ * (kind / broad / requiredActions), so a broad commitment and an explicit
+ * dispatch sentence that normalize to the same text can never collide.
+ */
+function seenSentenceKey(hit: ScannedSentence): string {
+  return `${hit.kind}\u0000${hit.broad ? 'broad' : 'explicit'}\u0000${hit.requiredActions}\u0000${sentenceKey(hit.sentence)}`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -269,7 +446,9 @@ export type DispatchResolveReason =
   | 'existing-task'
   | 'superseded'
   | 'reset'
-  | 'disposed';
+  | 'disposed'
+  | 'tool-activity'
+  | 'task-control-action';
 
 /** Metadata passed to `deliver` and to the logger (never the transcript text). */
 export interface DispatchReminderInfo {
@@ -282,6 +461,10 @@ export interface DispatchReminderInfo {
   reminderIndex: number;
   graceMs: number;
   cooldownMs: number;
+  /** Number of backend actions the promise sentence required (1..5). */
+  requiredActions: number;
+  /** Backend actions (delegation / task-control) detected before the reminder. */
+  detectedActions: number;
 }
 
 export interface DispatchWatchdogLogger {
@@ -324,7 +507,13 @@ export interface DispatchWatchdogOptions {
 export interface DispatchArmDecision {
   kind: DispatchPromiseKind;
   armed: boolean;
-  reason: 'armed' | 'duplicate-sentence' | 'delegation-just-before' | 'existing-task';
+  reason:
+    | 'armed'
+    | 'duplicate-sentence'
+    | 'delegation-just-before'
+    | 'existing-task'
+    | 'actions-already-done'
+    | 'tool-activity-in-turn';
 }
 
 interface ArmedPromise {
@@ -334,6 +523,10 @@ interface ArmedPromise {
   deadlineAt: number;
   /** Snapshot of "the turn already contained a foreground function call". */
   hadToolCallInTurn: boolean;
+  /** True when the sentence matched only a broad commitment word. */
+  broad: boolean;
+  /** Backend actions required before the promise resolves (1..5). */
+  requiredActions: number;
   status: 'armed' | 'reminded' | 'resolved';
   remindedAt?: number;
   resolvedAt?: number;
@@ -346,6 +539,7 @@ interface ArmedPromise {
 
 const MAX_SEEN_SENTENCES = 512;
 const MAX_TASK_RECORDS = 2048;
+const MAX_ACTION_RECORDS = 2048;
 const LOG_PREFIX = 'dsh-moss-concertante: dispatch-promise watchdog';
 
 function finiteOr(value: unknown, fallback: number): number {
@@ -398,6 +592,12 @@ export class DispatchPromiseWatchdog {
   private readonly tasks = new Map<number, boolean>();
   /** Latest inbound delegation-created time in this call generation. */
   private lastDelegationCreatedAt: number | null = null;
+  /**
+   * Backend-action timestamps in this call generation: inbound delegation
+   * creations and task-control tool calls (cancel/update). Used to count
+   * actions toward a multi-action promise in [promiseAt - 15 s, deadline].
+   */
+  private readonly actionRecords: Array<{ at: number; source: 'delegation' | 'task-control' }> = [];
   private lastReminderAt: number | null = null;
   private reminderCount = 0;
 
@@ -437,7 +637,7 @@ export class DispatchPromiseWatchdog {
     if (!this.attached || this.paused) return undefined;
     const hit = scanDispatchPromise(text);
     if (hit === undefined) return undefined;
-    const key = sentenceKey(hit.sentence);
+    const key = seenSentenceKey(hit);
     if (this.seenSentences.has(key)) {
       this.log('debug', 'duplicate promise sentence ignored', {
         at: when,
@@ -449,11 +649,39 @@ export class DispatchPromiseWatchdog {
     }
     this.rememberSentence(key);
     const previousPending = this.armed !== null && this.armed.status === 'armed' ? this.armed : null;
-    // Foreground tool calls (before or after the promise sentence) NEVER
+    // Foreground tool calls before or after an EXPLICIT dispatch promise NEVER
     // suppress a reminder: a read-only query such as voice_tasks followed by
     // "I'll hand it to the backend" and then no delegation is exactly the
-    // failure path this watchdog exists for. The per-turn snapshot is only
-    // recorded for metadata; calls after the promise extend the deadline.
+    // failure path this watchdog exists for. Calls after an explicit promise
+    // extend the deadline. (Broad commitments are handled separately below.)
+    //
+    // Broad commitment phrases (我来办 / 马上办 / 一起办 …): a foreground tool
+    // call that already ran earlier in this same turn means the model is
+    // handling it directly (a function_call frame may arrive before the
+    // finalized transcript), so do not arm. Any pending promise is treated as
+    // resolved by that tool activity (existing `tool-activity` reason).
+    if (hit.broad && hadToolCallInTurn) {
+      if (previousPending !== null) {
+        this.resolveArmed(
+          previousPending,
+          'tool-activity',
+          when,
+          'pending promise resolved: broad commitment with a foreground tool call earlier in the turn',
+        );
+      }
+      this.log('info', 'broad commitment ignored: foreground tool call already ran in this turn', {
+        at: when,
+        kind: hit.kind,
+        promiseAt: when,
+        broad: true,
+        requiredActions: hit.requiredActions,
+        armed: false,
+        resolved: true,
+        resolvedReason: 'tool-activity',
+        hadToolCallInTurn,
+      });
+      return { kind: hit.kind, armed: false, reason: 'tool-activity-in-turn' };
+    }
     //
     // False-positive control 1: a delegation was created at most 15 s BEFORE
     // the sentence was finalized (the model created the task, then spoke).
@@ -492,6 +720,26 @@ export class DispatchPromiseWatchdog {
       });
       return { kind: hit.kind, armed: false, reason: 'existing-task' };
     }
+    // False-positive control 3: backend actions (delegation creations and
+    // task-control calls) already reached the sentence's required count in the
+    // [promiseAt - 15 s, promiseAt] window. The promise is already fulfilled.
+    const preArmActions = this.countActionsInWindow(when - this.delegationLookbackMs, when);
+    if (preArmActions >= hit.requiredActions) {
+      if (previousPending !== null) {
+        this.resolveArmed(previousPending, 'superseded', when, 'pending promise resolved: new promise already fulfilled by earlier actions');
+      }
+      this.log('info', 'promise already fulfilled by earlier backend actions; not armed', {
+        at: when,
+        kind: hit.kind,
+        promiseAt: when,
+        requiredActions: hit.requiredActions,
+        detectedActions: preArmActions,
+        armed: false,
+        resolved: true,
+        resolvedReason: 'task-control-action',
+      });
+      return { kind: hit.kind, armed: false, reason: 'actions-already-done' };
+    }
     if (previousPending !== null) {
       // A new promise sentence re-arms the single slot; the old pending
       // promise is superseded (one pending promise at a time, as designed).
@@ -511,6 +759,8 @@ export class DispatchPromiseWatchdog {
       promiseAt: when,
       deadlineAt: when + this.graceMs,
       hadToolCallInTurn,
+      broad: hit.broad,
+      requiredActions: hit.requiredActions,
       status: 'armed',
     };
     this.armed = next;
@@ -520,6 +770,8 @@ export class DispatchPromiseWatchdog {
       kind: next.kind,
       deadlineAt: next.deadlineAt,
       hadToolCallInTurn,
+      broad: next.broad,
+      requiredActions: next.requiredActions,
       graceMs: this.graceMs,
     });
     this.schedule(when);
@@ -531,13 +783,25 @@ export class DispatchPromiseWatchdog {
    * when a promise is pending and this call came after it, the deadline is
    * extended to max(current deadline, at + graceMs). When `callId` is given
    * the call also counts as in flight until noteToolSettled(callId).
+   *
+   * Broad commitment phrases (一起办 / 我来办 / 马上办 …) are different: any
+   * foreground tool call arriving after arming means the model is already
+   * handling it, so the promise resolves as `tool-activity` instead of
+   * reminding — regardless of the call's timestamp relative to the sentence
+   * (a function_call frame can arrive out of order). Explicit dispatch phrases
+   * keep the original extend-only behaviour.
    */
   noteToolCall(at?: number, callId?: string): void {
     const when = this.at(at);
     this.turnHadToolCall = true;
     if (typeof callId === 'string' && callId.length > 0) this.inFlight.add(callId);
     const armed = this.armed;
-    if (armed === null || armed.status !== 'armed' || when < armed.promiseAt) return;
+    if (armed === null || armed.status !== 'armed') return;
+    if (armed.broad) {
+      this.resolveArmed(armed, 'tool-activity', when, 'broad commitment resolved: foreground tool activity after the promise');
+      return;
+    }
+    if (when < armed.promiseAt) return;
     const extended = Math.max(armed.deadlineAt, when + this.graceMs);
     if (extended !== armed.deadlineAt) {
       armed.deadlineAt = extended;
@@ -567,7 +831,7 @@ export class DispatchPromiseWatchdog {
     this.schedule(when);
   }
 
-  /** Inbound `session.delegation.created`: a promise made earlier is fulfilled. */
+  /** Inbound `session.delegation.created`: a promise made earlier is fulfilled (one action). */
   noteDelegationCreated(at?: number): void {
     if (this.disposed) return;
     const when = this.at(at);
@@ -576,6 +840,7 @@ export class DispatchPromiseWatchdog {
     if (this.lastDelegationCreatedAt === null || when > this.lastDelegationCreatedAt) {
       this.lastDelegationCreatedAt = when;
     }
+    this.recordAction(when, 'delegation');
     const armed = this.armed;
     if (armed === null) {
       this.log('debug', 'delegation created with no armed promise; ignored', { at: when, resolved: false });
@@ -600,7 +865,48 @@ export class DispatchPromiseWatchdog {
       });
       return;
     }
-    this.resolveArmed(armed, 'delegation-created', when, 'promise resolved: delegation created');
+    const detected = this.countActionsInWindow(armed.promiseAt - this.delegationLookbackMs, when);
+    if (detected >= armed.requiredActions) {
+      this.resolveArmed(armed, 'delegation-created', when, 'promise resolved: delegation created');
+      return;
+    }
+    this.log('debug', 'delegation created but more backend actions are required; promise stays armed', {
+      at: when,
+      promiseAt: armed.promiseAt,
+      kind: armed.kind,
+      requiredActions: armed.requiredActions,
+      detectedActions: detected,
+      resolved: false,
+    });
+  }
+
+  /**
+   * Task-control tool call (`concertante_voice_task_cancel` /
+   * `concertante_voice_task_update`) at `at`. Counts as one backend action
+   * toward a multi-action promise. Recorded even when no promise is armed so
+   * an action in the 15 s BEFORE the promise is counted once it arms.
+   */
+  noteTaskControlAction(at?: number, kind: 'cancel' | 'update' = 'update'): void {
+    if (this.disposed) return;
+    const when = this.at(at);
+    this.recordAction(when, 'task-control');
+    const armed = this.armed;
+    if (armed === null || armed.status !== 'armed') return;
+    if (when < armed.promiseAt) return;
+    const detected = this.countActionsInWindow(armed.promiseAt - this.delegationLookbackMs, when);
+    if (detected >= armed.requiredActions) {
+      this.resolveArmed(armed, 'task-control-action', when, 'promise resolved: task-control action reached the required count');
+      return;
+    }
+    this.log('debug', 'task-control action counted; more backend actions are required; promise stays armed', {
+      at: when,
+      promiseAt: armed.promiseAt,
+      kind: armed.kind,
+      controlKind: kind,
+      requiredActions: armed.requiredActions,
+      detectedActions: detected,
+      resolved: false,
+    });
   }
 
   /**
@@ -674,6 +980,7 @@ export class DispatchPromiseWatchdog {
     this.turnHadToolCall = false;
     this.inFlight.clear();
     this.lastDelegationCreatedAt = null;
+    this.actionRecords.length = 0;
     this.lastReminderAt = null;
     this.reminderCount = 0;
   }
@@ -698,6 +1005,7 @@ export class DispatchPromiseWatchdog {
     this.inFlight.clear();
     this.tasks.clear();
     this.lastDelegationCreatedAt = null;
+    this.actionRecords.length = 0;
     this.turnHadToolCall = false;
     this.lastReminderAt = null;
     this.reminderCount = 0;
@@ -710,7 +1018,14 @@ export class DispatchPromiseWatchdog {
     disposed: boolean;
     attached: boolean;
     paused: boolean;
-    armed: { kind: DispatchPromiseKind; promiseAt: number; deadlineAt: number; status: string } | null;
+    armed: {
+      kind: DispatchPromiseKind;
+      promiseAt: number;
+      deadlineAt: number;
+      status: string;
+      broad: boolean;
+      requiredActions: number;
+    } | null;
     inFlightTools: number;
     reminderCount: number;
     lastReminderAt: number | null;
@@ -722,7 +1037,14 @@ export class DispatchPromiseWatchdog {
       paused: this.paused,
       armed: this.armed === null
         ? null
-        : { kind: this.armed.kind, promiseAt: this.armed.promiseAt, deadlineAt: this.armed.deadlineAt, status: this.armed.status },
+        : {
+            kind: this.armed.kind,
+            promiseAt: this.armed.promiseAt,
+            deadlineAt: this.armed.deadlineAt,
+            status: this.armed.status,
+            broad: this.armed.broad,
+            requiredActions: this.armed.requiredActions,
+          },
       inFlightTools: this.inFlight.size,
       reminderCount: this.reminderCount,
       lastReminderAt: this.lastReminderAt,
@@ -743,6 +1065,20 @@ export class DispatchPromiseWatchdog {
       if (typeof oldest !== 'string') break;
       this.seenSentences.delete(oldest);
     }
+  }
+
+  private recordAction(at: number, source: 'delegation' | 'task-control'): void {
+    this.actionRecords.push({ at, source });
+    while (this.actionRecords.length > MAX_ACTION_RECORDS) this.actionRecords.shift();
+  }
+
+  /** Count delegation + task-control actions with from <= at <= to. */
+  private countActionsInWindow(from: number, to: number): number {
+    let count = 0;
+    for (const record of this.actionRecords) {
+      if (record.at >= from && record.at <= to) count += 1;
+    }
+    return count;
   }
 
   /** Delegation created at most delegationLookbackMs before the sentence. */
@@ -860,6 +1196,11 @@ export class DispatchPromiseWatchdog {
       this.schedule(now);
       return;
     }
+    const detectedActions = this.countActionsInWindow(armed.promiseAt - this.delegationLookbackMs, now);
+    if (detectedActions >= armed.requiredActions) {
+      this.resolveArmed(armed, 'task-control-action', now, 'promise resolved: enough backend actions detected before the reminder');
+      return;
+    }
     const cooldownUntil = this.lastReminderAt === null ? -Infinity : this.lastReminderAt + this.cooldownMs;
     if (now < cooldownUntil) {
       armed.cooldownDeferred = true;
@@ -900,10 +1241,17 @@ export class DispatchPromiseWatchdog {
       reminderIndex,
       graceMs: this.graceMs,
       cooldownMs: this.cooldownMs,
+      requiredActions: armed.requiredActions,
+      detectedActions,
     };
+    // count = 0 keeps the existing text; 0 < count < N uses the count-aware
+    // text ("你承诺了 N 件事，目前只检测到 count 个后台动作；…").
+    const reminderText = armed.requiredActions > 1 && detectedActions > 0
+      ? DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(armed.requiredActions, detectedActions)
+      : DISPATCH_PROMISE_REMINDER_TEXT;
     let delivered = false;
     try {
-      const result = this.deliverFn?.(DISPATCH_PROMISE_REMINDER_TEXT, info);
+      const result = this.deliverFn?.(reminderText, info);
       delivered = result !== false;
     } catch (error) {
       this.log('warn', 'delivery callback threw', {
@@ -913,6 +1261,8 @@ export class DispatchPromiseWatchdog {
         deadlineAt: armed.deadlineAt,
         triggerReason,
         reminderIndex,
+        requiredActions: armed.requiredActions,
+        detectedActions,
         error: String(error),
       });
     }
@@ -923,6 +1273,8 @@ export class DispatchPromiseWatchdog {
       deadlineAt: armed.deadlineAt,
       triggerReason,
       reminderIndex,
+      requiredActions: armed.requiredActions,
+      detectedActions,
       delivered,
       resolved: false,
     });

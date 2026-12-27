@@ -68,6 +68,16 @@ const notFoundCandidateText = (id, tasks) =>
     .map((task) => `${task.taskId}（${ACTIVE_STATUS_LABELS[task.status]}，《${task.targetTitle}》）`)
     .join('、')}。请直接用上面的真实 id 重试。`;
 
+/** Candidate item wording: real taskId + status + 《targetTitle》 only. */
+const candidateItemsText = (tasks) =>
+  tasks
+    .map((task) => `${task.taskId}（${ACTIVE_STATUS_LABELS[task.status]}，《${task.targetTitle}》）`)
+    .join('、');
+
+/** Recovery suffix appended after a terminal/ambiguous fixed sentence (empty → verbatim sentence). */
+const recoverySuffix = (action, tasks) =>
+  tasks.length === 0 ? '' : `当前${action}的任务：${candidateItemsText(tasks)}。`;
+
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -341,6 +351,9 @@ test('concertante_voice_task_cancel maps every port outcome to its fixed text (c
   const notFoundText = notFoundCandidateText('task-1', [makeTask()]);
   const ambiguousText = '任务 task-1 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认。';
   const stoppingText = '已对任务 task-1 发出取消指令，正在停止，尚未确认；最终结果会通过回执告知，不要说已取消。';
+  // M2: even though task-1 still reads running in the store, it just got a
+  // terminal/ambiguous outcome, so it must never be re-offered as a candidate
+  // (and it is the only task in this fixture → no candidate sentence at all).
 
   const run = async (overrides, extra = {}) => {
     const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [makeTask()] });
@@ -429,6 +442,9 @@ test('concertante_voice_task_update maps every port outcome to its fixed text (s
   // visible record is the only candidate offered.
   const notFoundText = notFoundCandidateText('task-1', [makeTask()]);
   const ambiguousText = '任务 task-1 的结果不确定，无法确认是否还能补充；请让用户到目标会话里确认。';
+  // M2: the task that just got a terminal/ambiguous outcome is excluded from
+  // recovery candidates even though its stored record still reads running; it
+  // is the only task here, so the fixed sentence stays verbatim.
   const run = async (overrides, extra = {}) => {
     const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [makeTask()] });
     const port = fakePort(overrides);
@@ -440,20 +456,137 @@ test('concertante_voice_task_update maps every port outcome to its fixed text (s
     (await run({ update: 'steered' })).out,
     '已把补充说明送进任务 task-1 正在执行的那一轮，后端会在当前步骤结束后看到。',
   );
-  assert.equal(
-    (await run({ update: 'no-open-turn' })).out,
-    '任务 task-1 当前没有可补充的正在执行的一轮，暂时无法补充；请稍后重试，或改派新任务。',
-  );
+  const noOpenTurn = (await run({ update: 'no-open-turn' })).out;
+  assert.equal(noOpenTurn, '任务 task-1 当前没有可补充的正在执行的一轮，暂时无法补充；请稍后重试，或改派新任务。');
+  assert.equal(noOpenTurn.includes('当前可补充的任务'), false, 'no-open-turn never lists candidates');
   assert.equal(
     (await run({ update: 'queued-amended' })).out,
     '任务 task-1 还在排队，补充说明已并入任务目标，开始执行时生效。',
   );
-  assert.equal((await run({ update: 'terminal' })).out, '任务 task-1 正在取消或已结束，无法补充说明；请改派新任务。');
+  assert.equal(
+    (await run({ update: 'terminal' })).out,
+    '任务 task-1 正在取消或已结束，无法补充说明；请改派新任务。',
+  );
   // m-1: ambiguous uses its dedicated sentence, not "已结束".
   assert.equal((await run({ update: 'ambiguous' })).out, ambiguousText);
   assert.equal((await run({ update: 'not-found' })).out, notFoundText);
   assert.equal((await run({ update: () => { throw new Error('boom'); } })).out, '补充说明发送失败：boom');
   assert.equal((await run({}, { noPort: true })).out, '补充说明发送失败：任务控制通道当前不可用。');
+});
+
+test('task-control outcome callback: reported once from the single exit; ok only for the success texts (not-found / terminal / bad args / aborted are false)', async () => {
+  const cancelRun = async (overrides, args = { taskId: 'task-1' }, extra = {}) => {
+    const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [makeTask()] });
+    const port = fakePort(overrides);
+    const outcomes = [];
+    const ctx = ctxOf(dsh, {
+      taskControl: extra.noPort ? undefined : port,
+      taskControlOutcome: (kind, ok) => outcomes.push([kind, ok]),
+      ...(extra.signal ? { signal: extra.signal } : {}),
+    });
+    const out = await dsh_task_cancel.execute(args, ctx);
+    return { out, outcomes };
+  };
+  const updateRun = async (overrides, args = { taskId: 'task-1', message: '改成表格' }, extra = {}) => {
+    const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [makeTask()] });
+    const port = fakePort(overrides);
+    const outcomes = [];
+    const ctx = ctxOf(dsh, {
+      taskControl: extra.noPort ? undefined : port,
+      taskControlOutcome: (kind, ok) => outcomes.push([kind, ok]),
+      ...(extra.signal ? { signal: extra.signal } : {}),
+    });
+    const out = await dsh_task_update.execute(args, ctx);
+    return { out, outcomes };
+  };
+
+  // Successful cancels: "已取消" and the "已对任务 " (stopping) wording.
+  {
+    const { out, outcomes } = await cancelRun({ cancel: 'cancelled-queued' });
+    assert.equal(out, '已取消排队中的任务 task-1。');
+    assert.deepEqual(outcomes, [['cancel', true]]);
+  }
+  {
+    const { out, outcomes } = await cancelRun({ cancel: 'cancelled-active', waitForTerminal: false });
+    assert.equal(out.startsWith('已对任务 '), true);
+    assert.deepEqual(outcomes, [['cancel', true]]);
+  }
+  // Failed cancels: not-found, terminal, bad arguments, abort, port error, missing port.
+  {
+    const { outcomes } = await cancelRun({ cancel: 'not-found' });
+    assert.deepEqual(outcomes, [['cancel', false]]);
+  }
+  {
+    const { outcomes } = await cancelRun({ cancel: 'terminal' });
+    assert.deepEqual(outcomes, [['cancel', false]]);
+  }
+  {
+    const { outcomes } = await cancelRun({}, { taskId: '' });
+    assert.deepEqual(outcomes, [['cancel', false]]);
+  }
+  {
+    const aborted = new AbortController();
+    aborted.abort();
+    const { outcomes } = await cancelRun({}, { taskId: 'task-1' }, { signal: aborted.signal });
+    assert.deepEqual(outcomes, [['cancel', false]]);
+  }
+  {
+    const { outcomes } = await cancelRun({ cancel: () => { throw new Error('boom'); } });
+    assert.deepEqual(outcomes, [['cancel', false]]);
+  }
+  {
+    const { outcomes } = await cancelRun({}, { taskId: 'task-1' }, { noPort: true });
+    assert.deepEqual(outcomes, [['cancel', false]]);
+  }
+  // Successful updates: "已把补充说明送进" and "还在排队，补充说明已并入".
+  {
+    const { out, outcomes } = await updateRun({ update: 'steered' });
+    assert.equal(out.startsWith('已把补充说明送进'), true);
+    assert.deepEqual(outcomes, [['update', true]]);
+  }
+  {
+    const { out, outcomes } = await updateRun({ update: 'queued-amended' });
+    assert.equal(out.includes('还在排队，补充说明已并入'), true);
+    assert.deepEqual(outcomes, [['update', true]]);
+  }
+  // Failed updates: no-open-turn, ambiguous, terminal, not-found, bad arguments, abort, missing port.
+  for (const overrides of [{ update: 'no-open-turn' }, { update: 'ambiguous' }, { update: 'terminal' }, { update: 'not-found' }]) {
+    const { outcomes } = await updateRun(overrides);
+    assert.deepEqual(outcomes, [['update', false]], JSON.stringify(overrides));
+  }
+  {
+    const { outcomes } = await updateRun({}, { taskId: 'task-1', message: '   ' });
+    assert.deepEqual(outcomes, [['update', false]]);
+  }
+  {
+    const aborted = new AbortController();
+    aborted.abort();
+    const { outcomes } = await updateRun({}, undefined, { signal: aborted.signal });
+    assert.deepEqual(outcomes, [['update', false]]);
+  }
+  {
+    const { outcomes } = await updateRun({}, undefined, { noPort: true });
+    assert.deepEqual(outcomes, [['update', false]]);
+  }
+  // An alias note appended at the end does not change the prefix classification.
+  {
+    const alias = 'dlg_outcome_alias_1';
+    const realId = 'vt-outcome-alias-1';
+    const dsh = createMockDsh({
+      allowed: ['s1'],
+      sessions: [],
+      tasks: [makeTask({ taskId: realId, delegationId: alias, status: 'queued' })],
+    });
+    const port = fakePort({ cancel: 'cancelled-queued' });
+    const outcomes = [];
+    const out = await dsh_task_cancel.execute(
+      { taskId: alias },
+      ctxOf(dsh, { taskControl: port, taskControlOutcome: (kind, ok) => outcomes.push([kind, ok]) }),
+    );
+    assert.equal(out.startsWith('已取消'), true);
+    assert.equal(out.includes(alias), true);
+    assert.deepEqual(outcomes, [['cancel', true]]);
+  }
 });
 
 /* -------------------------------------------------------------------------- */
@@ -806,6 +939,333 @@ test('R3 not-found: the whole return text stays ≤600 code points with long tit
     tasks.map((task) => ({ taskId: task.taskId, status: task.status, targetTitle: task.targetTitle })),
   );
   assert.ok(Array.from(direct).length <= TASK_NOT_FOUND_MAX_CHARS);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Terminal / ambiguous recovery: inline active candidates after fixed text   */
+/* -------------------------------------------------------------------------- */
+
+test('terminal / ambiguous recovery: update and cancel append 0/1/2/3 candidates after the fixed sentence, newest first and whitelisted non-terminal only', async () => {
+  const activePool = [
+    makeTask({ taskId: 'vt-c1', delegationId: 'dlg-c1', targetTitle: '会话一', objective: '机密目标一', status: 'running', updatedAt: 100 }),
+    makeTask({ taskId: 'vt-c2', delegationId: 'dlg-c2', targetTitle: '会话二', objective: '机密目标二', status: 'queued', updatedAt: 300 }),
+    makeTask({ taskId: 'vt-c3', delegationId: 'dlg-c3', targetTitle: '会话三', objective: '机密目标三', status: 'waiting_user', updatedAt: 450 }),
+    makeTask({ taskId: 'vt-c4', delegationId: 'dlg-c4', targetTitle: '会话四', objective: '机密目标四', status: 'waiting_credential', updatedAt: 50 }),
+  ];
+  const hiddenActive = makeTask({
+    taskId: 'vt-hidden',
+    delegationId: 'dlg-hidden',
+    targetSessionId: 's2',
+    targetTitle: '秘密标题',
+    objective: '秘密目标',
+    status: 'running',
+    updatedAt: 9999,
+  });
+  const otherTerminal = makeTask({
+    taskId: 'vt-other-done',
+    delegationId: 'dlg-other-done',
+    targetTitle: '另一条已结束',
+    status: 'failed',
+    updatedAt: 9998,
+  });
+  const baseText = {
+    completed: {
+      cancel: '任务 vt-target 已经完成，无需取消。',
+      update: '任务 vt-target 已结束，无法补充说明；请改派新任务。',
+    },
+    ambiguous: {
+      cancel: '任务 vt-target 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认。',
+      update: '任务 vt-target 的结果不确定，无法确认是否还能补充；请让用户到目标会话里确认。',
+    },
+  };
+  for (const status of ['completed', 'ambiguous']) {
+    // count=4 exercises the ≤3 candidate cap (the oldest visible active task is dropped).
+    for (const count of [0, 1, 2, 3, 4]) {
+      const target = makeTask({
+        taskId: 'vt-target',
+        delegationId: 'dlg-target',
+        targetTitle: '目标会话',
+        status,
+        updatedAt: 900,
+      });
+      // Stored in a shuffled order on purpose: output must be newest-updatedAt first.
+      const listed = [...activePool.slice(0, count)].reverse();
+      const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [target, hiddenActive, otherTerminal, ...listed] });
+      const port = fakePort();
+      const ctx = ctxOf(dsh, { taskControl: port });
+      const expectedCandidates = [...activePool.slice(0, count)]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, TASK_NOT_FOUND_MAX_CANDIDATES);
+      const cancelOut = await dsh_task_cancel.execute({ taskId: 'vt-target' }, ctx);
+      const updateOut = await dsh_task_update.execute({ taskId: 'vt-target', message: 'x' }, ctx);
+      assert.equal(
+        cancelOut,
+        `${baseText[status].cancel}${recoverySuffix('可取消', expectedCandidates)}`,
+        `cancel ${status} count=${count}`,
+      );
+      assert.equal(
+        updateOut,
+        `${baseText[status].update}${recoverySuffix('可补充', expectedCandidates)}`,
+        `update ${status} count=${count}`,
+      );
+      for (const out of [cancelOut, updateOut]) {
+        assert.ok(Array.from(out).length <= TASK_NOT_FOUND_MAX_CHARS, `≤600 code points, got ${Array.from(out).length}`);
+        assert.equal(out.includes('机密'), false, 'objective text must never be inlined');
+        assert.equal(out.includes('vt-hidden') || out.includes('秘密标题'), false, 'hidden task must never leak');
+        assert.equal(out.includes('vt-other-done') || out.includes('另一条已结束'), false, 'terminal tasks are not candidates');
+        assert.equal(
+          out.includes('当前可取消的任务') && out.includes('当前可补充的任务'),
+          false,
+          'only its own action label appears',
+        );
+      }
+      if (count === 0) {
+        assert.equal(cancelOut, baseText[status].cancel, '0 candidates leaves the fixed sentence verbatim');
+        assert.equal(updateOut, baseText[status].update, '0 candidates leaves the fixed sentence verbatim');
+      }
+      if (count === 4) {
+        assert.equal(expectedCandidates.length, 3);
+        assert.equal(cancelOut.includes('vt-c4'), false, 'only the newest 3 candidates are listed');
+        assert.equal(updateOut.includes('vt-c4'), false, 'only the newest 3 candidates are listed');
+      }
+      assert.equal(port.calls.cancel.length, 0);
+      assert.equal(port.calls.update.length, 0);
+    }
+  }
+});
+
+test('port terminal / ambiguous / default outcomes append candidates; no-open-turn and stopping outcomes never do', async () => {
+  const targetTask = () => makeTask({ taskId: 'task-1', targetTitle: '目标会话', status: 'running', updatedAt: 100 });
+  const otherNewest = makeTask({ taskId: 'vt-other-new', targetTitle: '新会话', status: 'running', updatedAt: 900 });
+  const otherOlder = makeTask({ taskId: 'vt-other-old', targetTitle: '旧会话', status: 'queued', updatedAt: 50 });
+  // M2: the current task (task-1) is never a candidate, even while its stored
+  // record still reads running; only the other two active tasks are offered.
+  const withoutTarget = [otherNewest, otherOlder];
+  const setup = (overrides) => {
+    const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [targetTask(), otherNewest, otherOlder] });
+    const port = fakePort(overrides);
+    return { dsh, port, ctx: ctxOf(dsh, { taskControl: port }) };
+  };
+
+  // update: terminal → ending wording + candidates (the record still reads running, but task-1 is excluded).
+  {
+    const { ctx } = setup({ update: 'terminal' });
+    const out = await dsh_task_update.execute({ taskId: 'task-1', message: 'x' }, ctx);
+    assert.equal(
+      out,
+      `任务 task-1 正在取消或已结束，无法补充说明；请改派新任务。当前可补充的任务：${candidateItemsText(withoutTarget)}。`,
+    );
+    assert.equal(out.includes('当前可补充的任务：task-1'), false, 'current task must not be re-offered');
+  }
+  // update: ambiguous → ambiguous wording + candidates (current task excluded).
+  {
+    const { ctx } = setup({ update: 'ambiguous' });
+    const out = await dsh_task_update.execute({ taskId: 'task-1', message: 'x' }, ctx);
+    assert.equal(
+      out,
+      `任务 task-1 的结果不确定，无法确认是否还能补充；请让用户到目标会话里确认。当前可补充的任务：${candidateItemsText(withoutTarget)}。`,
+    );
+  }
+  // update: unknown/default outcome → ended wording + candidates (current task excluded).
+  {
+    const { ctx } = setup({ update: 'some-future-outcome' });
+    const out = await dsh_task_update.execute({ taskId: 'task-1', message: 'x' }, ctx);
+    assert.equal(
+      out,
+      `任务 task-1 已结束，无法补充说明；请改派新任务。当前可补充的任务：${candidateItemsText(withoutTarget)}。`,
+    );
+  }
+  // update: no-open-turn never lists candidates even when active tasks exist.
+  {
+    const { ctx } = setup({ update: 'no-open-turn' });
+    const out = await dsh_task_update.execute({ taskId: 'task-1', message: 'x' }, ctx);
+    assert.equal(out, '任务 task-1 当前没有可补充的正在执行的一轮，暂时无法补充；请稍后重试，或改派新任务。');
+    assert.equal(out.includes('当前可补充的任务'), false);
+  }
+  // update: successful outcomes never carry the recovery sentence.
+  for (const outcome of ['steered', 'queued-amended']) {
+    const { ctx } = setup({ update: outcome });
+    const out = await dsh_task_update.execute({ taskId: 'task-1', message: 'x' }, ctx);
+    assert.equal(out.includes('当前可补充的任务'), false, `${outcome} carries no candidates`);
+  }
+
+  // cancel: port ambiguous → ambiguous wording + candidates (target still reads running, but is excluded).
+  {
+    const { ctx } = setup({ cancel: 'ambiguous' });
+    const out = await dsh_task_cancel.execute({ taskId: 'task-1' }, ctx);
+    assert.equal(
+      out,
+      `任务 task-1 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认。当前可取消的任务：${candidateItemsText(withoutTarget)}。`,
+    );
+    assert.equal(out.includes('当前可取消的任务：task-1'), false, 'current task must not be re-offered');
+  }
+  // cancel: terminal outcome with the record now completed → completed wording + candidates (target excluded by status).
+  {
+    const { dsh, ctx } = setup({ cancel: () => { dsh.tasks._records[0].status = 'completed'; return 'terminal'; } });
+    const out = await dsh_task_cancel.execute({ taskId: 'task-1' }, ctx);
+    assert.equal(
+      out,
+      `任务 task-1 已经完成，无需取消。当前可取消的任务：${candidateItemsText(withoutTarget)}。`,
+    );
+  }
+  // cancel: terminal outcome but re-read still says running → ambiguous wording + candidates (target still active in the store, but excluded).
+  {
+    const { ctx } = setup({ cancel: 'terminal' });
+    const out = await dsh_task_cancel.execute({ taskId: 'task-1' }, ctx);
+    assert.equal(
+      out,
+      `任务 task-1 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认。当前可取消的任务：${candidateItemsText(withoutTarget)}。`,
+    );
+    assert.equal(out.includes('当前可取消的任务：task-1'), false, 'current task must not be re-offered');
+  }
+  // cancel: default/unknown outcome stays "正在停止" with no candidates.
+  {
+    const { ctx } = setup({ cancel: 'some-future-outcome' });
+    const out = await dsh_task_cancel.execute({ taskId: 'task-1' }, ctx);
+    assert.equal(out, '已对任务 task-1 发出取消指令，正在停止，尚未确认；最终结果会通过回执告知，不要说已取消。');
+    assert.equal(out.includes('当前可取消的任务'), false);
+  }
+  // cancel: confirmed terminal but not 'cancelled' → terminal wording + candidates.
+  {
+    const { dsh, ctx } = setup({
+      cancel: 'cancelled-active',
+      waitForTerminal: () => { dsh.tasks._records[0].status = 'completed'; return true; },
+    });
+    const out = await dsh_task_cancel.execute({ taskId: 'task-1' }, ctx);
+    assert.equal(
+      out,
+      `任务 task-1 已经完成，无需取消。当前可取消的任务：${candidateItemsText(withoutTarget)}。`,
+    );
+  }
+  // cancel: confirmed 'cancelled' stays the success sentence with no candidates.
+  {
+    const { dsh, ctx } = setup({
+      cancel: 'cancelled-active',
+      waitForTerminal: () => { dsh.tasks._records[0].status = 'cancelled'; return true; },
+    });
+    const out = await dsh_task_cancel.execute({ taskId: 'task-1' }, ctx);
+    assert.equal(out, '已取消任务 task-1。');
+  }
+});
+
+test('alias + terminal recovery: the alias note stays before the fixed period and the candidate sentence follows it', async () => {
+  const live = makeTask({
+    taskId: 'vt-live',
+    delegationId: 'dlg_live',
+    targetSessionId: 's1',
+    targetTitle: '活着的任务',
+    status: 'running',
+    updatedAt: 9,
+  });
+  const cases = [
+    ['completed', '已经完成，无需取消', '已结束，无法补充说明；请改派新任务'],
+    [
+      'ambiguous',
+      '的结果不确定，无法确认是否已停止；请让用户到目标会话里确认',
+      '的结果不确定，无法确认是否还能补充；请让用户到目标会话里确认',
+    ],
+  ];
+  for (const [status, cancelBody, updateBody] of cases) {
+    const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [aliasTask({ status }), live] });
+    const port = fakePort();
+    const ctx = ctxOf(dsh, { taskControl: port });
+    assert.equal(
+      await dsh_task_cancel.execute({ taskId: DELEGATION_ALIAS }, ctx),
+      `任务 ${REAL_TASK_ID} ${cancelBody}（按 delegationId ${DELEGATION_ALIAS} 匹配）。当前可取消的任务：vt-live（运行中，《活着的任务》）。`,
+      `cancel alias ${status}`,
+    );
+    assert.equal(
+      await dsh_task_update.execute({ taskId: DELEGATION_ALIAS, message: 'x' }, ctx),
+      `任务 ${REAL_TASK_ID} ${updateBody}（按 delegationId ${DELEGATION_ALIAS} 匹配）。当前可补充的任务：vt-live（运行中，《活着的任务》）。`,
+      `update alias ${status}`,
+    );
+    assert.equal(port.calls.cancel.length, 0);
+    assert.equal(port.calls.update.length, 0);
+  }
+});
+
+test('terminal recovery: whole text stays ≤600 code points with long titles and a long alias', async () => {
+  const longTitle = '超长会话标题🚀'.repeat(60);
+  const longAlias = `dlg_${'a'.repeat(300)}`;
+  const tasks = [
+    makeTask({
+      taskId: REAL_TASK_ID,
+      delegationId: longAlias,
+      targetTitle: longTitle,
+      objective: '机密objective全文'.repeat(40),
+      status: 'completed',
+      updatedAt: 999,
+    }),
+    ...[0, 1, 2].map((index) =>
+      makeTask({
+        taskId: `vt-long-${index}`,
+        delegationId: `dlg_long_${index}`,
+        targetTitle: longTitle,
+        objective: '机密objective全文'.repeat(40),
+        status: 'running',
+        updatedAt: 10 + index,
+      }),
+    ),
+  ];
+  for (const [tool, args] of [
+    [dsh_task_cancel, { taskId: longAlias }],
+    [dsh_task_update, { taskId: longAlias, message: 'x' }],
+  ]) {
+    const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [...tasks] });
+    const port = fakePort();
+    const out = await tool.execute(args, ctxOf(dsh, { taskControl: port }));
+    const length = Array.from(out).length;
+    assert.ok(length <= TASK_NOT_FOUND_MAX_CHARS, `${tool.name} got ${length} code points`);
+    assert.ok(length <= 600);
+    assert.equal(out.includes('机密objective'), false);
+    assert.equal(out.startsWith(`任务 ${REAL_TASK_ID} `), true, 'the fixed sentence stays the prefix');
+    assert.equal(out.includes(`（按 delegationId ${longAlias} 匹配）`), true);
+    assert.equal(out.includes('vt-long-2'), true, 'the newest candidate is still named');
+    assert.equal(port.calls.cancel.length, 0);
+    assert.equal(port.calls.update.length, 0);
+  }
+});
+
+/* -------------------------------------------------------------------------- */
+/* M2: the current task is excluded from recovery candidates                  */
+/* -------------------------------------------------------------------------- */
+
+test('M2: recovery candidates exclude the current task by resolved real taskId — record still running, alias input', async () => {
+  const target = aliasTask({ targetTitle: '目标会话', status: 'running', updatedAt: 500 });
+  const live = makeTask({
+    taskId: 'vt-live',
+    delegationId: 'dlg-live',
+    targetTitle: '活着的任务',
+    status: 'waiting_user',
+    updatedAt: 10,
+  });
+  const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [target, live] });
+  const port = fakePort({ update: 'terminal', cancel: 'ambiguous' });
+  const ctx = ctxOf(dsh, { taskControl: port });
+
+  // The port says the task is ending while the stored record still reads
+  // running: the fixed sentence must not re-offer that same task (even though
+  // the caller used the delegationId alias — exclusion uses the resolved id).
+  const updateOut = await dsh_task_update.execute({ taskId: DELEGATION_ALIAS, message: 'x' }, ctx);
+  assert.equal(
+    updateOut,
+    `任务 ${REAL_TASK_ID} 正在取消或已结束，无法补充说明；请改派新任务（按 delegationId ${DELEGATION_ALIAS} 匹配）。当前可补充的任务：vt-live（等待用户回答，《活着的任务》）。`,
+  );
+  assert.equal(updateOut.includes(`当前可补充的任务：${REAL_TASK_ID}`), false);
+  assert.equal(updateOut.includes('（运行中，《目标会话》）'), false);
+
+  const cancelOut = await dsh_task_cancel.execute({ taskId: DELEGATION_ALIAS }, ctx);
+  assert.equal(
+    cancelOut,
+    `任务 ${REAL_TASK_ID} 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认（按 delegationId ${DELEGATION_ALIAS} 匹配）。当前可取消的任务：vt-live（等待用户回答，《活着的任务》）。`,
+  );
+  assert.equal(cancelOut.includes(`当前可取消的任务：${REAL_TASK_ID}`), false);
+
+  // Unchanged: the not-found path (taskNotFoundFor) still lists active records,
+  // including the one whose id was just missing.
+  const notFound = await dsh_task_cancel.execute({ taskId: 'vt-missing' }, ctx);
+  assert.equal(notFound.includes('vt-missing'), true);
+  assert.equal(notFound.includes(`${REAL_TASK_ID}（运行中，《目标会话》）`), true, 'not-found path keeps its own candidate rule');
 });
 
 /* -------------------------------------------------------------------------- */

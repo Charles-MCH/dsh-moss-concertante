@@ -22,7 +22,10 @@ import {
   DISPATCH_REMINDER_COOLDOWN_MS,
   DISPATCH_RECENT_TASK_WINDOW_MS,
   DISPATCH_DELEGATION_LOOKBACK_MS,
+  DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT,
+  DISPATCH_PROMISE_MAX_ACTIONS,
   detectDispatchPromise,
+  detectDispatchPromiseCount,
 } from '../src/watchdog/dispatch-promise.ts';
 import { createMockDsh, waitUntil } from './helpers/mock-dsh.mjs';
 
@@ -121,6 +124,11 @@ function createHarness(overrides = {}) {
     noteDelegationCreated(at) {
       if (typeof at === 'number') clock.advanceTo(at);
       raw.noteDelegationCreated(at);
+      clock.advanceTo(clock.now());
+    },
+    noteTaskControlAction(at, kind) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      raw.noteTaskControlAction(at, kind);
       clock.advanceTo(clock.now());
     },
     noteExistingTask(at, active) {
@@ -243,6 +251,115 @@ test('detection: past-time markers and completed aspect are claims, not future p
   for (const text of ['我马上派出去。', '等下我就交给后端。', '我现在把这条交给后端去查。', '我这就去派给后端。']) {
     assert.deepEqual(detectDispatchPromise(text), { kind: 'promise' }, `expected promise: ${text}`);
   }
+});
+
+test('detection: past-time marker only downgrades to claim when adjacent to the matched dispatch phrase', () => {
+  // Must be CLAIM: marker within 8 code points before the dispatch phrase and
+  // no punctuation/newline in between.
+  const claims = [
+    '刚才派出去的那个。',
+    '之前交给后端了。',
+    '上次重新派过一次。',
+    '刚才我把它派出去。',
+    '刚才啊重新派。',
+  ];
+  for (const text of claims) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'claim' }, `expected claim (adjacent past marker): ${text}`);
+  }
+  // 8 code points of filler between marker and phrase is still adjacent; 9 is not.
+  assert.deepEqual(detectDispatchPromise('刚才一二三四五六七八重新派。'), { kind: 'claim' });
+  assert.deepEqual(detectDispatchPromise('刚才一二三四五六七八九重新派。'), { kind: 'promise' });
+  // Punctuation or a newline breaks adjacency.
+  assert.deepEqual(detectDispatchPromise('刚才，重新派。'), { kind: 'promise' });
+  assert.deepEqual(detectDispatchPromise('刚才：重新派。'), { kind: 'promise' });
+  assert.deepEqual(detectDispatchPromise('刚才\n重新派。'), { kind: 'promise' });
+  // The two real-incident sentences must stay futures even though they say 刚才.
+  assert.deepEqual(
+    detectDispatchPromise('刚才那条补不上，我重新派一条查考试时间的，直接写明用 SUSTech CLI 来查。'),
+    { kind: 'promise' },
+  );
+  assert.deepEqual(
+    detectDispatchPromise('刚才那两条我一起办：先停掉查新闻，再让它去查最近考试的时间安排。'),
+    { kind: 'promise' },
+  );
+  assert.deepEqual(detectDispatchPromise('之前查过邮箱，现在我重新派一条。'), { kind: 'promise' });
+  // Broad commitment words do not use the past-marker adjacency downgrade.
+  assert.deepEqual(detectDispatchPromise('刚才那两条我一起办：先停掉查新闻，让它去查。'), { kind: 'promise' });
+});
+
+test('detection: broad commitment words only count with backend intent in the same sentence', () => {
+  const positives = [
+    '这个任务我来办。',
+    '这两个任务我一起办。',
+    '这条它在后台，马上办。',
+    '它在等，我这就办。',
+    '这个会话我来处理。',
+    '这个会话我这就处理。',
+    '把查新闻和查考试一起派。',
+    '这些任务我去办。',
+    '这些任务这就去办。',
+    '这个任务我这就办。',
+    '这个任务我马上办，它等着。',
+  ];
+  for (const text of positives) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'promise' }, `expected broad promise: ${text}`);
+  }
+  // No backend intent token in the sentence -> not a dispatch promise.
+  const negatives = [
+    '我帮您查一下。',
+    '这个我来办。',
+    '我这就处理。',
+    '马上办！',
+    '这些事我去办。',
+    '这个我来处理。',
+    '我们先一起办吧。',
+    '这个马上办。',
+  ];
+  for (const text of negatives) {
+    assert.equal(detectDispatchPromise(text), undefined, `must not match without backend intent: ${text}`);
+  }
+  // A question/negation marker still skips the whole sentence.
+  assert.equal(detectDispatchPromise('这个任务我来办吗？'), undefined);
+  assert.equal(detectDispatchPromise('这个任务先不一起办。'), undefined);
+});
+
+test('detection: promised action count recognizes only explicit task units (numeral + optional quantifier + 任务/件事/事情/工作/活儿/活), caps at 5', () => {
+  // Numeral + optional quantifier (个/件/项/份/条) + explicit task unit.
+  assert.equal(detectDispatchPromiseCount('两条任务一起交给后端。'), 2);
+  assert.equal(detectDispatchPromiseCount('两件事都安排到后端。'), 2);
+  assert.equal(detectDispatchPromiseCount('三件事它在等，我一起办。'), 3);
+  assert.equal(detectDispatchPromiseCount('两个任务我来办。'), 2);
+  assert.equal(detectDispatchPromiseCount('3条任务都派。'), 3);
+  assert.equal(detectDispatchPromiseCount('三份工作交给后端。'), 3);
+  assert.equal(detectDispatchPromiseCount('两份事情交给后端。'), 2);
+  assert.equal(detectDispatchPromiseCount('四条活儿交给后端。'), 4);
+  // Above the cap -> 5.
+  assert.equal(detectDispatchPromiseCount('6件任务交给后端。'), 5);
+  assert.equal(detectDispatchPromiseCount('十件事交给后端。'), 5);
+  assert.equal(DISPATCH_PROMISE_MAX_ACTIONS, 5);
+  // No recognized count -> 1 (behaviour unchanged).
+  assert.equal(detectDispatchPromiseCount('我马上派。'), 1);
+  assert.equal(detectDispatchPromiseCount('刚才那条补不上，我重新派一条查考试时间的。'), 1);
+  // Loose item counts, steps and coordinated lists are NOT task units -> 1.
+  assert.equal(detectDispatchPromiseCount('我马上派给后端处理这两个问题。'), 1);
+  assert.equal(detectDispatchPromiseCount('我把结果和日志一起交给后端。'), 1);
+  assert.equal(detectDispatchPromiseCount('我把它分成三步交给后端。'), 1);
+  assert.equal(detectDispatchPromiseCount('这两条都交给后端。'), 1);
+  assert.equal(detectDispatchPromiseCount('查新闻和查考试一起交给后端。'), 1);
+  assert.equal(detectDispatchPromiseCount('查新闻、查考试、查作业同时交给后端。'), 1);
+  assert.equal(detectDispatchPromiseCount('查新闻并且查考试一并交给后端。'), 1);
+});
+
+test('reminder text: count-aware partial reminder names N and count and keeps the client delegation instruction', () => {
+  assert.equal(
+    DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(2, 1),
+    '你承诺了 2 件事，目前只检测到 1 个后台动作；请把剩下的也通过 client delegation 行为拉起。',
+  );
+  const sample = DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(5, 3);
+  assert.ok(sample.includes('5'));
+  assert.ok(sample.includes('3'));
+  assert.ok(sample.includes('client delegation'));
+  assert.notEqual(DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(2, 1), REMINDER);
 });
 
 test('detection: negation and question markers suppress the whole sentence', () => {
@@ -722,6 +839,212 @@ test('state machine: past-tense / completed forms use claim mode — suppressed 
   }
 });
 
+test('state machine: multi-action promise requires N actions (cancel + delegation = 2 resolves; one action gives the counted reminder)', () => {
+  // cancel (task-control tool call) + delegation = 2 actions -> resolved, no reminder.
+  {
+    const { watchdog, clock, reminders, logs } = createHarness();
+    assert.deepEqual(watchdog.noteAssistantFinal('两条任务都交给后端。', 1_000), { kind: 'promise', armed: true, reason: 'armed' });
+    assert.equal(watchdog.snapshot().armed.broad, false);
+    assert.equal(watchdog.snapshot().armed.requiredActions, 2);
+    watchdog.noteToolCall(2_000, 'call-cancel-1');
+    watchdog.noteTaskControlAction(2_000, 'cancel');
+    assert.equal(watchdog.snapshot().armed.status, 'armed', 'one of two actions is not enough');
+    watchdog.noteToolSettled(2_500, 'call-cancel-1');
+    watchdog.noteDelegationCreated(4_000);
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 12_000);
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+    const resolved = logs.find((entry) => entry.meta && entry.meta.resolvedReason === 'delegation-created');
+    assert.ok(resolved, 'reaching N with a delegation resolves as delegation-created');
+  }
+  // Only the cancel arrives (explicit promise, N=2): counted reminder at the deadline, once.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('两条任务都交给后端。', 1_000).armed, true); // deadline 11000
+    watchdog.noteToolCall(2_000, 'call-cancel-1'); // extends deadline to 12000
+    watchdog.noteTaskControlAction(2_000, 'cancel');
+    watchdog.noteToolSettled(2_500, 'call-cancel-1');
+    clock.advanceTo(11_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(12_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].text, DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(2, 1));
+    assert.equal(reminders[0].text, '你承诺了 2 件事，目前只检测到 1 个后台动作；请把剩下的也通过 client delegation 行为拉起。');
+    assert.notEqual(reminders[0].text, REMINDER);
+    assert.equal(reminders[0].requiredActions, 2);
+    assert.equal(reminders[0].detectedActions, 1);
+    clock.advanceTo(600_000);
+    assert.equal(reminders.length, 1, 'reminded once only');
+  }
+  // Two task-control actions (cancel + update) also reach N=2 and resolve.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('两条任务都交给后端。', 1_000).armed, true);
+    watchdog.noteToolCall(2_000, 'call-a');
+    watchdog.noteTaskControlAction(2_000, 'cancel');
+    watchdog.noteToolSettled(2_500, 'call-a');
+    watchdog.noteToolCall(3_000, 'call-b');
+    watchdog.noteTaskControlAction(3_000, 'update');
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+});
+
+test('state machine: broad commitment words do not arm after a tool call earlier in the turn, and any later foreground call resolves them as tool-activity', () => {
+  // Broad commitment with a foreground tool call already seen in this turn
+  // (a function_call frame can arrive before output.transcript.done): not armed.
+  {
+    const { watchdog, clock, reminders, logs } = createHarness();
+    watchdog.noteToolCall(500, 'call-cancel-before');
+    watchdog.noteTaskControlAction(500, 'cancel');
+    watchdog.noteToolSettled(600, 'call-cancel-before');
+    const incident = '刚才那两条我一起办：先停掉查新闻，再让它去查最近考试的时间安排。';
+    assert.deepEqual(watchdog.noteAssistantFinal(incident, 1_000), {
+      kind: 'promise',
+      armed: false,
+      reason: 'tool-activity-in-turn',
+    });
+    assert.equal(watchdog.snapshot().armed, null);
+    const resolved = logs.find((entry) => entry.meta && entry.meta.resolvedReason === 'tool-activity');
+    assert.ok(resolved, 'the ignored broad commitment is logged with the existing tool-activity reason');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // A broad commitment with an earlier tool call in the turn also resolves a
+  // pending promise with the existing `tool-activity` reason.
+  {
+    const { watchdog, clock, reminders, logs } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('我马上派。', 100).armed, true);
+    watchdog.noteToolCall(500, 'call-query');
+    assert.deepEqual(watchdog.noteAssistantFinal('这个任务我来办。', 1_000), {
+      kind: 'promise',
+      armed: false,
+      reason: 'tool-activity-in-turn',
+    });
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    assert.ok(logs.some((entry) => entry.meta && entry.meta.resolvedReason === 'tool-activity'));
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Broad commitment AFTER arming: any foreground tool call resolves it as
+  // tool-activity — even when the call's timestamp precedes the sentence.
+  {
+    const { watchdog, clock, reminders, logs } = createHarness();
+    assert.deepEqual(watchdog.noteAssistantFinal('这个任务我来办。', 1_000), { kind: 'promise', armed: true, reason: 'armed' });
+    assert.equal(watchdog.snapshot().armed.broad, true);
+    watchdog.noteToolCall(2_000, 'call-direct-1');
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    assert.equal(watchdog.snapshot().timerScheduled, false);
+    const resolved = logs.find((entry) => entry.meta && entry.meta.resolvedReason === 'tool-activity');
+    assert.ok(resolved, 'broad commitment resolves with reason tool-activity');
+    assert.equal(resolved.meta.resolved, true);
+    assert.equal('sentence' in resolved.meta, false);
+    clock.advanceTo(600_000);
+    assert.equal(reminders.length, 0);
+  }
+  {
+    const { watchdog, clock, reminders, logs } = createHarness();
+    assert.deepEqual(watchdog.noteAssistantFinal('这个任务我来办。', 1_000), { kind: 'promise', armed: true, reason: 'armed' });
+    // Arrives after arming but carries an earlier timestamp (out-of-order frame).
+    watchdog.noteToolCall(500, 'call-out-of-order');
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    assert.ok(logs.some((entry) => entry.meta && entry.meta.resolvedReason === 'tool-activity'));
+    clock.advanceTo(600_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Explicit dispatch promise keeps the old behaviour: a tool call after it
+  // only extends the deadline (never resolves as tool-activity), and an
+  // earlier call in the turn never suppresses it.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteToolCall(500, 'call-before');
+    watchdog.noteToolSettled(600, 'call-before');
+    watchdog.noteAssistantFinal('我马上派给后端。', 1_000);
+    watchdog.noteToolCall(2_000, 'call-query');
+    watchdog.noteToolSettled(2_500, 'call-query');
+    assert.equal(watchdog.snapshot().armed.status, 'armed');
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 12_000);
+    clock.advanceTo(12_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].text, REMINDER);
+  }
+});
+
+test('state machine: seen-sentence key includes kind/broad/requiredActions so a same-normalized sentence with a different classification arms again', () => {
+  // Broad vs explicit: only the whitespace inside the explicit phrase differs.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.deepEqual(watchdog.noteAssistantFinal('这个任务我来办，马上 派。', 1_000), { kind: 'promise', armed: true, reason: 'armed' });
+    assert.equal(watchdog.snapshot().armed.broad, true);
+    assert.deepEqual(watchdog.noteAssistantFinal('这个任务我来办，马上派。', 2_000), { kind: 'promise', armed: true, reason: 'armed' });
+    assert.equal(watchdog.snapshot().armed.broad, false);
+    assert.equal(watchdog.snapshot().armed.requiredActions, 1);
+    assert.deepEqual(watchdog.noteAssistantFinal('这个任务我来办，马上派。', 3_000), {
+      kind: 'promise',
+      armed: false,
+      reason: 'duplicate-sentence',
+    });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 1);
+  }
+  // requiredActions 1 vs 3 for the same whitespace-normalized sentence text.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('13条任务交给后端。', 1_000).armed, true);
+    assert.equal(watchdog.snapshot().armed.requiredActions, 1);
+    assert.deepEqual(watchdog.noteAssistantFinal('1 3条任务交给后端。', 2_000), { kind: 'promise', armed: true, reason: 'armed' });
+    assert.equal(watchdog.snapshot().armed.requiredActions, 3);
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 1);
+  }
+});
+
+test('state machine: item count caps at 5, count=0 keeps the existing text, and earlier actions can fulfill a promise before it arms', () => {
+  // N = 5: four actions are not enough -> counted reminder 5/4 at the deadline.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('十件事交给后端。', 1_000).armed, true);
+    assert.equal(watchdog.snapshot().armed.requiredActions, DISPATCH_PROMISE_MAX_ACTIONS);
+    for (let index = 0; index < 4; index += 1) {
+      const at = 2_000 + index * 100;
+      watchdog.noteToolCall(at, `call-multi-${index}`);
+      watchdog.noteTaskControlAction(at, index % 2 === 0 ? 'cancel' : 'update');
+      watchdog.noteToolSettled(at + 50, `call-multi-${index}`);
+    }
+    assert.equal(watchdog.snapshot().armed.status, 'armed', '4 of 5 actions is not enough');
+    const deadline = watchdog.snapshot().armed.deadlineAt;
+    clock.advanceTo(deadline - 1);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(deadline);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].text, DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(5, 4));
+    assert.equal(reminders[0].requiredActions, 5);
+    assert.equal(reminders[0].detectedActions, 4);
+  }
+  // N > 1 with zero detected actions keeps the existing reminder text.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('三件事交给后端。', 1_000).armed, true);
+    clock.advanceTo(11_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].text, REMINDER);
+    assert.equal(reminders[0].requiredActions, 3);
+    assert.equal(reminders[0].detectedActions, 0);
+  }
+  // Two task-control actions in the 15 s BEFORE the sentence already reach N=2:
+  // the promise is fulfilled and does not arm.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteTaskControlAction(500, 'cancel');
+    watchdog.noteTaskControlAction(700, 'update');
+    assert.deepEqual(watchdog.noteAssistantFinal('两条任务都交给后端。', 1_000), { kind: 'promise', armed: false, reason: 'actions-already-done' });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+});
+
 test('state machine: reset clears pending promise, timer, seen sentences, cooldown and delegation lookback; task evidence survives', () => {
   const { watchdog, clock, reminders } = createHarness();
   assert.equal(watchdog.noteAssistantFinal('我马上派。', 1_000).armed, true);
@@ -1058,5 +1381,53 @@ test('integration: a fallback (reason !== done) finalization containing a promis
     await waitUntil(() => reminderCount(conn) === before + 1, { timeoutMs: 3000, intervalMs: 5 });
     await delay(150);
     assert.equal(reminderCount(conn), before + 1, 'done caption armed exactly one reminder');
+  });
+});
+
+test('integration: task-control calls count only on success - a failed update stays armed and reminds; a successful cancel fulfills the promise', async () => {
+  // Failed update (unknown taskId -> not-found text, ok:false): must NOT count
+  // as a backend action, so the explicit promise still reminds.
+  await withManager(async ({ conn }) => {
+    finalAssistant(conn, '我马上派给后端去处理它。', 'run_watchdog_update_fail');
+    await delay(5);
+    conn.emit('function-call', {
+      callId: 'call_update_fail_1',
+      name: 'concertante_voice_task_update',
+      arguments: JSON.stringify({ taskId: 'vt-does-not-exist', message: '补充说明' }),
+      responseId: 'run_watchdog_update_fail',
+    });
+    await waitUntil(() => conn.submitted.length >= 1, { timeoutMs: 3000, intervalMs: 5 });
+    assert.match(conn.submitted[0].output, /^未找到任务 /);
+    await waitUntil(() => reminderCount(conn) === 1, { timeoutMs: 3000, intervalMs: 5 });
+    await delay(150);
+    assert.equal(reminderCount(conn), 1, 'a failed update never resolves the promise; the reminder fires once');
+  });
+  // Successful cancel of a queued task: ok:true counts as one backend action
+  // and resolves an explicit N=1 promise (no reminder).
+  await withManager(async ({ conn, store }) => {
+    const now = Date.now();
+    await store.upsert({
+      taskId: 'vt-watchdog-cancel-1',
+      delegationId: 'dlg_watchdog_cancel_1',
+      targetSessionId: 's1',
+      targetTitle: '测试会话',
+      objective: 'mock objective',
+      status: 'queued',
+      createdAt: now,
+      updatedAt: now,
+      progress: [],
+    });
+    finalAssistant(conn, '我马上派给后端去取消它。', 'run_watchdog_cancel_ok');
+    await delay(5);
+    conn.emit('function-call', {
+      callId: 'call_cancel_ok_1',
+      name: 'concertante_voice_task_cancel',
+      arguments: JSON.stringify({ taskId: 'vt-watchdog-cancel-1' }),
+      responseId: 'run_watchdog_cancel_ok',
+    });
+    await waitUntil(() => conn.submitted.length >= 1, { timeoutMs: 3000, intervalMs: 5 });
+    assert.match(conn.submitted[0].output, /^已取消/);
+    await delay(250);
+    assert.equal(reminderCount(conn), 0, 'a successful cancel fulfills the explicit promise');
   });
 });

@@ -104,6 +104,8 @@ export const PROFILE_LIMITS = Object.freeze({
 export const OUTPUT_SAMPLE_RATES = Object.freeze([16000, 24000, 48000] as const);
 export const SCENARIO_PRESETS = Object.freeze(['normal', 'eager', 'cautious'] as const);
 export const WAKE_POLICIES = Object.freeze(['speech', 'none'] as const);
+/** Selectable modes for `sessionCreatePermission` (default `'auto'`). */
+export const SESSION_CREATE_PERMISSION_MODES = Object.freeze(['auto', 'workspace-write', 'default'] as const);
 
 const TASK_STATUSES: readonly TaskStatus[] = [
   'queued',
@@ -563,6 +565,19 @@ function checkEnumField<T extends string | number>(
   }
 }
 
+/**
+ * Normalize `sessionCreatePermission`: only the three documented values are
+ * accepted; any missing / illegal value becomes the default `'auto'` (this
+ * field never rejects a settings document).
+ */
+export function normalizeSessionCreatePermission(
+  value: unknown,
+): PluginSettings['sessionCreatePermission'] {
+  return typeof value === 'string' && (SESSION_CREATE_PERMISSION_MODES as readonly string[]).includes(value)
+    ? (value as PluginSettings['sessionCreatePermission'])
+    : 'auto';
+}
+
 function checkNumberRange(value: unknown, field: string, min: number, max: number): void {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
     settingsError(`${field} must be a finite number in ${min}..${max}`);
@@ -696,6 +711,10 @@ export function validateSettings(settings: unknown): void {
     settingsError('timelineReceipts must be a boolean');
   }
 
+  // Unknown / illegal values normalize to the default 'auto' instead of
+  // rejecting the whole document (older files without the field get 'auto').
+  settings.sessionCreatePermission = normalizeSessionCreatePermission(settings.sessionCreatePermission);
+
   const credentials = settings.credentials;
   if (!isRecord(credentials)) settingsError('credentials must be an object');
   for (const [key, entry] of Object.entries(credentials)) {
@@ -783,6 +802,10 @@ function normalizeStoredSettings(raw: unknown): PluginSettings {
         : (isRecord(raw.directTools)
           ? ({ ...defaults.directTools, ...(raw.directTools as UnknownRecord) } as DirectToolSettings)
           : (raw.directTools as DirectToolSettings)),
+    sessionCreatePermission:
+      raw.sessionCreatePermission === undefined
+        ? defaults.sessionCreatePermission
+        : (raw.sessionCreatePermission as PluginSettings['sessionCreatePermission']),
   };
   validateSettings(merged);
   return merged;

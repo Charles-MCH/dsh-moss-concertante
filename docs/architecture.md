@@ -42,22 +42,26 @@
 - **MOSS 上游**：`src/moss/connection.ts` 用 `ws` 自管一条 WSS 连接并实现 MOSS-Live 实时协议（`attach_session`、`session.update`、`media.configure`、`media.output.configure`、`response.*`、`session.delegation.*`、`session.commentary.append` 等）。`@mossai/mosslive` 0.2.0 是 `package.json` 声明的官方 SDK 依赖；`scripts/probe/` 使用其 `connectLive`/`attachDelegation` 做协议探针。令牌只走 MOSS 上游的 `Authorization: Bearer` 头。
 - 只读语音状态流：`src/voice-activity.ts` 从 Manager 既有信号（`onStateChange`/`onAudioOut`/`onRunAudioEnd` 与白名单帧漏斗）派生 `phase` 与正交标志，不持有 PCM/文本/参数；经进程内 Cordis service `mossConcertanteVoice` 与 owner-only SSE `GET /api/moss-concertante/events` 只读发布，远程网关另由 `src/gateway/events.ts` 提供设备 Bearer 鉴权的只读 `GET /events`；完整契约见 [voice-status.md](./voice-status.md)。
 - 语音直供工具与通知入口：`src/direct-tools/` 在用户于设置页勾选后，把少量 DSH/MCP 工具经专用 Agent（guard 白名单）与独立执行器提供给 MOSS 直接调用（默认关闭）；`src/announce/` 提供入站 DSH 工具 `concertante_backend_announce`，让白名单会话的 Agent 让 MOSS 口播一条消息；使用者文档见 [direct-tools.md](./direct-tools.md)。
+- **派发承诺看门狗**：`src/watchdog/dispatch-promise.ts` 是纯状态机，管理器只在权威最终助手字幕（`reason === 'done'`）上布防；检测到承诺派发/声称已派发的中文句子后，若截止时仍没有足够的后台动作，就经既有未绑定 commentary 播报通道提醒一次。只记元数据，不改协议、不改诊断字段（见 §3.8）。
+- **播报去重与长回执**：`ConnectionHub.sendAppend` 对绑定任务的进度/最终回执做内容级去重；超限最终回执尾部换成指向目标会话的提示，`task.result` 保留全文（见 §3.9）。
+- **MOSS 文本模型预检**：`src/moss/chat.ts` 提供与语音链路独立的文本模型客户端，只有手动调用 owner-only RPC `mossLlm.preflight` 时才请求；目前只是连接预检，不改变语音链路（见 §3.10）。
 
 ## 2. 组件与源码索引
 
 | 组件 | 关键文件 | 职责 |
 | --- | --- | --- |
 | 插件入口 | [`src/index.ts`](../src/index.ts) | Cordis `apply(ctx, config)`：构造管理器、启动网关、注册 owner-only RPC 通道、用 `ctx.effect` 统一释放；不读取 `.env`，仅提示到设置页配置 `MOSS_LIVE_API_KEY`。 |
-| 全局管理器 | [`src/manager.ts`](../src/manager.ts) | 通话生命周期（`startCall`/`stopCall`）、设置与凭据对接、MOSS 会话配置与事件翻译、字幕规范化、交互桥/委派/执行器/摘要器/Timeline 的装配、`GatewayHostPort` 实现、诊断复位与落盘、owner RPC 的 `handleRpc`。 |
+| 全局管理器 | [`src/manager.ts`](../src/manager.ts) | 通话生命周期（`startCall`/`stopCall`）、设置与凭据对接、MOSS 会话配置与事件翻译、字幕规范化、交互桥/委派/执行器/摘要器/Timeline 的装配、派发承诺看门狗装配、播报内容去重与最终回执截断、`GatewayHostPort` 实现、诊断复位与落盘、owner RPC 的 `handleRpc`。 |
 | MOSS 上游连接 | [`src/moss/connection.ts`](../src/moss/connection.ts) | 单条受管 WSS：认证/握手、配置、音频收发与预滚/背压、工具调用往返、委派取消、重连退避、转写/响应事件解码、连接层诊断。 |
+| MOSS 文本模型预检 | [`src/moss/chat.ts`](../src/moss/chat.ts) | 与实时通话独立的 OpenAI 兼容文本模型客户端：`GET {baseUrl}/models` 与 `POST {baseUrl}/chat/completions`（固定 `thinking`/`stream:false`），失败只返回机器码；仅由 `mossLlm.preflight` 手动触发，结果只含元数据。 |
 | 委派状态机 + Outbox | [`src/delegation/manager.ts`](../src/delegation/manager.ts) | 把 `session.delegation.created` 转为 `TaskRecord`（绑定当前目标会话快照）；全局串行执行队列；进度/最终回执先写 Outbox 再 `sendAppend`；ack 清理、重连重放、`needs-summary` 触发、取消传播、恢复持久任务。 |
 | 目标会话执行器 | [`src/executor/task-executor.ts`](../src/executor/task-executor.ts)、[`turn-tracker.ts`](../src/executor/turn-tracker.ts) | 在目标会话主代理上下文里发起/等待一个 turn，按事件归属判定结果；处理 `waiting_user`、取消、外源输入降级与 `attributionWarning`；对绑定 turn 动态暴露 `concertante_backend_report_progress`。 |
 | 交互桥 | [`src/interaction.ts`](../src/interaction.ts) | 以 `{prepend:true}` 注册 `user-questions/request` 与 `approval/request` waterfall；只在通话进行且请求来自当前目标会话时接管，PC/手机/MOSS 口述竞速；意图审批固定语义；凭据提醒与展示上限；用请求的 `AbortSignal` 触发 PC 原生取消路径。 |
 | 凭据工具 | [`src/credentials/tools.ts`](../src/credentials/tools.ts) | 两个全局注册工具：`concertante_backend_get_credential({ref})`（仅该 ref 的 `allowBackendModelRead=true` 且非保留 ref 时返回明文）与 `concertante_backend_request_credential({ref, reason})`（记录提醒并经网关广播）。执行时校验开关、调用者与保留 ref。 |
-| 会话/白名单 | [`src/sessions/whitelist.ts`](../src/sessions/whitelist.ts)、[`src/sessions/tools.ts`](../src/sessions/tools.ts)、[`src/sessions/ports.ts`](../src/sessions/ports.ts) | 白名单校验与目标会话可见性；前台语音工具（会话列表/选择/新建、任务、待取回执、回答提问）；DSH 会话/工作区/工具注册端口。 |
+| 会话/白名单 | [`src/sessions/whitelist.ts`](../src/sessions/whitelist.ts)、[`src/sessions/tools.ts`](../src/sessions/tools.ts)、[`src/sessions/task-control-tools.ts`](../src/sessions/task-control-tools.ts)、[`src/sessions/ports.ts`](../src/sessions/ports.ts) | 白名单校验与目标会话可见性；前台语音工具（会话列表/选择/新建、任务、待取回执、回答提问、任务取消/补充）；工作区 v3 适配与显示名回退；语音新建会话的权限应用；DSH 会话/工作区/工具注册端口。 |
 | 摘要器与 Timeline | [`src/summarizer.ts`](../src/summarizer.ts)、[`src/timeline.ts`](../src/timeline.ts) | 旧回执（无法再实时 append 的委派）生成极简摘要；仅在 Timeline 投影可用且开关开启时产生自动回执。 |
 | 持久化 | [`src/store.ts`](../src/store.ts) | JSON 原子写、目录级进程锁、滚动上限、损坏恢复、令牌（哈希）、转写 JSONL、诊断文件、Outbox、摘要与设置。 |
-| RPC 控制面 | [`src/rpc.ts`](../src/rpc.ts) | 解析 `/moss-concertante` 端点；owner 校验；设置/凭据/令牌/配对二维码/网关候选/语音列表/校验/试听/交互应答/通话控制；`state` 附带 `recentTranscript`。 |
+| RPC 控制面 | [`src/rpc.ts`](../src/rpc.ts) | 解析 `/moss-concertante` 端点；owner 校验；设置/凭据/令牌/配对二维码/网关候选/语音列表/校验/试听/交互应答/通话控制；`mossLlm.preflight` / `mossLlm.status`；`state` 附带 `recentTranscript`。 |
 | 音频票与网关运行时 | [`src/gateway/audio-tickets.ts`](../src/gateway/audio-tickets.ts)、[`runtime.ts`](../src/gateway/runtime.ts)、[`auto-token.ts`](../src/gateway/auto-token.ts)、[`pairing.ts`](../src/gateway/pairing.ts)、[`tailscale.ts`](../src/gateway/tailscale.ts) | 进程内一次性回环 audio ticket；网关绑定状态与一次性自动令牌明文；配对内容与校验；Tailscale 地址候选探测。 |
 | 远程网关 | [`src/gateway/server.ts`](../src/gateway/server.ts)、[`ports.ts`](../src/gateway/ports.ts) | 回环/可选 Tailscale 双监听、HTTP 端点、`/audio` WS、令牌校验与吊销事件、配对兑换、握手快照、每连接静音、上行仲裁、下行音频队列与背压、`client-diagnostics` 白名单校验与转发、诊断计数。 |
 | 桌面客户端 | [`client/index.ts`](../client/index.ts)、[`overlay.ts`](../client/overlay.ts)、[`settings.ts`](../client/settings.ts)、[`audio.ts`](../client/audio.ts)、[`store.ts`](../client/store.ts)、[`api.ts`](../client/api.ts)、[`pairing.ts`](../client/pairing.ts)、[`qrcode.ts`](../client/qrcode.ts) | 注册 `shell.overlay` 浮层与 `settings.section` 设置页；通过 `connection.rpc` 取状态/设置/交互/凭据/令牌；本机音频（AudioWorklet 上行、AudioContext 下行、audio ticket）；纯 JS 二维码渲染。 |
@@ -113,9 +117,10 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 2. **任务队列**：委派进入全局串行等待队列（上限内的等待任务；超出直接以失败终态回执）；每个任务生成 `TaskRecord`（`taskId`、`delegationId`、`targetSessionId`/标题、`objective`、状态 `queued → running → waiting_user/waiting_credential → completed/failed/cancelled/ambiguous`、进度、结果/不确定原因）。
 3. **执行**：`TaskExecutor` 通过 `sessionController` 在目标会话的主代理上下文提交用户消息并等待该 turn；通过 `TurnTracker` 观察事件归属（按 turn/消息 id），不借用其它 turn 的文本；`waiting_user` 时联动交互桥；取消经 `delegation-cancelled`/signal 传播；异常或外源输入只会降级为 `completed + attributionWarning` 或带不确定原因的结果。
 4. **进度上报**：仅在任务执行期间对绑定的 Agent turn 动态可见 `concertante_backend_report_progress`（其余时间回收）；工具回调由 Host 做 agent/turn 归属硬鉴权，给内容加来源前缀并截断到上限；结果以最终 commentary append 发送。
-5. **Outbox 与 append**：进度/最终（`thinking`/`commentary`/`final`）回执**先**写入 `outbox.json`（含 `eventId`、`delegationId`、内容、状态），再调用 `connection.sendAppend`（MOSS `session.commentary.append`/`session.thinking.append`）；内容按 2000 Unicode 码点截断，空内容不发送；`append-acked` 移除帧；`content_too_long` 截断重试一次；`delegation_terminal`/`unknown_delegation_id` 丢弃该委派未送达帧。
+5. **Outbox 与 append**：进度/最终（`thinking`/`commentary`/`final`）回执**先**写入 `outbox.json`（含 `eventId`、`delegationId`、内容、状态），再调用 `connection.sendAppend`（MOSS `session.commentary.append`/`session.thinking.append`）；内容按 2000 Unicode 码点截断：Outbox 中的非最终 append（进度帧与「任务已创建」回执）超限时以 `…（已截断）` 结尾，最终回执超限时尾部换成指路提示（见 §3.9），空内容不发送；`append-acked` 移除帧；`content_too_long` 截断重试一次；`delegation_terminal`/`unknown_delegation_id` 丢弃该委派未送达帧。
 6. **断线与会话边界**：同一 MOSS 会话重连（`reconnected {sameSession:true}`）按 `createdAt` 升序用原 `eventId` 重放未确认帧；`sameSession:false`/会话改变时不重放旧委派帧，保留为待取回执并触发 `needs-summary`；摘要器（可选择 provider/model，需云端同意）生成极简摘要存入 `summaries.json`。新会话中 MOSS 通过只读前台工具 `concertante_voice_pending_receipts` 取回摘要，语音前台再用 `session.commentary.append` 播报。
 7. **工具面**：前台工具固定为 8 个（`concertante_voice_sessions`、`concertante_voice_session_select`、`concertante_voice_session_create`、`concertante_voice_tasks`、`concertante_voice_pending_receipts`、`concertante_voice_answer_question`、`concertante_voice_task_cancel`、`concertante_voice_task_update`）；MOSS 公开协议不支持客户端主动创建委派，Host 只能接收 `session.delegation.created` 并执行，不能伪造入站委派帧。
+8. **播报去重与截断**：`ConnectionHub.sendAppend` 对绑定任务的回执做内容级去重，被抑制的帧立即 resolve 且仍留在 Outbox；最终回执超限时尾部改为指路提示（见 §3.9）。
 
 ### 3.5 交互、审批与凭据
 
@@ -125,6 +130,44 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 - **双端竞速与 PC 卡片关闭**：交互桥在 `next()` 前把下游 `request.signal` 换成自管分支信号；手机/MOSS 先答时 abort 该分支，通过 DSH 既有 cancel 帧链路关闭 PC 原生卡片（依赖可写的 `signal`，冻结对象时降级跳过）。PC 先答时手机轮询不到该交互、已打开的卡片收到 resolved 后关闭。
 - **凭据**：`MOSS_LIVE_API_KEY` 只从 DSH 凭据服务读取并在 MOSS 上游 `Authorization` 头使用；设置页 `credentials.set` 写入，读取不回显。用户凭据保存在 DSH 凭据服务，`credentials.<ref>.allowBackendModelRead` 默认关闭。模型可调用两个受控工具：`concertante_backend_get_credential` 仅在开关开启、ref 合法且非保留 ref 时返回明文；`concertante_backend_request_credential` 只记录提醒（ref + 清洗后的 reason）并经网关广播 `credential-request`，不返回明文；提醒在保存/开启可读/删除/忽略/过期时以 `credentialRequestResolved` 清除。凭据明文不进入 MOSS、语音、转写、字幕、日志。
 - **摘要器**：`settings.summarizer` 指定 provider/model 或跟随 `ctx.agentDefaultModel`；调用前必须 `summarizerCloudConsent` 显式同意（设置页保存）。仅当 DSH provider 元数据显式标记为 on-device 时可豁免；当前 DSH 无此字段，因此所有模型都要同意。未同意或失败时用固定模板降级；调用经 `ctx.llm` 一次性完成，不创建隐藏会话。
+
+### 3.6 工作区、显示名与语音新建会话权限
+
+- **工作区 v3**：DSH 0.4.0-alpha.1 起 `Workspace` 不再带 `path`/`status()`（工作区存储 v3，rc.1 同样使用）；目录经 `ctx.workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)` 读取。**归属只看 `sessionIds` 成员关系**，允许多个工作区共享同一目录；`path` 仅作为 legacy 形状（0.3.x、本地 pre-tag 树、测试夹具）保留，`workspaceOfSession` 的 `cwd` 兜底也只对带 `path` 的 legacy 记录生效。`resolveWorkspaceDirectory` 防御式解析：服务/方法缺失、抛错或空串都返回 `undefined`，不影响列表与工具。
+- **显示名回退链**：解析目录 basename → `title` → 会话 `cwd` basename（仅未命中工作区的会话）→ id 前 8 码点 → `(未命名工作区)`；所有候选统一清洗（折叠空白、去控制符、`（` `）` `、` 换空格、≤80 码点）。`deriveWorkspaces` 只派生拥有可见会话的工作区（会话新建的候选派生包含白名单内的空白会话），`base` 必非空、`path` 可选；`concertante_voice_session_create` 的候选与 owner RPC `sessions.list` 都使用该显示名。
+- **语音新建会话的权限**（`settings.sessionCreatePermission`，默认 `auto`）：`concertante_voice_session_create` 只在**白名单写入成功且写后中止检查通过之后**、只对**刚创建的那个会话**调用宿主权限预设服务（`permissionPresets.setPreset`，经 `ctx.get('permissionPresets')` 或 `ctx.permissionPresets` 装配）；任何失败/中止路径都不碰权限。三选一：`auto`（先试 DSH 实验性 Auto review，不可用/失败降级「工作区内修改」，再失败沿用会话默认）、`workspace-write`（只试工作区内修改）、`default`（完全不调用权限端口）。成功句后追加「权限模式：…」；缺失/抛错的宿主权限端口不会让新建失败。
+- **自动审查的安全含义**：Auto review 不使用文件沙箱，采用 Full access（`danger-full-access`）沙箱值 + `ask` 审批策略，由模型在每次工具调用前审查，被拒绝的调用交由用户批准；会消耗额外 token，属实验性功能。这是 DSH 侧预设的语义，插件只是把刚创建的会话切到该预设。
+
+### 3.7 任务取消与补充
+
+- 前台工具 `concertante_voice_task_cancel` 与 `concertante_voice_task_update` 接受真实 `taskId`（形如 `vt-…`）或该任务完整的 `delegationId`（形如 `dlg_…`）别名，解析后统一以真实 `taskId` 执行与回写。多条记录共享同一 `delegationId` 时非墓碑优先、`updatedAt` 最新者优先，并列不猜（按未找到处理）。白名单外的任务 fail-closed：按未找到处理，不泄露目标/标题。
+- **未找到**：内联最多 3 条可见活动任务候选，只含 `taskId`、状态与会话标题，整段不超过 600 码点；超限时先缩短标题再裁掉较旧的候选。
+- **终态与 `ambiguous`**：在固定句后追加「当前可补充/可取消的任务：…」，候选同样最多 3 条且**排除当前任务**。
+- **取消**：排队中的任务直接撤出队列；正在执行的任务先本地取消，再等待至多 3 秒确认，只有记录到 `cancelled` 才返回「已取消」，否则返回「正在停止，尚未确认」。
+- **更新**：有开放轮次时经 `agent.steer()` 把补充送进该轮，消息来源使用专用 kind `concertante-voice-update`（旧值 `moss-voice-update` 仍按本任务上下文兼容）；路由前做脱敏。发送前后都做实时轮次校验：run 未请求取消、状态仍活跃、`live.status === 'running'`、轮次边界为 open，并防御性读取 `live.phase`（维护中或已中止的运行阶段一律拒绝）。排队中的任务把补充并入目标（`【用户补充】`），开始时生效。
+- 列表提示：`concertante_voice_tasks` 新增一句——要补充或取消请用状态为进行中（运行中、排队中或等待审批/回答）的 `taskId`。
+
+### 3.8 派发承诺看门狗
+
+- **布防时机**：只对权威最终助手字幕（`output.transcript.done`，`reason === 'done'`）布防；打断/回退字幕不布防。检测显式派发词与宽泛承诺词（一起办/我来办/马上办…）。宽泛承诺还要求同句带后端意图（后端/后台/任务/会话/派/交给/它/他）；若本轮已有前台工具调用则不布防，承诺后出现任何前台工具调用即视为已处理；显式派发词场景下工具调用只顺延截止时间，不会豁免提醒。
+- **降级与跳过**：过去式标记（刚才/之前/上次/昨天/前天/那时）只有在紧邻派发词（≤8 码点且中间无标点）时才把承诺降级为「已派」；承诺词后出现完成体（了/过）时同样降级为 claim；否定/疑问整句跳过。claim 模式另有 120 秒内已派/已建任务或存在非终态任务的证据豁免。
+- **件数**：只认任务单位（数词 + 可选量词 + 任务/件事/事情/工作/活儿/活），上限 5；松散数量词不计数。
+- **动作**：委派创建 + 成功的取消/更新工具调用（成功以工具固定输出为准，含排队并入与「已对任务…发出取消指令」）；统计窗口从承诺前 15 秒到截止时刻。截止时若不足，只提醒一次：0 个用固定句，`0 < count < N` 用带数量的句子。
+- **提醒节流与投递**：每个承诺只提醒一次（投递失败也只尝试一次）；两次提醒至少间隔 30 秒（顺延不丢弃）；没有每通电话上限；单槽，新承诺顶替旧的。提醒经既有未绑定 commentary 通道口播，不进 Outbox；只记元数据（时间/种类/原因/是否送达），不记录字幕正文，也不新增诊断字段。
+
+### 3.9 播报去重、长回执与审批通知
+
+- **内容级去重**：`ConnectionHub.sendAppend` 对绑定任务（非空 `delegationId`）的进度/最终回执按 `delegationId + final|progress + 规范化文本` 去重，**整个任务生命周期**内同键只送一次（内存；24 小时按不活跃时间的安全 TTL；4096 条 LRU）。
+- **重放语义**：按 `eventId` 区分——真正送过的帧重放（Outbox 重试或同会话重连）绕过内容去重再送一次；被抑制过的帧重放仍抑制。被抑制的帧立即 resolve（不阻塞 Outbox 串行链）且仍留在 Outbox，不改变 ack/重放语义。
+- **豁免与开关**：豁免「任务已创建」回执、提问通知、审批通知与无任务绑定的播报（如看门狗提醒、问候）；总开关为 `SPEECH_DEDUP_ENABLED`（默认开）。审批通知不做合并或去重。
+- **最终回执截断**：最终回执仍受 2000 码点上限；超限时尾部换成指路提示「……（回执较长已截断，完整结果在目标会话《标题》里）」，提示内的标题会清洗并截断，无标题时回退会话 id 前 8 码点或通用提示；`task.result` 保留全文。Outbox 中的非最终 append（进度帧与「任务已创建」回执）超限时以 `…（已截断）` 结尾（实现见 `src/delegation/manager.ts` 与 `src/manager.ts`）。
+
+### 3.10 MOSS 文本模型预检（仅连接预检）
+
+- **客户端**：`src/moss/chat.ts` 是独立于实时通话的 OpenAI 兼容文本模型客户端，客户端本身不读 `.env`、不落盘、不记日志。默认 `baseUrl = https://api.moss.cn/v1`、模型 `nex-n2.6`；`POST {baseUrl}/chat/completions` 固定 `thinking:{type:'enabled'}`、`stream:false`，可带 `response_format:{type:'json_object'}`；`GET {baseUrl}/models` 列出模型。与语音共用同一把 `MOSS_LIVE_API_KEY`，key 只出现在 `Authorization: Bearer` 头。
+- **校验**：`baseUrl` 只允许 `https`，或回环地址（`127.0.0.1`/`localhost`/`::1`）上的 `http`；拒绝 userinfo；响应体上限 1 MiB。失败一律返回机器码：`http-<status>`/`timeout`/`network`/`bad-json`/`empty-content`/`missing-key`/`bad-config`（预检另有 `model-not-visible`）。不返回上游正文、提示词、模型输出或 key。
+- **控制面**：owner-only 只读 RPC `mossLlm.preflight` 依次执行 `GET /models` 与一次最小 JSON chat 预检（单飞），`mossLlm.status` 返回最近一次完成结果（仅内存；未运行过为 `{ok:false, errorCode:'not-run'}`），结果只含 `baseUrl`、`model`、`modelVisible`、`chatOk`、延迟、用量、`finishReason`、`errorCode` 等元数据。设置页「MOSS 凭据」卡片提供「文本模型连接测试」按钮。
+- **仅手动触发**：**启动时不发任何请求**，只有点按钮或调用端点才发；预检不触碰实时通话与播报帧。**目前只是连接预检，语音链路行为未改变**；「去重/压缩会话」「看门狗会话」是后续方向（规划中，尚未实现）。
 
 ## 4. 存储目录与原子写
 
@@ -159,12 +202,13 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 5. **授权**：审批必须由人明确点选；意图审批只能提交固定原子决定；MOSS 输出、播放回执、字幕、HTTP 应答形状校验都不能替代用户批准。
 6. **最小化与同意**：`instructions` 只含回答规则/风格/操作规则；摘要器所有 provider 都需云同意；未同意用固定模板；诊断仅计数/状态/ASCII 枚举。
 7. **插件数据**：Android 侧设备令牌在 Keystore 保护的 `EncryptedSharedPreferences`（`moss_concertante_secure`）中，备份/迁移排除；无明文回退（不可用时仅内存并警告）；日志不记录令牌/凭据/音频/转写。
+8. **实验性权限与预检**：语音新建会话可选 Auto review（无文件沙箱、Full access + `ask`，模型逐次审查，消耗额外 token，实验性）；`mossLlm.preflight` 只在手动调用时使用 `MOSS_LIVE_API_KEY` 访问文本模型端点，结果只含元数据，启动时不发请求。
 
 ## 6. 关键目录索引
 
 | 路径 | 说明 |
 | --- | --- |
-| [`src/`](../src/) | Host 插件（TypeScript）。入口 `index.ts`；生命周期与装配 `manager.ts`；上游 `moss/`；委派 `delegation/`；执行 `executor/`；交互 `interaction.ts`；凭据工具 `credentials/`；白名单与会话工具 `sessions/`；网关 `gateway/`；RPC `rpc.ts`；存储 `store.ts`；摘要/Timeline `summarizer.ts`/`timeline.ts`。 |
+| [`src/`](../src/) | Host 插件（TypeScript）。入口 `index.ts`；生命周期与装配 `manager.ts`；上游 `moss/`（含文本模型预检 `moss/chat.ts`）；委派 `delegation/`；执行 `executor/`；交互 `interaction.ts`；凭据工具 `credentials/`；白名单与会话工具 `sessions/`（含任务取消/补充 `sessions/task-control-tools.ts`）；派发承诺看门狗 `watchdog/`；网关 `gateway/`；RPC `rpc.ts`；存储 `store.ts`；摘要/Timeline `summarizer.ts`/`timeline.ts`。 |
 | [`client/`](../client/) | 桌面浮层、设置页、本机音频、二维码、RPC 封装、i18n 绑定；`__tests__/` 为客户端单测。 |
 | [`android/`](../android/) | 原生 Android 客户端工程与说明（[`android/README.md`](../android/README.md)）。 |
 | [`test/`](../test/) | Host/网关/委派/客户端逻辑的 `node:test` 测试；`helpers/` 为 mock DSH / mock MOSS 服务。 |
@@ -172,7 +216,7 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 | [`docs/`](./) | [`DETAIL.md`](./DETAIL.md)（功能/设置/安全/限制）、[`client-protocol.md`](./client-protocol.md)（协议公开契约）、[`architecture.md`](./architecture.md)（本文）。 |
 | [`locale/`](../locale/) | `zh.json` / `en.json` 桌面端文案。 |
 | [`cordis.patch.yml`](../cordis.patch.yml) | DSH bundle 的插件条目（`id: moss-concertante`，`name: dsh-moss-concertante`）。 |
-| [`package.json`](../package.json) | 版本 `0.0.1`、`engines`、`dsh.bundle.patch`/`dsh.client` 声明、依赖与脚本；`private: true`。 |
+| [`package.json`](../package.json) | 版本号、`engines`（`dsh: ^0.4.0-alpha.1`）、`dsh.bundle.patch`/`dsh.client` 声明、依赖与脚本；`private: true`。 |
 | [`icon.svg`](../icon.svg) | 插件图标。 |
 | [`LICENSE`](../LICENSE) | MIT（保留两行版权署名）。 |
 | [`CHANGELOG.md`](../CHANGELOG.md)、[`SECURITY.md`](../SECURITY.md) | 版本记录与安全报告说明。 |
@@ -180,6 +224,12 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 ## 7. 相关文档
 
 - [DETAIL.md](./DETAIL.md)：面向用户的功能、设置页、安全边界与已知限制。
+- [direct-tools.md](./direct-tools.md)：语音直供工具、入站通知 `concertante_backend_announce` 与相关诊断。
 - [client-protocol.md](./client-protocol.md)：网关 HTTP/WS 契约、错误码、背压、重连、`client-diagnostics` 字段表。
 - [android/README.md](../android/README.md)：Android 构建、配对兑换、界面、音频焦点/门控/增益与已知限制。
 - [README.md](../README.md) / [README.en.md](../README.en.md)：安装/快速开始、能力对比与致谢。
+
+## 8. 兼容性
+
+- `engines.dsh` 为 `^0.4.0-alpha.1`（peer 依赖 `@deepseek-ai/dsh-tools` 同为 `^0.4.0-alpha.1`）；已在 DSH `0.4.0-rc.1` 上核验插件加载与主要接口。
+- 工作区适配使用 DSH 0.4.0 起的工作区存储 v3（自 `0.4.0-alpha.1` 起）；更早的 0.3.x 记录只作为 legacy 形状兼容，不是受支持的运行时。

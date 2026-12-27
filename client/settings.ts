@@ -73,7 +73,7 @@ import {
 } from './direct-tools';
 import { useCollapsedPref } from './prefs';
 import { h, React, type ReactElement, type ReactNode } from './react';
-import type { VoiceApi, VoicePreviewResult } from './api';
+import type { MossLlmPreflightResult, VoiceApi, VoicePreviewResult } from './api';
 import {
   gatewayAudioUrls,
   parsePairingText,
@@ -93,6 +93,7 @@ import type {
   GatewayCandidates,
   PluginSettings,
   ProfileLimits,
+  SessionCreatePermissionMode,
   SessionsView,
   SettingsView,
   SettingsUpdateResult,
@@ -477,13 +478,80 @@ function WhitelistCard({ api, store, t, reload, sessions }: CardProps & { sessio
 }
 
 /* -------------------------------------------------------------------------- */
+/* Voice-created session permission                                            */
+/* -------------------------------------------------------------------------- */
+
+function SessionPermissionCard({ api, store, t, reload, settings }: CardProps & { settings: SettingsView | null }): ReactElement {
+  const stored: SessionCreatePermissionMode = settings?.settings.sessionCreatePermission ?? 'auto';
+  const [mode, setMode] = React.useState<SessionCreatePermissionMode>(stored);
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState<Message | null>(null);
+  const initialized = React.useRef(settings !== null);
+
+  React.useEffect(() => {
+    if (initialized.current || settings === null) return;
+    initialized.current = true;
+    const next = settings.settings.sessionCreatePermission;
+    if (next === 'auto' || next === 'workspace-write' || next === 'default') setMode(next);
+  }, [settings]);
+
+  const save = async (): Promise<void> => {
+    setBusy(true);
+    setMessage(null);
+    const result = await store.run('settings.set', () => api.setSettings({ sessionCreatePermission: mode }));
+    await reload('settings');
+    setBusy(false);
+    setMessage(
+      result.ok
+        ? { tone: 'success', text: t('settings.sessionPermission.saved') }
+        : { tone: 'danger', text: t('settings.saveFailed', { message: result.message }) },
+    );
+  };
+
+  return h(
+    Card,
+    { title: t('settings.sessionPermission.title'), description: t('settings.sessionPermission.desc') },
+    h(
+      Field,
+      { label: t('settings.sessionPermission.label'), htmlFor: 'mlg-session-permission' },
+      h(
+        Select,
+        {
+          id: 'mlg-session-permission',
+          value: mode,
+          ariaLabel: t('settings.sessionPermission.label'),
+          onChange: (next: string) => {
+            if (next === 'auto' || next === 'workspace-write' || next === 'default') setMode(next);
+          },
+        },
+        h('option', { value: 'auto' }, t('settings.sessionPermission.option.auto')),
+        h('option', { value: 'workspace-write' }, t('settings.sessionPermission.option.workspaceWrite')),
+        h('option', { value: 'default' }, t('settings.sessionPermission.option.default')),
+      ),
+    ),
+    h('div', { className: 'mlg-small mlg-secondary' }, t('settings.sessionPermission.autoHint')),
+    h(
+      'div',
+      { className: 'mlg-row' },
+      h(Button, { variant: 'primary', busy, onClick: () => void save() }, t('settings.sessionPermission.save')),
+    ),
+    h(Feedback, { message }),
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* MOSS credential                                                             */
 /* -------------------------------------------------------------------------- */
+
+/** Client-side cap for one text-model preflight RPC (a hung panel settles after ~45 s). */
+const LLM_PREFLIGHT_CLIENT_TIMEOUT_MS = 45_000;
 
 function MossCredentialCard({ api, store, t, reload, credentials }: CardProps & { credentials: CredentialEntry[] }): ReactElement {
   const [value, setValue] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState<Message | null>(null);
+  const [llmBusy, setLlmBusy] = React.useState(false);
+  const [llmMessage, setLlmMessage] = React.useState<Message | null>(null);
   const entry = credentials.find((candidate) => candidate.ref === MOSS_KEY_REF);
   const writable = entry?.writable !== false;
 
@@ -513,6 +581,47 @@ function MossCredentialCard({ api, store, t, reload, credentials }: CardProps & 
         ? { tone: 'success', text: t('settings.moss.deleted') }
         : { tone: 'danger', text: t('common.error', { message: result.message }) },
     );
+  };
+
+  const testLlm = async (): Promise<void> => {
+    setLlmBusy(true);
+    setLlmMessage(null);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller === null
+      ? null
+      : setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {
+          /* already aborted */
+        }
+      }, LLM_PREFLIGHT_CLIENT_TIMEOUT_MS);
+    let result: ApiResult<MossLlmPreflightResult>;
+    try {
+      result = await store.run('mossLlm.preflight', () => api.mossLlmPreflight(controller?.signal));
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    setLlmBusy(false);
+    if (!result.ok) {
+      setLlmMessage({ tone: 'danger', text: t('settings.moss.testFailed', { code: result.code }) });
+      return;
+    }
+    const preflight = result.value;
+    if (preflight.ok) {
+      setLlmMessage({
+        tone: 'success',
+        text: t('settings.moss.testOk', {
+          model: preflight.model,
+          latency: Math.round(preflight.latencyMs?.chat ?? 0),
+        }),
+      });
+    } else {
+      setLlmMessage({
+        tone: 'danger',
+        text: t('settings.moss.testFailed', { code: preflight.errorCode ?? 'unknown' }),
+      });
+    }
   };
 
   return h(
@@ -554,6 +663,12 @@ function MossCredentialCard({ api, store, t, reload, credentials }: CardProps & 
         t('settings.moss.delete'),
       ),
     ),
+    h(
+      'div',
+      { className: 'mlg-row mlg-wrap' },
+      h(Button, { busy: llmBusy, disabled: entry?.configured !== true || busy, onClick: () => void testLlm() }, t('settings.moss.testLlm')),
+    ),
+    h(Feedback, { message: llmMessage }),
     h(Feedback, { message }),
   );
 }
@@ -2928,6 +3043,7 @@ export function createSettingsSection({ api, store, t }: SettingsDeps): (props: 
       h(StatusCard, { ...shared, credentials: data.credentials }),
       h(CredentialRequestsCard, { ...shared }),
       h(WhitelistCard, { ...shared, sessions: data.sessions }),
+      h(SessionPermissionCard, { ...shared, settings: data.settings }),
       h(MossCredentialCard, { ...shared, credentials: data.credentials }),
       h(UserCredentialsCard, { ...shared, credentials: data.credentials }),
       h(TokensCard, { ...shared, tokens: data.tokens }),

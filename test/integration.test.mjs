@@ -5876,3 +5876,85 @@ test('resume-owner guard E2E: same-owner resume is rejected by the server with a
     await closeOwnershipFixture(manager, mock, dir);
   }
 });
+
+/* -------------------------------------------------------------------------- */
+/* v3 workspace shape (DSH 0.4.0-alpha.1+): manager sessions.list names       */
+/* -------------------------------------------------------------------------- */
+
+test('v3 workspace shape (DSH 0.4.0-alpha.1+): RPC sessions.list names every workspace without empty names', async () => {
+  await withTempStore(async (store) => {
+    const dsh = createMockDsh({
+      allowed: ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 'abcdefgh-1234'],
+      archivedSessionIds: ['s6'],
+      sessions: [
+        { sessionId: 's1', title: '一', cwd: 'D:\\elsewhere', updatedAt: 10 },
+        { sessionId: 's2', title: '二', cwd: 'D:\\shared', updatedAt: 20 },
+        { sessionId: 's3', title: '三', cwd: 'D:\\shared\\cwdonly', updatedAt: 30 },
+        { sessionId: 's4', title: '四', cwd: 'D:\\shared', updatedAt: 40 },
+        { sessionId: 's5', title: '五', updatedAt: 50 },
+        { sessionId: 's6', title: '六', cwd: 'D:\\shared', updatedAt: 60 },
+        { sessionId: 's7', title: '七', cwd: 'D:\\pair\\cwd-two', updatedAt: 70 },
+        { sessionId: 'abcdefgh-1234', title: '裸会话', updatedAt: 80 },
+      ],
+      // Synthetic defensive state: real DSH 0.4.0-alpha.1+ (rc.1) rejects a
+      // workspace whose default environment is unknown at startup. One
+      // environment id per workspace, as real rc.1 enforces.
+      workspaces: [
+        { id: 'ws-dir', title: 'Title Ignored', defaultEnvironmentId: 'env-ok', sessionIds: ['s1'] },
+        { id: 'ws-title', title: '  Fallback Title  ', defaultEnvironmentId: 'env-missing', sessionIds: ['s2'] },
+        { id: 'ws-blank-title', title: '   ', defaultEnvironmentId: 'env-missing', sessionIds: ['s3', 's7'] },
+        { id: 'ws-nodir', title: '', defaultEnvironmentId: 'env-missing', sessionIds: ['s5', 's6'] },
+        { id: 'ws-secret', title: 'Secret', defaultEnvironmentId: 'env-secret', sessionIds: ['secret1'] },
+      ],
+      workspaceEnvironments: { 'env-ok': 'D:\\work\\resolved-dir', 'env-secret': 'D:\\work\\secret' },
+    });
+    const fake = createFakeCtx(dsh);
+    const manager = new GlobalVoiceManager({ ctx: fake.ctx, store });
+    await manager.ensureReady();
+    const res = await manager.handleRpc('sessions.list', {}, new AbortController().signal, OWNER);
+    assert.equal(res.ok, true, JSON.stringify(res));
+    const byId = Object.fromEntries(res.value.available.map((entry) => [entry.sessionId, entry]));
+
+    // Resolved directory basename beats the workspace title; membership ignores cwd.
+    assert.equal(byId.s1.workspace, 'resolved-dir');
+    assert.equal(byId.s1.workspaceId, 'ws-dir');
+    // Environment unknown -> trimmed title.
+    assert.equal(byId.s2.workspace, 'Fallback Title');
+    assert.equal(byId.s2.workspaceId, 'ws-title');
+    // Attributed session with blank title + unknown environment -> workspace
+    // id prefix, never its own cwd.
+    assert.equal(byId.s3.workspace, 'ws-blank');
+    assert.equal(byId.s3.workspaceId, 'ws-blank-title');
+    // M1: another member of the same workspace with a different cwd shows the
+    // exact same name (the workspace's, not the session cwd's).
+    assert.equal(byId.s7.workspace, byId.s3.workspace);
+    assert.equal(byId.s7.workspaceId, 'ws-blank-title');
+    // No membership in v3 -> no workspaceId; cwd basename keeps the name non-empty.
+    assert.equal(byId.s4.workspace, 'shared');
+    assert.equal('workspaceId' in byId.s4, false);
+    // No directory, no title, no cwd -> id prefix.
+    assert.equal(byId.s5.workspace, 'ws-nodir');
+    assert.equal(byId.s5.workspaceId, 'ws-nodir');
+    // N4: a session without a workspace and without a cwd shows the first 8
+    // code points of its session id, never an empty string.
+    assert.equal(byId['abcdefgh-1234'].workspace, 'abcdefgh');
+    assert.equal('workspaceId' in byId['abcdefgh-1234'], false);
+
+    // Archived member is excluded from both lists; every returned name is non-empty.
+    assert.equal('s6' in byId, false);
+    assert.equal(res.value.sessions.some((entry) => entry.sessionId === 's6'), false);
+    for (const entry of res.value.available) {
+      assert.equal(typeof entry.workspace, 'string');
+      assert.ok(entry.workspace.trim().length > 0, `session ${entry.sessionId} workspace must be non-empty`);
+    }
+    for (const entry of res.value.sessions) {
+      assert.ok(entry.workspace.trim().length > 0, `session ${entry.sessionId} workspace must be non-empty`);
+    }
+    // Both lists surface the same v3 display names.
+    const listedById = Object.fromEntries(res.value.available.map((entry) => [entry.sessionId, entry.workspace]));
+    assert.equal(listedById.s1, 'resolved-dir');
+    assert.equal(listedById.s2, 'Fallback Title');
+    assert.equal(listedById.s3, 'ws-blank');
+    assert.equal(listedById.s7, 'ws-blank');
+  });
+});

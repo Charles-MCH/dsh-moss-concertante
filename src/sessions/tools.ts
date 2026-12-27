@@ -8,7 +8,7 @@
  * `execute` always resolves to the function_call_output string and reports
  * failures as clear Chinese text instead of throwing.
  */
-import type { TaskRecord } from '../types.js';
+import type { SessionCreatePermissionMode, TaskRecord } from '../types.js';
 import type {
   AskUserQuestionItem,
   MossFunctionTool,
@@ -246,6 +246,124 @@ export const dsh_session_select: MossFunctionTool = {
 /* dsh_session_create                                                         */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Default permission mode applied to sessions created by
+ * `concertante_voice_session_create`. This is only the fallback value: the
+ * effective mode is the owner's `sessionCreatePermission` setting read from
+ * `ctx.settings` (a missing/throwing settings getter or any illegal value
+ * falls back to this default). It is no longer an unconditional switch.
+ *
+ * - `'auto'`: try DSH's experimental Auto review preset, degrade to
+ *   `'workspace-write'`, then keep the session default.
+ * - `'workspace-write'`: never attempt `auto`; explicitly try
+ *   `'workspace-write'`, else keep the session default.
+ * - `'default'`: never call the permission port at all.
+ */
+export const SESSION_CREATE_PERMISSION_MODE: SessionCreatePermissionMode = 'auto';
+
+/** Normalize a raw mode value; missing/illegal values become the default `'auto'`. */
+function normalizeSessionCreatePermissionMode(value: unknown): SessionCreatePermissionMode {
+  return value === 'workspace-write' || value === 'default' ? value : SESSION_CREATE_PERMISSION_MODE;
+}
+
+/** Read the owner's setting from `ctx.settings`; missing/throwing port or illegal value -> `'auto'`. */
+function readSessionCreatePermissionMode(
+  ctx: Partial<Pick<SessionToolContext, 'settings'>>,
+): SessionCreatePermissionMode {
+  try {
+    const settings = ctx.settings;
+    const getter = settings?.getSessionCreatePermission;
+    if (typeof getter !== 'function') return SESSION_CREATE_PERMISSION_MODE;
+    return normalizeSessionCreatePermissionMode(getter.call(settings));
+  } catch {
+    return SESSION_CREATE_PERMISSION_MODE;
+  }
+}
+
+/**
+ * Apply the create-time permission to the ONE session this tool just created.
+ *
+ * The mode comes from `ctx.settings.getSessionCreatePermission()` unless the
+ * optional `mode` override is given (tests); a missing/throwing getter or an
+ * illegal value resolves to the default `'auto'`.
+ *
+ * Never throws and never fails creation:
+ * - `'default'`: return the default-kept sentence WITHOUT touching the
+ *   permission port (zero calls, not even a property read).
+ * - `'auto'`: probe `permissionPresets.names.includes('auto')` (DSH appends
+ *   `auto` only while the Auto review integration is live) and call
+ *   `setPreset({ sessionId, preset: 'auto' })`; when Auto is unavailable, the
+ *   port is missing, or the switch throws (or reports a different
+ *   `currentValue`), explicitly try `setPreset('workspace-write')`.
+ * - `'workspace-write'`: never attempt `auto`, only try
+ *   `setPreset('workspace-write')`.
+ * - If an explicit switch cannot be made, leave the session on the profile
+ *   default and say so.
+ *
+ * Only `sessionId` (the freshly created session) is ever passed to the port;
+ * no other session, including the current target, is touched.
+ *
+ * @returns the mode sentence appended after the original success sentence.
+ */
+export async function applySessionCreatePermission(
+  ctx: Pick<SessionToolContext, 'permissions'> & Partial<Pick<SessionToolContext, 'settings'>>,
+  sessionId: string,
+  mode?: SessionCreatePermissionMode,
+): Promise<string> {
+  const effectiveMode =
+    mode === undefined ? readSessionCreatePermissionMode(ctx) : normalizeSessionCreatePermissionMode(mode);
+  // 'default' keeps the session/profile default and must not touch the
+  // permission port at all (not even a property read).
+  if (effectiveMode === 'default') return '权限模式：沿用会话默认。';
+  // n4: a malformed ctx/permission port (a throwing `permissions` getter, a
+  // non-function `setPreset`, a non-array `names`, …) must degrade to the
+  // default-kept wording instead of escaping into the create executor's
+  // "新建会话失败" catch. Every property read therefore lives inside try.
+  let port: SessionToolContext['permissions'];
+  try {
+    port = ctx.permissions;
+  } catch {
+    port = undefined;
+  }
+  const setOnce = async (preset: string): Promise<boolean> => {
+    try {
+      if (!port || typeof port.setPreset !== 'function') return false;
+      const result: unknown = await port.setPreset({ sessionId, preset });
+      // DSH returns `{ currentValue }`; a different reported value means the
+      // switch did not take effect (e.g. Auto was unloaded concurrently).
+      if (result !== null && typeof result === 'object') {
+        const current = (result as { currentValue?: unknown }).currentValue;
+        if (typeof current === 'string' && current !== preset) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const autoAvailable = (): boolean => {
+    if (!port) return false;
+    try {
+      const names = port.names;
+      return Array.isArray(names) && names.includes('auto');
+    } catch {
+      return false;
+    }
+  };
+  if (effectiveMode === 'auto') {
+    if (autoAvailable() && (await setOnce('auto'))) {
+      return '权限模式：自动审查。';
+    }
+    if (await setOnce('workspace-write')) {
+      return '权限模式：工作区内修改（自动审查不可用）。';
+    }
+    return '权限模式：沿用会话默认（自动审查与工作区内修改均未能显式设置）。';
+  }
+  if (await setOnce('workspace-write')) {
+    return '权限模式：工作区内修改。';
+  }
+  return '权限模式：沿用会话默认（工作区内修改未能显式设置）。';
+}
+
 function describeDerivedWorkspaces(derived: readonly { id: string; base: string }[]): string {
   return derived.map((ws) => `${ws.base}（workspaceId=${ws.id}）`).join('、');
 }
@@ -297,7 +415,7 @@ export const dsh_session_create: MossFunctionTool = {
       if (ctx.signal?.aborted) return OPERATION_ABORTED_MESSAGE;
       const workspaces = await ctx.workspaces.list();
       if (ctx.signal?.aborted) return OPERATION_ABORTED_MESSAGE;
-      const derived = deriveWorkspaces(visible.sessions, Array.isArray(workspaces) ? workspaces : []);
+      const derived = deriveWorkspaces(visible.sessions, Array.isArray(workspaces) ? workspaces : [], ctx.workspaces);
       if (derived.length === 0) {
         return '无法新建会话：白名单中没有当前可用的会话，因而没有可派生的工作区。';
       }
@@ -345,7 +463,7 @@ export const dsh_session_create: MossFunctionTool = {
         }
         const visibleAgain = await computeVisibleSessions(ctx, { includeBlank: true });
         const workspacesAgain = await ctx.workspaces.list();
-        const derivedAgain = deriveWorkspaces(visibleAgain.sessions, Array.isArray(workspacesAgain) ? workspacesAgain : []);
+        const derivedAgain = deriveWorkspaces(visibleAgain.sessions, Array.isArray(workspacesAgain) ? workspacesAgain : [], ctx.workspaces);
         if (!derivedAgain.some((ws) => ws.id === chosenId)) {
           return createdNotAdded(sessionId, '创建期间白名单/派生工作区已变化，该工作区不再被允许');
         }
@@ -360,10 +478,23 @@ export const dsh_session_create: MossFunctionTool = {
         if (isAbortLike(error, ctx.signal)) return createdNotAdded(sessionId, '请求在写入白名单时已中止');
         return `会话已创建（sessionId=${sessionId}，工作区=${workspaceBase || chosenId}），但自动加入白名单失败：${describeError(error)}。请在插件设置中手动添加该会话后再使用。`;
       }
+      // M1: changing the new session's permission is the LAST side effect and
+      // happens only after the whitelist write succeeded AND the post-write
+      // abort check passed. Every earlier failure/abort path (re-check failure,
+      // addAllowedSession throw, abort) leaves the permission untouched.
+      if (ctx.signal?.aborted) {
+        return `会话已创建并加入白名单（sessionId=${sessionId}，工作区=${workspaceBase || chosenId}），但请求在写入白名单后已中止，未显式设置权限模式。`;
+      }
+      // Permission for the session this call just created ONLY (never the
+      // current target or any other session). Never fails creation or the
+      // whitelist write: missing/failing host permission support degrades to
+      // workspace-write (or leaves the profile default when even that write
+      // is unavailable).
+      const permissionNote = await applySessionCreatePermission(ctx, sessionId);
       const titleNote = titleHint
         ? `标题提示“${titleHint}”仅作参考：该新会话为空白会话，DSH 通常会在首轮对话后生成实际标题。`
         : '';
-      return `已新建会话并自动加入白名单：sessionId=${sessionId}，工作区=${workspaceBase || chosenId}。可立即调用 concertante_voice_session_select 选择它（选会话不会自动派发任务）。${titleNote}`;
+      return `已新建会话并自动加入白名单：sessionId=${sessionId}，工作区=${workspaceBase || chosenId}。可立即调用 concertante_voice_session_select 选择它（选会话不会自动派发任务）。${titleNote}${permissionNote}`;
     } catch (error) {
       if (isAbortLike(error, ctx.signal)) return OPERATION_ABORTED_MESSAGE;
       return `新建会话失败：${describeError(error)}`;
@@ -724,6 +855,7 @@ export const dsh_tasks: MossFunctionTool = {
           '顺序为进行中（active）在前，组内按更新时间从新到旧。',
           'activeCount 统计 queued/running/waiting_user/waiting_credential（含排队中、等待用户、等待凭据），不只是正在运行。',
           '截断或隐藏（omittedCount>0 或 hiddenNotice）不构成“未创建”的证据；只有列表完整（omittedCount===0 且没有 hiddenNotice）且其中没有本次请求的任务时，才可说明它尚未创建。',
+          '要补充或取消请用状态为进行中（运行中、排队中或等待审批/回答）的 taskId。',
         ];
         if (activeOmitted > 0) {
           notes.push(`另有 ${activeOmitted} 条进行中的任务未列出（超出条数或输出预算），需按 taskId 查询。`);

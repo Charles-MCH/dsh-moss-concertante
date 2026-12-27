@@ -129,6 +129,37 @@ function notFoundCandidateItem(candidate: TaskNotFoundCandidate, titleMax: numbe
 const NOT_FOUND_FALLBACK_TAIL = '可调用 concertante_voice_tasks（不带参数）查看最近任务的精简列表。';
 
 /**
+ * R3 shared candidate rendering: keep only whitelisted active candidates
+ * (at most 3, newest-first order supplied by the collector), render them as
+ * `taskId（状态，《会话标题》）` items joined by `、`, and keep the whole text
+ * within the hard cap. Long titles are clamped first (48→2); if the text still
+ * exceeds the cap, the least recently updated candidates are dropped from the
+ * tail. `build` wraps the rendered items into the full sentence; `undefined`
+ * means there were no candidates or not even the first one fits. Both the
+ * not-found text and the terminal/ambiguous recovery hint go through here.
+ */
+function boundedCandidateText(
+  candidates: readonly TaskNotFoundCandidate[],
+  build: (items: string[]) => string,
+): string | undefined {
+  const active = candidates
+    .filter((candidate) => candidate !== null && typeof candidate === 'object' && isActiveTaskStatus(candidate.status))
+    .slice(0, TASK_NOT_FOUND_MAX_CANDIDATES);
+  if (active.length === 0) return undefined;
+  for (const titleMax of [48, 24, 12, 6, 2]) {
+    const items = active.map((candidate) => notFoundCandidateItem(candidate, titleMax));
+    const text = build(items);
+    if (codePointLength(text) <= TASK_NOT_FOUND_MAX_CHARS) return text;
+  }
+  for (let count = active.length; count >= 1; count -= 1) {
+    const items = active.slice(0, count).map((candidate) => notFoundCandidateItem(candidate, 2));
+    const text = build(items);
+    if (codePointLength(text) <= TASK_NOT_FOUND_MAX_CHARS) return text;
+  }
+  return undefined;
+}
+
+/**
  * R3: not-found text. With no candidate it is the original fixed sentence;
  * with 1–3 whitelisted active candidates it names each real taskId, status and
  * target session title (never the objective/result) and stays ≤600 code points.
@@ -136,25 +167,10 @@ const NOT_FOUND_FALLBACK_TAIL = '可调用 concertante_voice_tasks（不带参�
 export function taskNotFoundText(taskId: string, candidates: readonly TaskNotFoundCandidate[] = []): string {
   const displayId = clampCodePoints(taskId, 120);
   const fallback = `未找到任务 ${displayId}。${NOT_FOUND_FALLBACK_TAIL}`;
-  const active = candidates
-    .filter((candidate) => candidate !== null && typeof candidate === 'object' && isActiveTaskStatus(candidate.status))
-    .slice(0, TASK_NOT_FOUND_MAX_CANDIDATES);
-  if (active.length === 0) return clampCodePoints(fallback, TASK_NOT_FOUND_MAX_CHARS);
   const intro = `未找到任务 ${displayId}。真实 taskId 形如 vt-…（也接受该任务的 delegationId，形如 dlg_…）。当前可取消/可补充的任务：`;
   const outro = '。请直接用上面的真实 id 重试。';
-  // Long titles are clamped first; if the text still exceeds the hard cap,
-  // the least recently updated candidates are dropped from the tail.
-  for (const titleMax of [48, 24, 12, 6, 2]) {
-    const items = active.map((candidate) => notFoundCandidateItem(candidate, titleMax));
-    const text = `${intro}${items.join('、')}${outro}`;
-    if (codePointLength(text) <= TASK_NOT_FOUND_MAX_CHARS) return text;
-  }
-  for (let count = active.length; count >= 1; count -= 1) {
-    const items = active.slice(0, count).map((candidate) => notFoundCandidateItem(candidate, 2));
-    const text = `${intro}${items.join('、')}${outro}`;
-    if (codePointLength(text) <= TASK_NOT_FOUND_MAX_CHARS) return text;
-  }
-  return clampCodePoints(fallback, TASK_NOT_FOUND_MAX_CHARS);
+  const text = boundedCandidateText(candidates, (items) => `${intro}${items.join('、')}${outro}`);
+  return text ?? clampCodePoints(fallback, TASK_NOT_FOUND_MAX_CHARS);
 }
 
 function cancelTerminalText(taskId: string, status: TaskStatus): string | undefined {
@@ -328,9 +344,15 @@ async function findAuthorizedTask(ctx: SessionToolContext, identifier: string): 
  * `updatedAt` first, at most 3. Only taskId/status/targetTitle are carried;
  * objective/result never leave through a not-found hint. A list failure yields
  * no candidates (caller falls back to the original sentence); abort-like
- * errors propagate.
+ * errors propagate. `excludeTaskId` (M2) drops the task whose outcome just
+ * proved non-actionable even when its stored record still reads active, so it
+ * is never offered back to the caller as a candidate; exclusion happens before
+ * the ≤3 cap so other live tasks can fill the slots.
  */
-async function collectNotFoundCandidates(ctx: SessionToolContext): Promise<TaskNotFoundCandidate[]> {
+async function collectNotFoundCandidates(
+  ctx: SessionToolContext,
+  excludeTaskId?: string,
+): Promise<TaskNotFoundCandidate[]> {
   const tasks = ctx.tasks;
   if (!tasks) return [];
   const listed = await tasks.list();
@@ -349,7 +371,10 @@ async function collectNotFoundCandidates(ctx: SessionToolContext): Promise<TaskN
       isActiveTaskStatus(task.status),
   );
   visibleActive.sort((a, b) => updatedAtOf(b) - updatedAtOf(a));
-  return visibleActive.slice(0, TASK_NOT_FOUND_MAX_CANDIDATES).map((task) => ({
+  return visibleActive
+    .filter((task) => excludeTaskId === undefined || task.taskId !== excludeTaskId)
+    .slice(0, TASK_NOT_FOUND_MAX_CANDIDATES)
+    .map((task) => ({
     taskId: task.taskId,
     status: task.status,
     targetTitle: typeof task.targetTitle === 'string' ? task.targetTitle : '',
@@ -370,6 +395,39 @@ async function taskNotFoundFor(ctx: SessionToolContext, taskId: string): Promise
 }
 
 /**
+ * Recovery hint for a terminal/ambiguous result: append the currently
+ * actionable (whitelisted, non-terminal, newest-first, ≤3) tasks after the
+ * fixed sentence so the model can retry against a live task instead of giving
+ * up. `prefix` is the verbatim fixed sentence with any alias note already
+ * inserted; with no candidates the returned text is exactly that prefix.
+ * `currentTaskId` (the resolved real taskId) is always excluded from the
+ * candidates: the task that just got a terminal/ambiguous outcome must never
+ * be offered back as actionable. Title clamping / tail dropping / the ≤600
+ * code-point cap are shared with the not-found text through
+ * `boundedCandidateText`.
+ */
+async function withRecoveryCandidates(
+  ctx: SessionToolContext,
+  prefix: string,
+  action: '可补充' | '可取消',
+  currentTaskId: string,
+): Promise<string> {
+  const fallback = clampCodePoints(prefix, TASK_NOT_FOUND_MAX_CHARS);
+  let candidates: TaskNotFoundCandidate[] = [];
+  try {
+    // M2: never re-offer the task that was just judged non-actionable, even
+    // when its stored record still reads active (cancelling/finishing race).
+    candidates = await collectNotFoundCandidates(ctx, currentTaskId);
+  } catch (error) {
+    if (isAbortLike(error, ctx.signal)) return TASK_CONTROL_OPERATION_ABORTED_MESSAGE;
+    candidates = [];
+  }
+  if (ctx.signal?.aborted) return TASK_CONTROL_OPERATION_ABORTED_MESSAGE;
+  const text = boundedCandidateText(candidates, (items) => `${prefix}当前${action}的任务：${items.join('、')}。`);
+  return text ?? fallback;
+}
+
+/**
  * When a delegationId alias resolved, say so and name the real taskId the
  * response already uses, e.g. `已取消任务 vt-…（按 delegationId dlg_… 匹配）。`
  */
@@ -383,25 +441,22 @@ function withAliasNote(text: string, resolution: TaskResolution): string {
 /* dsh_task_cancel                                                            */
 /* -------------------------------------------------------------------------- */
 
-export const dsh_task_cancel: MossFunctionTool = {
-  name: 'concertante_voice_task_cancel',
-  description: TASK_CANCEL_DESCRIPTION,
-  parameters: {
-    type: 'object',
-    properties: {
-      taskId: {
-        type: 'string',
-        description: '要取消的任务 id：必须是真实完整任务 id（形如 vt-…）或该任务完整的 delegationId（形如 dlg_…）。',
-      },
-      reason: {
-        type: 'string',
-        description: '可选：取消原因，最多 200 个码点。',
-      },
-    },
-    required: ['taskId'],
-    additionalProperties: false,
-  },
-  async execute(rawArgs, ctx) {
+/**
+ * Success classification for a task-control output, by the fixed return-text
+ * prefix only. Used for the dispatch-promise watchdog: failed / not-found /
+ * terminal / aborted outputs must never count as a backend action.
+ */
+function isTaskCancelSuccessText(output: string): boolean {
+  return typeof output === 'string' && (output.startsWith('已取消') || output.startsWith('已对任务 '));
+}
+
+function isTaskUpdateSuccessText(output: string): boolean {
+  return typeof output === 'string'
+    && (output.startsWith('已把补充说明送进') || output.includes('还在排队，补充说明已并入'));
+}
+
+/** `dsh_task_cancel` body; `execute` reports the outcome from its single exit. */
+async function executeTaskCancel(rawArgs: Record<string, unknown>, ctx: SessionToolContext): Promise<string> {
     const args = asObject(rawArgs);
     const rawTaskId = args.taskId;
     if (typeof rawTaskId !== 'string' || rawTaskId.trim().length === 0) {
@@ -438,7 +493,7 @@ export const dsh_task_cancel: MossFunctionTool = {
     const withNote = (text: string): string => withAliasNote(text, resolved);
 
     const terminalText = cancelTerminalText(taskId, resolved.task.status);
-    if (terminalText !== undefined) return withNote(terminalText);
+    if (terminalText !== undefined) return withRecoveryCandidates(ctx, withNote(terminalText), '可取消', taskId);
 
     const port: TaskControlPort | undefined = ctx.taskControl;
     if (!port) return withNote(`取消任务 ${taskId} 失败：任务控制通道当前不可用。`);
@@ -455,7 +510,12 @@ export const dsh_task_cancel: MossFunctionTool = {
       case 'not-found':
         return taskNotFoundFor(ctx, requestedId);
       case 'ambiguous':
-        return withNote(`任务 ${taskId} 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认。`);
+        return withRecoveryCandidates(
+          ctx,
+          withNote(`任务 ${taskId} 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认。`),
+          '可取消',
+          taskId,
+        );
       case 'cancelled-queued':
         return withNote(`已取消排队中的任务 ${taskId}。`);
       case 'terminal': {
@@ -468,7 +528,12 @@ export const dsh_task_cancel: MossFunctionTool = {
           latest = undefined;
         }
         const text = latest ? cancelTerminalText(taskId, latest.status) : undefined;
-        return withNote(text ?? `任务 ${taskId} 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认。`);
+        return withRecoveryCandidates(
+          ctx,
+          withNote(text ?? `任务 ${taskId} 的结果不确定，无法确认是否已停止；请让用户到目标会话里确认。`),
+          '可取消',
+          taskId,
+        );
       }
       case 'cancelled-active': {
         let confirmed = false;
@@ -488,13 +553,37 @@ export const dsh_task_cancel: MossFunctionTool = {
           }
           if (latest && latest.status === 'cancelled') return withNote(`已取消任务 ${taskId}。`);
           const text = latest ? cancelTerminalText(taskId, latest.status) : undefined;
-          if (text !== undefined) return withNote(text);
+          if (text !== undefined) return withRecoveryCandidates(ctx, withNote(text), '可取消', taskId);
         }
         return withNote(cancelStoppingText(taskId));
       }
       default:
         return withNote(cancelStoppingText(taskId));
     }
+}
+
+export const dsh_task_cancel: MossFunctionTool = {
+  name: 'concertante_voice_task_cancel',
+  description: TASK_CANCEL_DESCRIPTION,
+  parameters: {
+    type: 'object',
+    properties: {
+      taskId: {
+        type: 'string',
+        description: '要取消的任务 id：必须是真实完整任务 id（形如 vt-…）或该任务完整的 delegationId（形如 dlg_…）。',
+      },
+      reason: {
+        type: 'string',
+        description: '可选：取消原因，最多 200 个码点。',
+      },
+    },
+    required: ['taskId'],
+    additionalProperties: false,
+  },
+  async execute(rawArgs, ctx) {
+    const output = await executeTaskCancel(rawArgs, ctx);
+    ctx.taskControlOutcome?.('cancel', isTaskCancelSuccessText(output));
+    return output;
   },
 };
 
@@ -502,25 +591,8 @@ export const dsh_task_cancel: MossFunctionTool = {
 /* dsh_task_update                                                            */
 /* -------------------------------------------------------------------------- */
 
-export const dsh_task_update: MossFunctionTool = {
-  name: 'concertante_voice_task_update',
-  description: TASK_UPDATE_DESCRIPTION,
-  parameters: {
-    type: 'object',
-    properties: {
-      taskId: {
-        type: 'string',
-        description: '要补充说明的任务 id：必须是真实完整任务 id（形如 vt-…）或该任务完整的 delegationId（形如 dlg_…）。',
-      },
-      message: {
-        type: 'string',
-        description: '给正在执行或排队中任务的补充说明，1–500 个码点。',
-      },
-    },
-    required: ['taskId', 'message'],
-    additionalProperties: false,
-  },
-  async execute(rawArgs, ctx) {
+/** `dsh_task_update` body; `execute` reports the outcome from its single exit. */
+async function executeTaskUpdate(rawArgs: Record<string, unknown>, ctx: SessionToolContext): Promise<string> {
     const args = asObject(rawArgs);
     const rawTaskId = args.taskId;
     if (typeof rawTaskId !== 'string' || rawTaskId.trim().length === 0) {
@@ -557,8 +629,12 @@ export const dsh_task_update: MossFunctionTool = {
     const withNote = (text: string): string => withAliasNote(text, resolved);
 
     // m-1: ambiguous is not "ended" — say the supplement's fate is unknown.
-    if (task.status === 'ambiguous') return withNote(updateAmbiguousText(taskId));
-    if (isTerminalTaskStatus(task.status)) return withNote(updateEndedText(taskId));
+    if (task.status === 'ambiguous') {
+      return withRecoveryCandidates(ctx, withNote(updateAmbiguousText(taskId)), '可补充', taskId);
+    }
+    if (isTerminalTaskStatus(task.status)) {
+      return withRecoveryCandidates(ctx, withNote(updateEndedText(taskId)), '可补充', taskId);
+    }
 
     const port: TaskControlPort | undefined = ctx.taskControl;
     if (!port) return withNote('补充说明发送失败：任务控制通道当前不可用。');
@@ -581,13 +657,37 @@ export const dsh_task_update: MossFunctionTool = {
       case 'queued-amended':
         return withNote(`任务 ${taskId} 还在排队，补充说明已并入任务目标，开始执行时生效。${waitingNote}`);
       case 'ambiguous':
-        return withNote(updateAmbiguousText(taskId));
+        return withRecoveryCandidates(ctx, withNote(updateAmbiguousText(taskId)), '可补充', taskId);
       case 'terminal':
-        return withNote(updateEndingText(taskId));
+        return withRecoveryCandidates(ctx, withNote(updateEndingText(taskId)), '可补充', taskId);
       case 'not-found':
         return taskNotFoundFor(ctx, requestedId);
       default:
-        return withNote(updateEndedText(taskId));
+        return withRecoveryCandidates(ctx, withNote(updateEndedText(taskId)), '可补充', taskId);
     }
+}
+
+export const dsh_task_update: MossFunctionTool = {
+  name: 'concertante_voice_task_update',
+  description: TASK_UPDATE_DESCRIPTION,
+  parameters: {
+    type: 'object',
+    properties: {
+      taskId: {
+        type: 'string',
+        description: '要补充说明的任务 id：必须是真实完整任务 id（形如 vt-…）或该任务完整的 delegationId（形如 dlg_…）。',
+      },
+      message: {
+        type: 'string',
+        description: '给正在执行或排队中任务的补充说明，1–500 个码点。',
+      },
+    },
+    required: ['taskId', 'message'],
+    additionalProperties: false,
+  },
+  async execute(rawArgs, ctx) {
+    const output = await executeTaskUpdate(rawArgs, ctx);
+    ctx.taskControlOutcome?.('update', isTaskUpdateSuccessText(output));
+    return output;
   },
 };

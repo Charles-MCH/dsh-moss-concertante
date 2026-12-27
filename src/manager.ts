@@ -32,6 +32,7 @@ import type {
   CallState,
   PluginSettings,
   ProgressEntry,
+  SessionCreatePermissionMode,
   TaskRecord,
   TaskStatus,
   VoiceProfile,
@@ -70,7 +71,16 @@ import type {
   MossScenario,
   MossTimingOptions,
 } from './moss/connection.js';
-import { DelegationStateManager } from './delegation/manager.js';
+import {
+  MOSS_LLM_BASE_URL,
+  MOSS_LLM_MODEL,
+  complete as completeMossLlm,
+  isValidMossLlmBaseUrl,
+  listModels as listMossLlmModels,
+  safeMossLlmBaseUrl,
+} from './moss/chat.js';
+import type { MossLlmErrorCode, MossUsage } from './moss/chat.js';
+import { DelegationStateManager, TASK_CREATED_RECEIPT_PREFIX } from './delegation/manager.js';
 import type {
   ConnectionEventHandler,
   ConnectionPort,
@@ -114,7 +124,7 @@ import {
   UNNAMED_TITLE,
   checkTargetEligible,
   loadSessionInventory,
-  pathBaseName,
+  workspaceDisplayName,
   workspaceOfSession,
 } from './sessions/whitelist.js';
 import type {
@@ -185,6 +195,11 @@ export const AUDIO_QUEUE_MAX = 512;
  * whole subtitle line. `0` disables the fallback.
  */
 export const AUTO_PLAYBACK_COMPLETED_GRACE_MS = 5000;
+
+/** Minimal probe prompts for the text-model preflight (never logged or returned). */
+const MOSS_LLM_PREFLIGHT_SYSTEM_PROMPT = '只输出 JSON。';
+const MOSS_LLM_PREFLIGHT_USER_PROMPT = '返回 {"ok":true}';
+const MOSS_LLM_PREFLIGHT_MAX_TOKENS = 512;
 
 /**
  * P0-1 defense in depth: server error codes that describe one rejected append
@@ -469,6 +484,21 @@ export interface GlobalVoiceManagerOptions {
   voicePreviewTimeoutMs?: number;
   /** In-memory cache lifetime for a successful preview per (voiceId, text) (default 5 minutes). */
   voicePreviewCacheTtlMs?: number;
+  /**
+   * MOSS text-model preflight (new `api.moss.cn/v1` client). The preflight is
+   * ON DEMAND only (`mossLlm.preflight` RPC / `runMossLlmPreflight()`): DSH
+   * startup never sends an automatic billed request, so `mossLlm.status`
+   * stays `not-run` until a manual run. `baseUrl` overrides
+   * `https://api.moss.cn/v1` (tests; must be https or loopback http, never
+   * with userinfo), `model` overrides `nex-n2.6`, `timeoutMs` overrides the
+   * per-request deadline and `fetch` injects a fake transport (tests).
+   */
+  mossLlm?: {
+    baseUrl?: string;
+    model?: string;
+    timeoutMs?: number;
+    fetch?: typeof fetch;
+  };
   mossTiming?: MossTimingOptions;
   mossLogger?: MossLogger;
   /**
@@ -662,6 +692,56 @@ export interface ManagerStateFile {
   lastMossUserId: string | null;
 }
 
+/** Result of one MOSS text-model preflight (pure metadata; never the key, prompt or content). */
+export interface MossLlmPreflightResult {
+  ok: boolean;
+  baseUrl: string;
+  model: string;
+  modelVisible: boolean;
+  chatOk: boolean;
+  latencyMs: { models: number; chat: number };
+  usage: MossUsage | null;
+  finishReason: string | null;
+  errorCode: MossLlmErrorCode | 'model-not-visible' | null;
+}
+
+/** `mossLlm.status` value: the last completed preflight, or `not-run`. */
+export type MossLlmStatus = MossLlmPreflightResult | { ok: false; errorCode: 'not-run' };
+
+/* -------------------------------------------------------------------------- */
+/* Speech dedupe (small, self-contained; no wire/diagnostic schema changes)    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Module-level kill switch for speech dedupe. `true` (default) enables
+ * task-lifetime per-task exact-content dedupe for eligible append frames (see
+ * `ConnectionHub.appendDedupeKey` for the single eligibility rule).
+ * Approval notices are never deduped by content; question notices, the
+ * "任务已创建" receipt and unbound frames (no delegationId) are exempt.
+ * `false` restores the exact pre-dedupe behaviour.
+ */
+export let SPEECH_DEDUP_ENABLED = true;
+
+/** Flip the module-level {@link SPEECH_DEDUP_ENABLED} switch. */
+export function setSpeechDedupEnabled(enabled: boolean): void {
+  SPEECH_DEDUP_ENABLED = enabled === true;
+}
+
+/**
+ * Safety TTL for exact-content dedupe entries (24 h). Entries are valid for the
+ * whole task lifecycle and do not expire with time; this TTL only reclaims
+ * memory for delegationIds that stayed inactive for 24 hours.
+ */
+export const APPEND_CONTENT_DEDUPE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Maximum retained dedupe entries (4096); overflow evicts the least-recently-used key. */
+export const APPEND_CONTENT_DEDUPE_MAX_ENTRIES = 4096;
+
+/** Exact-content normalization for append dedupe: trim + collapse consecutive whitespace. */
+function normalizeDedupeAppendText(content: string): string {
+  return content.trim().replace(/\s+/g, ' ');
+}
+
 /* -------------------------------------------------------------------------- */
 /* Connection hub: stable ConnectionPort over a replaceable MossConnection     */
 /* -------------------------------------------------------------------------- */
@@ -671,9 +751,32 @@ class ConnectionHub implements ConnectionPort {
   private readonly bindings: Array<{ event: string; forward: ConnectionEventHandler }> = [];
   private connection: MossConnection | null = null;
   private readonly logger: LoggerPort;
+  private readonly now: () => number;
+  /**
+   * Dedupe key (`${delegationId}\u0000${final|progress}\u0000${normalized content}`,
+   * see appendDedupeKey) -> last activity time. Entries stay valid for the whole
+   * task lifecycle; APPEND_CONTENT_DEDUPE_TTL_MS only reclaims long-inactive
+   * keys, and Map insertion order (refreshed on every hit) is the LRU order.
+   */
+  private readonly appendContentSentAt = new Map<string, number>();
+  /**
+   * Event ids that were really handed to the transport. Re-delivering the
+   * SAME eventId (Outbox retry after `append-rejected`, or the same-session
+   * reconnect replay) is a legitimate retry and must bypass content dedupe.
+   * Bounded LRU, same 24 h inactivity TTL as content keys.
+   */
+  private readonly sentEventIds = new Map<string, number>();
+  /**
+   * Event ids of frames that content dedupe suppressed. A replay of one of
+   * these stays suppressed (a suppressed frame is never half-sent); bounded
+   * LRU, same 24 h inactivity TTL as content keys.
+   */
+  private readonly suppressedEventIds = new Map<string, number>();
+  private droppedDuplicateAppends = 0;
 
-  constructor(logger: LoggerPort) {
+  constructor(logger: LoggerPort, now: () => number = Date.now) {
     this.logger = logger;
+    this.now = now;
   }
 
   get current(): MossConnection | null {
@@ -732,10 +835,146 @@ class ConnectionHub implements ConnectionPort {
     this.connection = null;
   }
 
+  /**
+   * Per-task append content dedupe for the whole task lifecycle (exact
+   * normalized text: trim + collapse consecutive whitespace, scoped to one
+   * delegationId). Frames with no non-empty string delegationId are NEVER
+   * deduped; see appendDedupeKey for the single eligibility rule. A suppressed
+   * frame resolves immediately so the delegation layer's serialized Outbox
+   * chain is never held.
+   *
+   * Replay / retry safety (eventId ordering):
+   *  1. `eventId` is not a non-empty string -> no dedupe at all, send as-is.
+   *  2. `eventId` in `suppressedEventIds` -> suppress again (resolve at once,
+   *     not counted again): a frame we already dropped stays dropped.
+   *  3. `eventId` in `sentEventIds` -> this is an Outbox retry/replay of a
+   *     frame that really reached the transport; bypass content dedupe and
+   *     send it again (refresh recency) so it can be acked and removed.
+   *  4. New eventId -> content dedupe decides: a content hit is suppressed
+   *     and remembered in `suppressedEventIds`; a miss records the content
+   *     key + the eventId and sends. Sync throws / async rejections roll
+   *     back the two records added for this frame.
+   */
   sendAppend(req: any): Promise<void> {
     const conn = this.connection;
     if (!conn) return Promise.reject(voiceError('not-connected', 'MOSS 未连接，回执保留在本地 Outbox。'));
-    return conn.sendAppend(req);
+    if (!SPEECH_DEDUP_ENABLED || !isRecord(req)) return conn.sendAppend(req);
+    let normalized: string | null = null;
+    try {
+      normalized = this.appendDedupeKey(req);
+    } catch {
+      normalized = null;
+    }
+    if (normalized === null) return conn.sendAppend(req as any);
+    // Frames without a non-empty string eventId do not participate in the
+    // replay-aware bookkeeping: send them unconditionally (robustness).
+    const eventId = typeof req.eventId === 'string' ? req.eventId : '';
+    if (eventId.length === 0) return conn.sendAppend(req as any);
+    const contentKey = normalized;
+    const now = this.now();
+    this.pruneAppendDedupe(now);
+    // (2) Already suppressed eventId: stay suppressed, do not count again.
+    if (this.suppressedEventIds.has(eventId)) {
+      this.touchAppendDedupeId(this.suppressedEventIds, eventId, now);
+      return Promise.resolve();
+    }
+    // (3) Retry/replay of an eventId that really reached the transport: the
+    // Outbox resends the SAME eventId until it is acked, so it must go out
+    // again even though the content key still suppresses new frames.
+    if (this.sentEventIds.has(eventId)) {
+      this.touchAppendDedupeId(this.sentEventIds, eventId, now);
+      return conn.sendAppend(req as any);
+    }
+    // (4) A new frame: content dedupe decides.
+    if (this.appendContentSentAt.has(contentKey)) {
+      // Same task + same text stays a duplicate for the whole task lifecycle.
+      // Refresh recency (delete then re-insert) so LRU/eviction sees this hit.
+      this.appendContentSentAt.delete(contentKey);
+      this.appendContentSentAt.set(contentKey, now);
+      this.touchAppendDedupeId(this.suppressedEventIds, eventId, now);
+      this.droppedDuplicateAppends += 1;
+      this.logger.debug?.('dsh-moss-concertante: speech dedupe suppressed a duplicate append', {
+        kind: typeof req.kind === 'string' ? req.kind : '',
+        status: typeof req.status === 'string' ? req.status : '',
+        droppedDuplicateAppends: this.droppedDuplicateAppends,
+      });
+      return Promise.resolve();
+    }
+    this.appendContentSentAt.set(contentKey, now);
+    while (this.appendContentSentAt.size > APPEND_CONTENT_DEDUPE_MAX_ENTRIES) {
+      const oldest = this.appendContentSentAt.keys().next().value;
+      if (typeof oldest !== 'string') break;
+      this.appendContentSentAt.delete(oldest);
+    }
+    this.touchAppendDedupeId(this.sentEventIds, eventId, now);
+    const rollback = (): void => {
+      if (this.appendContentSentAt.get(contentKey) === now) this.appendContentSentAt.delete(contentKey);
+      if (this.sentEventIds.get(eventId) === now) this.sentEventIds.delete(eventId);
+    };
+    let result: Promise<void>;
+    try {
+      result = Promise.resolve(conn.sendAppend(req as any));
+    } catch (error) {
+      rollback();
+      throw error;
+    }
+    // Roll the mark back when the transport refused the frame (it was not "sent").
+    result.then(undefined, rollback);
+    return result;
+  }
+
+  /**
+   * SINGLE eligibility rule for append content dedupe: returns the dedupe key
+   * or null when the frame does not participate. Adjust WHICH frames qualify
+   * only here.
+   *
+   * Current default: bound to a task (non-empty string delegationId), and not
+   * an exempt notice. Both progress frames and final receipts participate, each
+   * in its own per-task namespace (a final receipt and a progress frame with
+   * the same text are distinct keys and never suppress each other).
+   *
+   * Exemptions:
+   *  - no/invalid delegationId: unbound broadcasts (watchdog reminders,
+   *    connect greetings) never participate;
+   *  - "任务已创建" receipt, question notices, and approval notices (approval
+   *    content must never be suppressed).
+   *
+   * Key = `${delegationId}\u0000${final ? 'final' : 'progress'}\u0000${normalized}`
+   * so identical text on two different delegations (or across the final /
+   * progress boundary) is never treated as a duplicate.
+   */
+  private appendDedupeKey(req: any): string | null {
+    const delegationId = typeof req.delegationId === 'string' ? req.delegationId : '';
+    if (delegationId.length === 0) return null;
+    const status = typeof req.status === 'string' ? req.status : '';
+    const kind = typeof req.kind === 'string' ? req.kind : '';
+    const content = typeof req.content === 'string' ? req.content : '';
+    if (content.startsWith(TASK_CREATED_RECEIPT_PREFIX)) return null;
+    if (content.startsWith('需要用户回答的问题（requestId:')) return null;
+    if (content.startsWith('需要审批：') || content.startsWith('需要用户审阅')) return null;
+    const normalized = normalizeDedupeAppendText(content);
+    if (normalized.length === 0) return null;
+    const isFinal = status === 'completed' || status === 'failed' || kind === 'final';
+    return `${delegationId}\u0000${isFinal ? 'final' : 'progress'}\u0000${normalized}`;
+  }
+
+  private pruneAppendDedupe(now: number): void {
+    for (const map of [this.appendContentSentAt, this.sentEventIds, this.suppressedEventIds]) {
+      for (const [key, at] of map) {
+        if (now - at >= APPEND_CONTENT_DEDUPE_TTL_MS) map.delete(key);
+      }
+    }
+  }
+
+  /** Insert/refresh one bounded-LRU event-id entry (same cap as content keys). */
+  private touchAppendDedupeId(map: Map<string, number>, eventId: string, now: number): void {
+    map.delete(eventId);
+    map.set(eventId, now);
+    while (map.size > APPEND_CONTENT_DEDUPE_MAX_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (typeof oldest !== 'string') break;
+      map.delete(oldest);
+    }
   }
 
   sendDelegationCancel(delegationId: string): boolean {
@@ -1110,6 +1349,13 @@ export class GlobalVoiceManager implements SettingsPort {
   private readonly voicePreviewCache = new Map<string, { expiresAt: number; result: MossVoicePreview }>();
   /** Serializes upstream preview requests (global concurrency 1) so a burst cannot fan out billed TTS calls. */
   private voicePreviewTail: Promise<void> = Promise.resolve();
+  // MOSS text-model preflight (metadata only; memory only; never key/prompt/content)
+  private readonly mossLlmBaseUrl: string;
+  private readonly mossLlmModel: string;
+  private readonly mossLlmTimeoutMs: number | undefined;
+  private readonly mossLlmFetch: typeof fetch | undefined;
+  private mossLlmStatus: MossLlmPreflightResult | null = null;
+  private mossLlmInFlight: Promise<MossLlmStatus> | null = null;
   private readonly hub: ConnectionHub;
   private readonly wrappedExecutor: ExecutorPort;
 
@@ -1586,12 +1832,27 @@ export class GlobalVoiceManager implements SettingsPort {
     this.voicePreviewCacheTtlMs = typeof previewCacheTtlMs === 'number' && Number.isFinite(previewCacheTtlMs) && previewCacheTtlMs > 0
       ? previewCacheTtlMs
       : VOICE_PREVIEW_CACHE_TTL_MS;
+    const mossLlmOptions = isRecord(options.mossLlm) ? options.mossLlm : {};
+    this.mossLlmBaseUrl = typeof mossLlmOptions.baseUrl === 'string' && mossLlmOptions.baseUrl.trim().length > 0
+      ? mossLlmOptions.baseUrl.trim().replace(/\/+$/u, '')
+      : MOSS_LLM_BASE_URL;
+    this.mossLlmModel = typeof mossLlmOptions.model === 'string' && mossLlmOptions.model.trim().length > 0
+      ? mossLlmOptions.model.trim()
+      : MOSS_LLM_MODEL;
+    this.mossLlmTimeoutMs = typeof mossLlmOptions.timeoutMs === 'number'
+      && Number.isFinite(mossLlmOptions.timeoutMs)
+      && mossLlmOptions.timeoutMs > 0
+      ? mossLlmOptions.timeoutMs
+      : undefined;
+    this.mossLlmFetch = typeof mossLlmOptions.fetch === 'function'
+      ? (mossLlmOptions.fetch as typeof fetch)
+      : undefined;
     this.remoteProbe = typeof options.hasRemoteClient === 'function' ? options.hasRemoteClient : () => false;
     const reminderInterval = options.credentialReminderIntervalMs ?? 30_000;
     this.credentialReminderIntervalMs = typeof reminderInterval === 'number' && Number.isFinite(reminderInterval) && reminderInterval >= 0 ? reminderInterval : 30_000;
     const reminderTtl = options.credentialReminderTtlMs ?? 600_000;
     this.credentialReminderTtlMs = typeof reminderTtl === 'number' && Number.isFinite(reminderTtl) && reminderTtl > 0 ? reminderTtl : 600_000;
-    this.hub = new ConnectionHub(this.logger);
+    this.hub = new ConnectionHub(this.logger, () => this.now());
     // Inbound announcement entry (`moss_announce`): thin ports over this manager
     // (whitelist/title/scrub/live connection) + its own independent JSON queue.
     this.announceService = new AnnounceService(
@@ -2552,6 +2813,16 @@ export class GlobalVoiceManager implements SettingsPort {
     return [...this.settings.allowedSessionIds];
   }
 
+  /**
+   * SettingsPort: permission mode for sessions created by
+   * `concertante_voice_session_create`, read from the current settings.
+   * Any illegal/absent value falls back to the default `'auto'`.
+   */
+  getSessionCreatePermission(): SessionCreatePermissionMode {
+    const value = this.settings.sessionCreatePermission;
+    return value === 'workspace-write' || value === 'default' ? value : 'auto';
+  }
+
   async addAllowedSession(id: string): Promise<void> {
     if (typeof id !== 'string' || id.length === 0) return;
     await this.ensureReady();
@@ -3399,13 +3670,15 @@ export class GlobalVoiceManager implements SettingsPort {
       const scrubbed = this.scrubOrNull(raw);
       if (scrubbed === null) return false;
       const text = clampAppendContent(scrubbed, 600);
-      // Approval hints are interactive: always spoken, exempt from the spoken budget.
-      return this.reportThroughActiveRun(text, {
+      const options: ProgressOptions = {
         spoken: true,
         priority: true,
         noticeKind: 'approval',
         noticeKey: `interaction:approval:${info.requestId}`,
-      });
+      };
+      // Approval notices are never deduped/folded: every request reports its
+      // full notice directly (per-requestId noticeKey dedupe stays upstream).
+      return this.reportThroughActiveRun(text, options);
     } catch {
       return false;
     }
@@ -5932,6 +6205,57 @@ export class GlobalVoiceManager implements SettingsPort {
         waitForTerminal: (taskId: string, timeoutMs: number, terminalSignal?: AbortSignal): Promise<boolean> =>
           this.delegation.waitForTerminal(taskId, timeoutMs, terminalSignal),
       },
+      // Dispatch-promise watchdog: a task-control action counts ONLY when the
+      // tool really succeeded (reported at the tool's single exit). A failed
+      // cancel/update (not found / terminal / bad arguments / aborted) must
+      // never fulfill a promise. State/metadata only.
+      taskControlOutcome: (kind: 'cancel' | 'update', ok: boolean): void => {
+        if (!ok) return;
+        try {
+          this.dispatchWatchdog.noteTaskControlAction(this.now(), kind);
+        } catch (error) {
+          this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog task-control hook failed', error);
+        }
+      },
+      // Permission presets (optional DSH service, never a hard inject): used
+      // ONLY by concertante_voice_session_create to put the session it just
+      // created into Auto review (or workspace-write). A missing or failing
+      // service degrades inside the tool and can never fail a creation.
+      permissions: (() => {
+        try {
+          const host = this.ctx as { get?: (name: string) => unknown; permissionPresets?: unknown };
+          let presets: unknown;
+          try {
+            presets = typeof host.get === 'function' ? host.get('permissionPresets') : undefined;
+          } catch {
+            presets = undefined;
+          }
+          if (presets === undefined || presets === null) {
+            try {
+              presets = host.permissionPresets;
+            } catch {
+              presets = undefined;
+            }
+          }
+          const service = presets as { names?: unknown; setPreset?: unknown } | null | undefined;
+          if (!service || typeof service.setPreset !== 'function') return undefined;
+          const setPreset = service.setPreset as (request: { sessionId: string; preset: string }) => unknown;
+          return {
+            get names(): readonly string[] {
+              try {
+                const names = service.names;
+                return Array.isArray(names) ? (names as readonly string[]) : [];
+              } catch {
+                return [];
+              }
+            },
+            setPreset: (request: { readonly sessionId: string; readonly preset: string }): unknown =>
+              setPreset.call(service, { sessionId: request.sessionId, preset: request.preset }),
+          };
+        } catch {
+          return undefined;
+        }
+      })(),
       // M1: in-flight receipt reservation. dsh_pending_receipts excludes
       // receipts reserved by another call of the same response until that
       // call's submission settles (then they are released and/or marked
@@ -6062,6 +6386,9 @@ export class GlobalVoiceManager implements SettingsPort {
     // A name absent from the frozen mapping keeps the existing unknown-tool
     // prompt path.
     const rawToolName = typeof info?.name === 'string' ? info.name : '';
+    // Dispatch-promise watchdog: a task-control call counts only once the tool
+    // reports success through `ctx.taskControlOutcome` (see toolContext()); a
+    // call that later fails/aborts is not a backend action.
     const frozenRealName = rawToolName.length > 0
       && !FOREGROUND_TOOLS.some((candidate) => candidate.name === rawToolName)
       ? this.directToolsOffer?.mapping.get(rawToolName)
@@ -7148,7 +7475,7 @@ export class GlobalVoiceManager implements SettingsPort {
       return {
         sessionId: row.sessionId,
         title: titles.get(row.sessionId) ?? UNNAMED_TITLE,
-        workspace: pathBaseName(ws?.path ?? row.cwd),
+        workspace: workspaceDisplayName(ws, toolCtx.workspaces, ws === undefined ? row.cwd : undefined, row.sessionId),
         ...(ws ? { workspaceId: ws.id } : {}),
         updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0,
         running: row.running === true,
@@ -7242,6 +7569,9 @@ export class GlobalVoiceManager implements SettingsPort {
           : (isRecord(raw.directTools)
             ? ({ ...current.directTools, ...(raw.directTools as Record<string, unknown>) } as DirectToolSettings)
             : (raw.directTools as DirectToolSettings)),
+        sessionCreatePermission: raw.sessionCreatePermission === undefined
+          ? current.sessionCreatePermission
+          : (raw.sessionCreatePermission as PluginSettings['sessionCreatePermission']),
       };
       if (isRecord(candidate.credentials) && isRecord(candidate.credentials[MOSS_KEY_REF]) && candidate.credentials[MOSS_KEY_REF]!.allowBackendModelRead === true) {
         throw voiceError('moss-key-not-allowed', 'MOSS API Key 不在用户凭据库的“后端模型可读”范围内，不能开启 allowBackendModelRead。');
@@ -7559,6 +7889,128 @@ export class GlobalVoiceManager implements SettingsPort {
       };
     }
     return this.bridge.answer(requestId, body);
+  }
+
+  /* --------------------------- MOSS text model --------------------------- */
+
+  /** Owner-only read-only `mossLlm.status`: last completed preflight, else `not-run`. */
+  getMossLlmStatus(): MossLlmStatus {
+    const current = this.mossLlmStatus;
+    if (current === null) return { ok: false, errorCode: 'not-run' };
+    return {
+      ...current,
+      latencyMs: { models: current.latencyMs.models, chat: current.latencyMs.chat },
+      usage: current.usage === null ? null : { ...current.usage },
+    };
+  }
+
+  /**
+   * Run GET /models (confirm the model is visible) then one minimal JSON chat.
+   * Single-flight; the completed result stays in memory for `mossLlm.status`.
+   * Returns pure metadata — never the key, the prompt or the model output.
+   */
+  async runMossLlmPreflight(): Promise<MossLlmStatus> {
+    const existing = this.mossLlmInFlight;
+    if (existing !== null) return existing;
+    const run = this.executeMossLlmPreflight().finally(() => {
+      if (this.mossLlmInFlight === run) this.mossLlmInFlight = null;
+    });
+    this.mossLlmInFlight = run;
+    return run;
+  }
+
+  private async executeMossLlmPreflight(): Promise<MossLlmStatus> {
+    const baseUrl = this.mossLlmBaseUrl;
+    const model = this.mossLlmModel;
+    // Only the display/log/RPC form strips userinfo; validation below rejects
+    // any configured URL carrying credentials with `bad-config`.
+    const displayBaseUrl = safeMossLlmBaseUrl(baseUrl);
+    const result: MossLlmPreflightResult = {
+      ok: false,
+      baseUrl: displayBaseUrl,
+      model,
+      modelVisible: false,
+      chatOk: false,
+      latencyMs: { models: 0, chat: 0 },
+      usage: null,
+      finishReason: null,
+      errorCode: null,
+    };
+    const finish = (): MossLlmStatus => {
+      this.mossLlmStatus = {
+        ...result,
+        latencyMs: { ...result.latencyMs },
+        usage: result.usage === null ? null : { ...result.usage },
+      };
+      if (!result.ok) {
+        // Metadata only: no key, no upstream body, no prompt, no model output.
+        this.logger.debug?.('dsh-moss-concertante: text-model preflight failed', {
+          errorCode: result.errorCode,
+          baseUrl: result.baseUrl,
+          model: result.model,
+          modelVisible: result.modelVisible,
+          chatOk: result.chatOk,
+          latencyMs: { ...result.latencyMs },
+        });
+      }
+      return this.getMossLlmStatus();
+    };
+    if (!isValidMossLlmBaseUrl(baseUrl)) {
+      result.errorCode = 'bad-config';
+      return finish();
+    }
+    let apiKey: string | null = null;
+    try {
+      apiKey = await this.requireMossKey();
+    } catch {
+      apiKey = null;
+    }
+    if (apiKey === null || apiKey.trim().length === 0) {
+      result.errorCode = 'missing-key';
+      return finish();
+    }
+    const timeoutOption = this.mossLlmTimeoutMs === undefined ? {} : { timeoutMs: this.mossLlmTimeoutMs };
+    const fetchImpl = this.mossLlmFetch ?? this.fetchImpl;
+    const models = await listMossLlmModels({
+      apiKey,
+      baseUrl,
+      fetchImpl,
+      ...timeoutOption,
+    });
+    result.latencyMs.models = models.latencyMs;
+    if (!models.ok) {
+      result.errorCode = models.errorCode ?? 'network';
+      return finish();
+    }
+    result.modelVisible = models.modelIds.includes(model);
+    if (!result.modelVisible) {
+      result.errorCode = 'model-not-visible';
+      return finish();
+    }
+    const chat = await completeMossLlm({
+      apiKey,
+      baseUrl,
+      model,
+      messages: [
+        { role: 'system', content: MOSS_LLM_PREFLIGHT_SYSTEM_PROMPT },
+        { role: 'user', content: MOSS_LLM_PREFLIGHT_USER_PROMPT },
+      ],
+      maxTokens: MOSS_LLM_PREFLIGHT_MAX_TOKENS,
+      json: true,
+      fetchImpl,
+      ...timeoutOption,
+    });
+    result.latencyMs.chat = chat.latencyMs;
+    result.usage = chat.usage;
+    result.finishReason = chat.finishReason;
+    result.chatOk = chat.ok;
+    if (!chat.ok) {
+      result.errorCode = chat.errorCode ?? 'network';
+    } else {
+      result.ok = true;
+      result.errorCode = null;
+    }
+    return finish();
   }
 
   /* ------------------------------- voices ------------------------------- */

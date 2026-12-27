@@ -948,12 +948,69 @@ export function createMockDsh(options = {}) {
 
   // --- workspaces ---------------------------------------------------------
   const archived = [...(options.archivedSessionIds ?? [])];
+  // v3 workspace shape support (DSH 0.4.0-alpha.1+, including rc.1):
+  // `workspaceEnvironments` is a Map or plain object of environmentId -> main
+  // directory, or a function (which may throw, like the real registry's
+  // EnvironmentUnknownError). When omitted the mock registry has no
+  // `environments` member (legacy 0.3.x / pre-tag local tree / mock-only
+  // registry shape); every real 0.4.0-alpha.1+ registry exposes `environments`.
+  const environmentUnknownError = (id) => {
+    const error = makeError(`no environment has the id '${id}'`, 'ENVIRONMENT_UNKNOWN');
+    error.name = 'EnvironmentUnknownError';
+    return error;
+  };
+  const workspaceEnvironmentDirectories = options.workspaceEnvironments;
+  const environments = workspaceEnvironmentDirectories === undefined
+    ? undefined
+    : {
+        mainDirectory(id) {
+          if (typeof workspaceEnvironmentDirectories === 'function') return workspaceEnvironmentDirectories(id);
+          if (workspaceEnvironmentDirectories instanceof Map) {
+            if (workspaceEnvironmentDirectories.has(id)) return workspaceEnvironmentDirectories.get(id);
+            throw environmentUnknownError(id);
+          }
+          if (workspaceEnvironmentDirectories !== null
+            && typeof workspaceEnvironmentDirectories === 'object'
+            && Object.prototype.hasOwnProperty.call(workspaceEnvironmentDirectories, id)) {
+            return workspaceEnvironmentDirectories[id];
+          }
+          throw environmentUnknownError(id);
+        },
+      };
   const workspaces = (options.workspaces ?? []).map((ws) => {
     const sessionIds = ws.sessionIds !== undefined
       ? [...ws.sessionIds]
       : [...records.values()].filter((record) => record.workspaceId === ws.id).map((record) => record.sessionId);
-    return { id: ws.id, path: ws.path, title: ws.title, sessionIds };
+    const record = { id: ws.id, title: ws.title, sessionIds };
+    if (ws.path !== undefined) record.path = ws.path;
+    if (ws.defaultEnvironmentId !== undefined) record.defaultEnvironmentId = ws.defaultEnvironmentId;
+    return record;
   });
+  /**
+   * Directory for a newly created workspace session. Mirrors real DSH
+   * 0.4.0-alpha.1+ create: a workspace whose `defaultEnvironmentId` cannot be
+   * resolved (missing registry service, unknown id, throwing or unusable read)
+   * throws `EnvironmentUnknownError` instead of silently creating a cwd-less
+   * session. A non-empty legacy `path` keeps priority (merged legacy/mock-only
+   * fixture shape).
+   */
+  const workspaceDirectoryOrThrow = (ws) => {
+    if (!ws) return undefined;
+    if (typeof ws.path === 'string' && ws.path.trim().length > 0) return ws.path;
+    const environmentId = ws.defaultEnvironmentId;
+    if (typeof environmentId !== 'string' || environmentId.trim().length === 0) return undefined;
+    if (environments === undefined) throw environmentUnknownError(environmentId);
+    let directory;
+    try {
+      directory = environments.mainDirectory(environmentId);
+    } catch {
+      throw environmentUnknownError(environmentId);
+    }
+    if (typeof directory !== 'string' || directory.trim().length === 0) {
+      throw environmentUnknownError(environmentId);
+    }
+    return directory;
+  };
   const workspaceRegistry = {
     list() {
       return workspaces.map((ws) => ({ ...ws, sessionIds: [...ws.sessionIds] }));
@@ -961,6 +1018,7 @@ export function createMockDsh(options = {}) {
     get archivedSessionIds() {
       return archived;
     },
+    ...(environments !== undefined ? { environments } : {}),
   };
 
   // --- prompt handlers / cancel handlers ----------------------------------
@@ -987,20 +1045,26 @@ export function createMockDsh(options = {}) {
       calls.create.push(structuredClone(request));
       if (typeof options.create === 'function') return options.create(request, { dsh: harness, now });
       if (options.createError) throw options.createError;
-      if (request.workspaceId !== undefined) {
-        const ws = workspaces.find((item) => item.id === request.workspaceId);
-        if (!ws) throw makeError(`workspace "${request.workspaceId}" not found`, 'workspace/not-found');
+      const ws = request.workspaceId !== undefined
+        ? workspaces.find((item) => item.id === request.workspaceId)
+        : undefined;
+      if (request.workspaceId !== undefined && !ws) {
+        throw makeError(`workspace "${request.workspaceId}" not found`, 'workspace/not-found');
       }
+      // Real DSH 0.4.0-alpha.1+ (v3) create throws when the workspace's default
+      // environment cannot be resolved.
+      const workspaceDirectory = workspaceDirectoryOrThrow(ws);
       const sessionId = options.createdSessionId ?? `sess-new-${++createdSeq}`;
-      const ws = request.workspaceId !== undefined ? workspaces.find((item) => item.id === request.workspaceId) : undefined;
       addSession({
         sessionId,
         title: undefined,
         blank: true,
-        cwd: request.cwd ?? ws?.path,
+        cwd: request.cwd ?? workspaceDirectory,
         workspaceId: request.workspaceId,
         updatedAt: now(),
       });
+      // Real DSH attaches a workspace-created session to that workspace.
+      if (ws && !ws.sessionIds.includes(sessionId)) ws.sessionIds.unshift(sessionId);
       return { sessionId };
     },
     async resolveAgent(sessionId) {

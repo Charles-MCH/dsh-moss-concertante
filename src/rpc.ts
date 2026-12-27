@@ -1433,6 +1433,20 @@ export class ControlPlane {
           if (signal?.aborted) return failure('cancelled', '请求已取消。');
           return success(preview);
         }
+        case 'mossLlm.preflight': {
+          // Read-only text-model connectivity check (GET /models + one minimal
+          // JSON chat). Owner-only via the guard above; the result is pure
+          // metadata (no key, prompt or model output). Never touches the live
+          // call and never appends a spoken frame.
+          if (signal?.aborted) return failure('cancelled', '请求已取消。');
+          const result = await m.runMossLlmPreflight();
+          if (signal?.aborted) return failure('cancelled', '请求已取消。');
+          return success(result);
+        }
+        case 'mossLlm.status': {
+          // Last completed preflight (in memory), or `{ ok:false, errorCode:'not-run' }`.
+          return success(m.getMossLlmStatus());
+        }
         default:
           return failure('unknown-endpoint', `未知控制端点：${name || '(empty)'}。`);
       }

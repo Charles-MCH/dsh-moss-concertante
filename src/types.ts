@@ -116,7 +116,17 @@ export interface PluginSettings {
   credentials: Record<string, { allowBackendModelRead: boolean }>;
   /** MOSS direct tools: master switch, allowlist and execution limits (default off). */
   directTools: DirectToolSettings;
+  /**
+   * Permission mode applied to the ONE session created by
+   * `concertante_voice_session_create`; default `'auto'` (Auto review with
+   * workspace-write fallback). `'workspace-write'` never tries Auto and
+   * `'default'` never touches the permission port.
+   */
+  sessionCreatePermission: SessionCreatePermissionMode;
 }
+
+/** See {@link PluginSettings.sessionCreatePermission}. */
+export type SessionCreatePermissionMode = 'auto' | 'workspace-write' | 'default';
 
 /** Client<->Host control plane over ctx.connection.rpc channel '/moss-concertante'. */
 export type ControlEndpoint =
@@ -195,6 +205,7 @@ export const DEFAULT_SETTINGS: PluginSettings = deepFreeze({
   timelineReceipts: true,
   credentials: {},
   directTools: DEFAULT_DIRECT_TOOL_SETTINGS,
+  sessionCreatePermission: 'auto',
 });
 
 /** MOSS protocol constants. */

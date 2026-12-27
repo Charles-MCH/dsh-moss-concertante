@@ -267,7 +267,15 @@ export interface PluginSettings {
   credentials: Record<string, { allowBackendModelRead: boolean }>;
   /** Present when the Host supports voice direct tools. */
   directTools?: DirectToolsSettings;
+  /**
+   * Permission mode applied to the session created by the voice create tool.
+   * Older Hosts omit it; the UI treats absence as the default `'auto'`.
+   */
+  sessionCreatePermission?: SessionCreatePermissionMode;
 }
+
+/** See {@link PluginSettings.sessionCreatePermission}. */
+export type SessionCreatePermissionMode = 'auto' | 'workspace-write' | 'default';
 
 /**
  * Patch accepted by `settings.set`: `directTools` is merged field-by-field on

@@ -162,14 +162,41 @@ export interface SessionControllerPort {
 
 export interface Workspace {
   readonly id: string;
-  readonly path: string;
+  /**
+   * Legacy directory shape kept only as a defensive branch. No official DSH
+   * 0.4.0-alpha.1+ record carries `path` (workspace storage v3, introduced in
+   * alpha.1 and also used by rc.1); the shape exists only in 0.3.x, pre-tag
+   * local trees (labeled alpha.1 before the v3 merge) and test fixtures.
+   */
+  readonly path?: string;
+  /**
+   * DSH 0.4.0+ workspace storage v3 (since alpha.1, including rc.1): id of the
+   * workspace's default environment. Its main directory is read through
+   * `WorkspaceRegistryPort.environments`. Optional only because legacy 0.3.x /
+   * mock records omit it.
+   */
+  readonly defaultEnvironmentId?: string;
   readonly title?: string;
+  /** Present in v3 and legacy records; membership is the sole authority for ownership. */
   readonly sessionIds: readonly string[];
+}
+
+/** DSH 0.4.0+ (v3) environment reads used only to resolve a workspace display directory. */
+export interface WorkspaceEnvironmentsPort {
+  mainDirectory(id: string): string;
 }
 
 export interface WorkspaceRegistryPort {
   list(): readonly Workspace[] | Promise<readonly Workspace[]>;
   readonly archivedSessionIds: readonly string[];
+  /**
+   * DSH 0.4.0+ (v3) synchronous environment reads. Every supported runtime
+   * (0.4.0-alpha.1+, including rc.1) exposes `environments` on the registry;
+   * optional only for legacy 0.3.x / pre-tag local trees / test mock
+   * registries. A missing or throwing read degrades to the title / id display
+   * fallback instead of failing a listing or tool.
+   */
+  readonly environments?: WorkspaceEnvironmentsPort;
 }
 
 export type TitleSnapshotResult =
@@ -185,6 +212,13 @@ export interface SettingsPort {
   addAllowedSession(id: string): void | Promise<void>;
   getCurrentTarget(): string | null | undefined | Promise<string | null | undefined>;
   setCurrentTarget(id: string | null): void | Promise<void>;
+  /**
+   * Permission mode for sessions created by `concertante_voice_session_create`
+   * (`'auto' | 'workspace-write' | 'default'`). Optional so custom/older
+   * SettingsPort implementations keep working; a missing getter, a throw or
+   * any illegal value is treated as `'auto'` by the tool.
+   */
+  getSessionCreatePermission?(): 'auto' | 'workspace-write' | 'default';
 }
 
 /* -------------------------------------------------------------------------- */
@@ -306,6 +340,32 @@ export interface QuestionResolutionPort {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Permission presets (sessions created by the voice create tool only)        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Host permission-preset writer for `concertante_voice_session_create`.
+ *
+ * Mirrors the public, host-callable surface of DSH 0.4.0-rc.1
+ * `PermissionPresetService` (`packages/interaction/permission-presets/src/index.ts`):
+ * - `names` lists the configured presets and appends `auto` only while the
+ *   experimental Auto review integration is live (`registerAuto`, :305-307).
+ * - `setPreset({ sessionId, preset })` switches exactly one live Session
+ *   (:339-342); it throws on an unknown preset or a non-live Session and
+ *   never touches any other Session.
+ *
+ * The tool consumes this port defensively: a missing port or any throw
+ * degrades to `workspace-write` (or leaves the profile default) and never
+ * fails session creation.
+ */
+export interface SessionPermissionPort {
+  /** Selectable preset names; contains `auto` only while Auto review is registered. */
+  readonly names: readonly string[];
+  /** Switch exactly one live Session to a preset; throws when unavailable. */
+  setPreset(request: { readonly sessionId: SessionId; readonly preset: string }): unknown;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Tool execution context and generic MOSS function tool shape                */
 /* -------------------------------------------------------------------------- */
 
@@ -319,6 +379,14 @@ export interface SessionToolContext {
   readonly questions?: QuestionResolutionPort;
   /** Immediate local task cancellation / in-flight supplement delivery. */
   readonly taskControl?: TaskControlPort;
+  /**
+   * Outcome of one task-control tool execution, reported once from the tool's
+   * single exit: `ok` is true only when the cancel/update actually succeeded.
+   * Used by the dispatch-promise watchdog to count real backend actions only.
+   */
+  readonly taskControlOutcome?: (kind: 'cancel' | 'update', ok: boolean) => void;
+  /** Permission preset writer for sessions created by this plugin's create tool only. */
+  readonly permissions?: SessionPermissionPort;
   /** Per-call cancellation; forwarded to DSH controller calls. */
   readonly signal?: AbortSignal;
   /** Injectable clock for deterministic tests; epoch ms. */

@@ -192,6 +192,7 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
   if (ctx.logger && typeof ctx.logger === 'object') options.mossLogger = ctx.logger;
   if (cfg.debugTranscriptFrames === true) options.debugTranscriptFrames = true;
   if (isRecord(cfg.timeline)) options.timeline = cfg.timeline as NonNullable<GlobalVoiceManagerOptions['timeline']>;
+  if (isRecord(cfg.mossLlm)) options.mossLlm = cfg.mossLlm as GlobalVoiceManagerOptions['mossLlm'];
 
   // MOSS direct tools: expose the manager's own dedicated-Agent catalog to the
   // read-only `directTools.catalog` RPC endpoint.
