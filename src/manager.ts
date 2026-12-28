@@ -4197,10 +4197,39 @@ export class GlobalVoiceManager implements SettingsPort {
         if (question.multiSelect === true) lines.push('（本题可多选）');
         if (typeof question.detail === 'string' && question.detail.trim().length > 0) lines.push(`补充说明：${question.detail.trim()}`);
       });
-      lines.push('请用户直接在电脑或手机界面上选择，或明确口述答案；只有用户明确回答后，才可调用 concertante_voice_answer_question 回传上面的 requestId 和答案，不要猜测或编造。');
-      const scrubbed = this.scrubOrNull(lines.join('\n'));
-      if (scrubbed === null) return false;
-      const text = clampAppendContent(scrubbed, MOSS_LIMITS.appendMaxChars);
+      // Fixed safety sentence: wording unchanged. It is appended AFTER the
+      // question/option clamp together with the id meta, and has priority
+      // over the meta (a tight budget drops the whole meta, never the
+      // sentence).
+      const SAFETY_SENTENCE = '请用户直接在电脑或手机界面上选择，或明确口述答案；只有用户明确回答后，才可调用 concertante_voice_answer_question 回传上面的 requestId 和答案，不要猜测或编造。';
+      const scrubbedBody = this.scrubOrNull(lines.join('\n'));
+      if (scrubbedBody === null) return false;
+      const scrubbedSafety = this.scrubOrNull(SAFETY_SENTENCE);
+      if (scrubbedSafety === null) return false;
+      // Spoken-question id exposure: keep every spoken sentence above
+      // unchanged and append one compact meta suffix at the very end carrying
+      // the ORIGINAL question ids (exact, never trimmed or normalized, so they
+      // match validation). Each id is scrubbed completely BEFORE assembly.
+      const rawIds: string[] = [];
+      for (const question of info.questions) {
+        const questionId = question && typeof question.id === 'string' ? question.id : '';
+        if (questionId.length > 0 && !rawIds.includes(questionId)) rawIds.push(questionId);
+      }
+      const scrubbedIds: string[] = [];
+      for (const rawId of rawIds) {
+        const scrubbedId = this.scrubOrNull(rawId);
+        if (scrubbedId === null) return false;
+        if (scrubbedId.length > 0 && !scrubbedIds.includes(scrubbedId)) scrubbedIds.push(scrubbedId);
+      }
+      const safetyChars = Array.from(scrubbedSafety).length;
+      // Reserve one code point for the '\n' separator between body and safety.
+      const metaBudget = Math.min(600, Math.max(0, MOSS_LIMITS.appendMaxChars - safetyChars - 1));
+      const meta = this.buildQuestionIdsMeta(scrubbedIds, metaBudget);
+      const bodyBudget = Math.max(0, MOSS_LIMITS.appendMaxChars - safetyChars - Array.from(meta).length - 1);
+      const clampedBody = clampAppendContent(scrubbedBody, bodyBudget);
+      const text = clampedBody.length > 0
+        ? `${clampedBody}\n${scrubbedSafety}${meta}`
+        : `${scrubbedSafety}${meta}`;
       // Questions are interactive: always spoken, exempt from the spoken budget.
       return this.reportThroughActiveRun(text, {
         spoken: true,
@@ -4211,6 +4240,28 @@ export class GlobalVoiceManager implements SettingsPort {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * M3: assemble the trailing question-id meta from COMPLETE ids only. Ids
+   * are added one by one while they fit `metaBudget` code points (wrapper and
+   * the "等 N 个问题" suffix included). An id that does not fit is omitted
+   * whole and counted; no id is ever cut in half. If not even one id fits,
+   * the whole meta is omitted. Returns the meta string ('' when omitted).
+   */
+  private buildQuestionIdsMeta(ids: readonly string[], metaBudget: number): string {
+    if (ids.length === 0 || metaBudget <= 0) return '';
+    const prefix = '（回答时用问题 id：';
+    const suffix = '）';
+    const full = `${prefix}${ids.join('、')}${suffix}`;
+    if (Array.from(full).length <= metaBudget) return full;
+    let best = '';
+    for (let shown = 1; shown < ids.length; shown += 1) {
+      const candidate = `${prefix}${ids.slice(0, shown).join('、')}；等 ${ids.length - shown} 个问题${suffix}`;
+      if (Array.from(candidate).length <= metaBudget) best = candidate;
+      else break;
+    }
+    return best;
   }
 
   /**
@@ -4240,24 +4291,47 @@ export class GlobalVoiceManager implements SettingsPort {
       const toolText = scrubbedTool.length > 80 ? `${scrubbedTool.slice(0, 79)}…` : scrubbedTool;
       const subjectText = scrubbedSubject.length > 80 ? `${scrubbedSubject.slice(0, 79)}…` : scrubbedSubject;
       const reason = reasonText.length > 0 ? `（${reasonText}）` : '';
-      let raw: string;
+      let rawBody: string;
+      let rawSafety: string;
       if (info.intent === 'plan-review') {
         const target = toolText ? `计划（${toolText}）` : '计划';
-        raw = `需要用户审阅${target}${reason}。请用户在电脑或手机界面上亲自批准或拒绝该计划；语音不能代答审批，也不要调用 concertante_voice_answer_question。`;
+        rawBody = `需要用户审阅${target}${reason}。`;
+        rawSafety = '请用户在电脑或手机界面上亲自批准或拒绝该计划；语音不能代答审批，也不要调用 concertante_voice_answer_question。';
       } else if (info.intent === 'approval') {
         const target = subjectText
           ? `应用 ${subjectText}`
           : (toolText ? `工具 ${toolText}` : '某项操作');
-        raw = `需要审批：${target} 请求访问权限${reason}。请用户在电脑或手机界面上亲自批准或拒绝（可选择仅本次允许/拒绝，或始终允许/始终拒绝）；语音不能代答审批，也不要调用 concertante_voice_answer_question。`;
+        rawBody = `需要审批：${target} 请求访问权限${reason}。`;
+        rawSafety = '请用户在电脑或手机界面上亲自批准或拒绝（可选择仅本次允许/拒绝，或始终允许/始终拒绝）；语音不能代答审批，也不要调用 concertante_voice_answer_question。';
       } else {
         const tool = toolText ? `工具 ${toolText}` : '某项操作';
-        raw = `需要审批：${tool} 请求执行${reason}。请在电脑或手机界面上亲自批准或拒绝；语音不能代答审批，也不要调用 concertante_voice_answer_question。`;
+        rawBody = `需要审批：${tool} 请求执行${reason}。`;
+        rawSafety = '请在电脑或手机界面上亲自批准或拒绝；语音不能代答审批，也不要调用 concertante_voice_answer_question。';
       }
-      // Defense in depth: scrub the composed (already-scrubbed) hint once more,
-      // then clamp the full text; the fixed instruction is within the budget.
-      const scrubbed = this.scrubOrNull(raw);
-      if (scrubbed === null) return false;
-      const text = clampAppendContent(scrubbed, 600);
+      // Defense in depth: scrub each composed (already-scrubbed) part once
+      // more, completely, BEFORE any clamp. The fixed safety sentence is
+      // appended AFTER the body clamp together with the (optional) approval-id
+      // meta, so neither can push the "语音不能代答审批" instruction out of the
+      // 600 code-point hint.
+      const scrubbedBody = this.scrubOrNull(rawBody);
+      if (scrubbedBody === null) return false;
+      const scrubbedSafety = this.scrubOrNull(rawSafety);
+      if (scrubbedSafety === null) return false;
+      const safetyChars = Array.from(scrubbedSafety).length;
+      // Approval id exposure: keep the spoken sentence unchanged and append a
+      // compact trailing meta with the COMPLETE approval request id (never cut
+      // in half). It is capped at 100 code points and only gets what remains
+      // of the 600 code-point budget after the safety sentence; if it does
+      // not fit whole, the meta is omitted entirely.
+      const rawMeta = typeof info.requestId === 'string' && info.requestId.length > 0
+        ? `（审批请求 id：${info.requestId}）`
+        : '';
+      const scrubbedMeta = rawMeta.length > 0 ? this.scrubOrNull(rawMeta) : '';
+      if (scrubbedMeta === null) return false;
+      const metaLimit = Math.min(100, Math.max(0, 600 - safetyChars));
+      const meta = scrubbedMeta.length > 0 && Array.from(scrubbedMeta).length <= metaLimit ? scrubbedMeta : '';
+      const bodyBudget = Math.max(0, 600 - safetyChars - Array.from(meta).length);
+      const text = `${clampAppendContent(scrubbedBody, bodyBudget)}${scrubbedSafety}${meta}`;
       const options: ProgressOptions = {
         spoken: true,
         priority: true,

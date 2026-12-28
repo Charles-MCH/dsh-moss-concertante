@@ -332,6 +332,13 @@ export interface PendingVoiceInteraction {
 export interface QuestionResolutionPort {
   pendingInteractions(): readonly PendingVoiceInteraction[] | Promise<readonly PendingVoiceInteraction[]>;
   /**
+   * Pending approval-class interactions (legacy `approval/request` and
+   * approval / plan-review intent questions) still bound to the live voice
+   * target. Read-only exposure so tools can show the approval request ids;
+   * approvals can never be answered through `resolveQuestion` / MOSS.
+   */
+  pendingApprovals?(): readonly PendingVoiceInteraction[] | Promise<readonly PendingVoiceInteraction[]>;
+  /**
    * Resolve the still-pending question Promise with validated answers.
    * Returns false when the request is no longer pending (answered elsewhere,
    * cancelled, expired or never forwarded).

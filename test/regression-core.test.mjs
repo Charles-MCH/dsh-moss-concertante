@@ -426,8 +426,14 @@ test('H3/M7 target question is announced and answerable through MOSS on a deskto
   assert.equal(approvalUi.length, 1);
   assert.equal(approvalUi[0].kind, 'approval');
   assert.equal(bridge.pendingInteractions().length, 0, 'approvals are not listed by the question port');
+  const approvalPort = bridge.pendingApprovals();
+  assert.equal(approvalPort.length, 1, 'approvals are exposed read-only for id lookup');
+  assert.equal(approvalPort[0].requestId, approvalUi[0].requestId);
+  assert.equal(approvalPort[0].kind, 'approval');
+  assert.equal(approvalPort[0].forwardedToMoss, true, 'forwardedToMoss reflects the accepted approval announcement');
   assert.equal(bridge.answer(approvalUi[0].requestId, { outcome: 'rejected' }).accepted, true);
   assert.equal(await approvalPending, 'rejected');
+  assert.deepEqual(bridge.pendingApprovals(), [], 'a resolved approval is no longer exposed');
   bridge.dispose();
 });
 
@@ -2757,8 +2763,17 @@ test('M1/M10 manager announcements: scrub the COMPLETE text before the spoken cl
         }), true);
         const prefixLen = spoken[0].indexOf('MARKER');
         assert.ok(prefixLen > 0);
+        assert.ok(spoken[0].endsWith('（回答时用问题 id：q1）'), 'question announcement appends a compact question-id meta suffix');
+        const QUESTION_SAFETY = '请用户直接在电脑或手机界面上选择，或明确口述答案；只有用户明确回答后，才可调用 concertante_voice_answer_question 回传上面的 requestId 和答案，不要猜测或编造。';
         spoken.length = 0;
-        const boundaryQuestion = `${'x'.repeat(1990 - prefixLen)}${SECRET}${'y'.repeat(50)}`;
+        // The body is clamped with room reserved for the fixed safety sentence
+        // (appended after the clamp), the '\n' separator and the trailing id
+        // meta, so a long question can never truncate either of them away.
+        const bodyBudget = 2000
+          - Array.from('（回答时用问题 id：q1）').length
+          - 1
+          - Array.from(QUESTION_SAFETY).length;
+        const boundaryQuestion = `${'x'.repeat(bodyBudget - 10 - prefixLen)}${SECRET}${'y'.repeat(50)}`;
         assert.equal(manager.announceQuestion({
           requestId: 'q_ann_1',
           sessionId: 's1',
@@ -2769,6 +2784,9 @@ test('M1/M10 manager announcements: scrub the COMPLETE text before the spoken cl
         assert.equal(spoken[0].includes(SECRET.slice(0, 16)), false, 'no partial secret prefix survives the clamp');
         assert.equal(spoken[0].includes('<redacted'), true, 'the replacement marker is what gets clamped');
         assert.ok(spoken[0].length <= 2000, 'spoken question commentary stays within the MOSS append limit');
+        assert.ok(spoken[0].endsWith('（回答时用问题 id：q1）'), 'the question-id meta survives the clamp');
+        assert.ok(spoken[0].includes(QUESTION_SAFETY), 'the fixed safety sentence survives the body clamp and precedes the meta');
+        assert.ok(spoken[0].indexOf(QUESTION_SAFETY) < spoken[0].indexOf('（回答时用问题 id：q1）'));
 
         // 2) options and detail are scrubbed too before the clamp.
         assert.equal(manager.announceQuestion({
@@ -2786,6 +2804,7 @@ test('M1/M10 manager announcements: scrub the COMPLETE text before the spoken cl
         assert.match(qText, /用哪个密码 <redacted>？/);
         assert.match(qText, /opt <redacted>/);
         assert.match(qText, /detail <redacted>/);
+        assert.ok(qText.endsWith('（回答时用问题 id：q2）'));
 
         // 3) approval hint: toolName and the long reason are scrubbed before the 600-char clamp.
         // The old code did reason.slice(0,160) before scrubbing; the secret sits
@@ -2799,15 +2818,18 @@ test('M1/M10 manager announcements: scrub the COMPLETE text before the spoken cl
         assert.match(aText, /<redacted>/);
         assert.ok(aText.length <= 600, 'approval hint stays short');
         assert.match(aText, /语音不能代答审批/);
+        assert.ok(aText.endsWith('（审批请求 id：a_ann_1）'), 'approval announcement appends the approval request id');
 
         // 4) intent approval / plan-review hints: approval wording, never a spoken answerable question.
         assert.equal(manager.announceApproval({ requestId: 'a_ann_2', sessionId: 's1', intent: 'approval', subjectName: 'Terminal' }), true);
         assert.match(spoken[3], /Terminal/);
         assert.match(spoken[3], /需要审批/);
         assert.match(spoken[3], /语音不能代答审批/);
+        assert.ok(spoken[3].endsWith('（审批请求 id：a_ann_2）'));
         assert.equal(manager.announceApproval({ requestId: 'a_ann_3', sessionId: 's1', intent: 'plan-review' }), true);
         assert.match(spoken[4], /需要用户审阅计划/);
         assert.match(spoken[4], /语音不能代答审批/);
+        assert.ok(spoken[4].endsWith('（审批请求 id：a_ann_3）'));
         assert.equal(spoken.length, 5);
 
         // 5) scrub failure is fail-closed: nothing is spoken.
@@ -2823,6 +2845,100 @@ test('M1/M10 manager announcements: scrub the COMPLETE text before the spoken cl
         assert.equal(manager.announceApproval({ requestId: 'a_ann_fail', sessionId: 's1', toolName: 'bash', reason: `leak ${SECRET}` }), false);
         assert.equal(spoken.length, 5, 'no announcement when scrubbing fails');
         manager.scrub = originalScrub;
+      } finally {
+        manager.activeRun = null;
+      }
+    } finally {
+      await manager.dispose();
+    }
+  });
+});
+
+test('M3 review: question/approval id meta only contains complete ids (no half id), keeps the fixed safety sentence, stays within 2000/600 code points, omits the meta when even one id does not fit, and never trims ids', async () => {
+  await withTempDir(async (dir) => {
+    const dsh = createMockDsh(baseOptions({ allowed: ['s1'] }));
+    const fake = createFakeCtx(dsh);
+    const store = new JsonStore({ dataDir: dir });
+    const manager = new GlobalVoiceManager({
+      ctx: fake.ctx,
+      store,
+      connectionFactory: () => new FakeMossConn(),
+      logger: fake.ctx.logger,
+      createToolRegistry: () => dsh.tools,
+    });
+    const QUESTION_SAFETY = '请用户直接在电脑或手机界面上选择，或明确口述答案；只有用户明确回答后，才可调用 concertante_voice_answer_question 回传上面的 requestId 和答案，不要猜测或编造。';
+    const APPROVAL_SAFETY = '请在电脑或手机界面上亲自批准或拒绝；语音不能代答审批，也不要调用 concertante_voice_answer_question。';
+    try {
+      await manager.ensureReady();
+      const spoken = [];
+      manager.activeRun = {
+        taskId: 't-meta',
+        task: { taskId: 't-meta', status: 'running' },
+        reportProgress: (text) => {
+          spoken.push(text);
+          return true;
+        },
+      };
+      try {
+        // 1) 80 ids of 16 chars: the 600-code-point meta budget cannot hold all.
+        const ids = Array.from({ length: 80 }, (_, i) => `q_${String(i).padStart(14, '0')}`);
+        assert.equal(manager.announceQuestion({
+          requestId: 'q_meta_many',
+          sessionId: 's1',
+          questions: ids.map((id) => ({ id, question: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] })),
+        }), true);
+        const many = spoken.at(-1);
+        assert.ok(Array.from(many).length <= 2000, 'question announcement stays within 2000 code points');
+        assert.ok(many.includes(QUESTION_SAFETY), 'the fixed safety sentence survives a large meta');
+        assert.ok(many.endsWith('）'), 'meta is closed; no half-built suffix');
+        const metaStart = many.lastIndexOf('（回答时用问题 id：');
+        assert.ok(metaStart > 0 && many.indexOf(QUESTION_SAFETY) < metaStart, 'safety sentence precedes the meta');
+        const meta = many.slice(metaStart);
+        assert.ok(Array.from(meta).length <= 600, 'meta stays within its 600 code point budget');
+        const inner = meta.slice('（回答时用问题 id：'.length, -1);
+        const [idList, omittedPart] = inner.split('；等 ');
+        const shownIds = idList.split('、');
+        for (const shown of shownIds) assert.ok(ids.includes(shown), `meta id must be a complete original id: ${shown}`);
+        const omitted = Number(/^(\d+) 个问题$/.exec(omittedPart ?? '')?.[1] ?? '0');
+        assert.equal(shownIds.length + omitted, ids.length, 'shown + omitted accounts for every question');
+        assert.ok(omitted > 0, 'ids that do not fit are omitted whole and counted');
+        for (const id of ids) {
+          if (shownIds.includes(id)) continue;
+          assert.equal(meta.includes(id), false, `an omitted id must not appear in the meta: ${id}`);
+        }
+        assert.match(inner, new RegExp(`^(?:q_\\d{14}、)*q_\\d{14}(?:；等 ${omitted} 个问题)?$`), 'every meta token is one complete 16-char id');
+
+        // 2) a single id too long for the meta budget: the entire meta is omitted.
+        const hugeId = `q_${'x'.repeat(700)}`;
+        assert.equal(manager.announceQuestion({
+          requestId: 'q_meta_huge',
+          sessionId: 's1',
+          questions: [{ id: hugeId, question: '短问题' }],
+        }), true);
+        const huge = spoken.at(-1);
+        assert.ok(Array.from(huge).length <= 2000);
+        assert.ok(huge.includes(QUESTION_SAFETY), 'safety sentence present when the meta is omitted');
+        assert.equal(huge.includes('（回答时用问题 id：'), false, 'meta omitted entirely when not even one full id fits');
+        assert.equal(huge.includes(hugeId.slice(0, 32)), false, 'no half id leaks');
+
+        // 3) ids are NOT trimmed: the spoken meta uses the exact original id.
+        assert.equal(manager.announceQuestion({
+          requestId: 'q_meta_ws',
+          sessionId: 's1',
+          questions: [{ id: '  q_ws  ', question: '带空白的 id' }],
+        }), true);
+        assert.ok(spoken.at(-1).endsWith('（回答时用问题 id：  q_ws  ）'), 'the raw untrimmed id is spoken');
+
+        // 4) approval: an overlong requestId is omitted whole (never cut in
+        // half) and the fixed "语音不能代答审批" sentence stays within 600.
+        const longRequestId = `a_${'y'.repeat(300)}`;
+        assert.equal(manager.announceApproval({ requestId: longRequestId, sessionId: 's1', toolName: 'bash', reason: '执行命令' }), true);
+        const approval = spoken.at(-1);
+        assert.ok(Array.from(approval).length <= 600, 'approval hint stays within 600 code points');
+        assert.ok(approval.includes(APPROVAL_SAFETY), 'approval safety sentence survives');
+        assert.equal(approval.includes('（审批请求 id：'), false, 'overlong approval meta is omitted entirely');
+        assert.equal(approval.includes('yyyyyyyy'), false, 'no partial requestId leaks');
+        assert.equal(approval.endsWith('。'), true, 'hint ends at the untouched safety sentence');
       } finally {
         manager.activeRun = null;
       }
@@ -2951,10 +3067,14 @@ test('P2 manager routing: Timeline receipts append the dedupe hint, stay silent 
         assert.equal(calls.at(-1).options.spoken, true);
         assert.equal(calls.at(-1).options.priority, true);
         assert.equal(calls.at(-1).text.includes(TIMELINE_RECEIPT_DEDUPE_HINT), false);
+        assert.ok(calls.at(-1).text.endsWith('（回答时用问题 id：q1）'), 'question commentary carries the question id');
+        assert.ok(task.progress.at(-1).text.endsWith('（回答时用问题 id：q1）'), 'task.progress text written by the question announcement carries the question id');
         assert.equal(manager.announceApproval({ requestId: 'a_progress', sessionId: 's1', toolName: 'bash', reason: '执行命令' }), true);
         assert.equal(calls.at(-1).options.spoken, true);
         assert.equal(calls.at(-1).options.priority, true);
         assert.equal(calls.at(-1).text.includes(TIMELINE_RECEIPT_DEDUPE_HINT), false);
+        assert.ok(calls.at(-1).text.endsWith('（审批请求 id：a_progress）'), 'approval commentary carries the approval request id');
+        assert.ok(task.progress.at(-1).text.endsWith('（审批请求 id：a_progress）'), 'task.progress text written by the approval announcement carries the approval request id');
 
         // The last two calls are the interactive notices, both spoken + priority.
         assert.deepEqual(calls.map((c) => [c.options.spoken === true, c.options.priority === true]), [

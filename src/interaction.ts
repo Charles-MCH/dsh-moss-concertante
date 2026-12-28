@@ -1477,6 +1477,42 @@ export class InteractionBridge implements QuestionResolutionPort {
   }
 
   /**
+   * Pending approval-class interactions exposed read-only (task view / answer
+   * tool diagnostics). Approvals are NEVER answerable through MOSS: they stay
+   * out of `pendingInteractions()`, `resolveQuestion()` rejects them, and this
+   * method only reports the request id, tool name and scrubbed original
+   * questions/options for records still bound to the live voice target.
+   * `forwardedToMoss` is true only after the approval hint was really accepted.
+   */
+  pendingApprovals(): readonly PendingVoiceInteraction[] {
+    const out: PendingVoiceInteraction[] = [];
+    for (const record of this.pending.values()) {
+      if (record.kind !== 'approval' || record.settled || record.removed) continue;
+      if (record.remoteState !== 'pending' && !(record.remoteState === 'failed' && !record.localRejected)) continue;
+      if (!this.isBound(record)) continue;
+      const entry: {
+        requestId: string;
+        kind: 'approval';
+        sessionId?: string;
+        toolName?: string;
+        questions: readonly InteractionQuestionItem[];
+        forwardedToMoss: boolean;
+        createdAt?: number;
+      } = {
+        requestId: record.requestId,
+        kind: 'approval',
+        questions: record.uiQuestions,
+        forwardedToMoss: record.announced === true,
+        createdAt: record.createdAt,
+      };
+      if (record.sessionId) entry.sessionId = record.sessionId;
+      if (record.toolName !== undefined) entry.toolName = record.toolName;
+      out.push(entry);
+    }
+    return out;
+  }
+
+  /**
    * Map answers validated against the scrubbed/clamped UI questions back onto
    * the ORIGINAL option labels by position. Custom text is passed through
    * unchanged (it is the user's answer, returned locally to DSH).
