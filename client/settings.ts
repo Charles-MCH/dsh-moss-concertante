@@ -3155,8 +3155,6 @@ export function createSettingsSection({ api, store, t }: SettingsDeps): (props: 
       h(StatusCard, { ...shared, credentials: data.credentials }),
       h(CredentialRequestsCard, { ...shared }),
       h(WhitelistCard, { ...shared, sessions: data.sessions }),
-      h(SessionPermissionCard, { ...shared, settings: data.settings }),
-      h(LlmReviewCard, { ...shared, settings: data.settings }),
       h(MossCredentialCard, { ...shared, credentials: data.credentials }),
       h(UserCredentialsCard, { ...shared, credentials: data.credentials }),
       h(TokensCard, { ...shared, tokens: data.tokens }),
@@ -3164,6 +3162,8 @@ export function createSettingsSection({ api, store, t }: SettingsDeps): (props: 
       h(DirectToolsCard, { ...shared, settings: data.settings }),
       h(ProfileCard, { ...shared, settings: data.settings }),
       h(SummarizerCard, { ...shared, settings: data.settings }),
+      h(SessionPermissionCard, { ...shared, settings: data.settings }),
+      h(LlmReviewCard, { ...shared, settings: data.settings }),
     );
   }
   return SettingsSection;

@@ -99,8 +99,10 @@ test('LLM review copy exists in both dictionaries with matching placeholders', (
   assert.equal(en['settings.llmReview.title'], 'LLM review');
   assert.equal(zh['settings.llmReview.watchdog'], '看门狗复核');
   assert.equal(zh['settings.llmReview.prevoice'], '播报前过滤');
-  assert.equal(zh['settings.llmReview.shadowHint'], '影子模式只记录判定元数据、不改变行为');
-  assert.ok(en['settings.llmReview.shadowHint'].includes('Shadow mode'));
+  assert.equal(zh['settings.llmReview.shadowHint'], '试运行：模型照常判断，但只把判断记进日志，实际行为不变。');
+  assert.ok(en['settings.llmReview.shadowHint'].includes('Dry run'));
+  assert.ok(!zh['settings.llmReview.desc'].includes('武装'), 'desc avoids the armed jargon');
+  assert.ok(!zh['settings.llmReview.mode.shadow'].includes('影子'), 'shadow label avoids the shadow jargon');
   assert.ok(zh['settings.llmReview.option.moss'].includes('MOSS'));
   assert.ok(en['settings.llmReview.option.dshAuxiliary'].includes('DSH'));
 });
