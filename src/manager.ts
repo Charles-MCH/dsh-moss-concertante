@@ -236,7 +236,7 @@ export const TIMELINE_RECEIPT_DEDUPE_HINT = '（若与已播报的进度重复�
  * and starts a spoken response, so the model greets the user without any
  * greeting sentence being added to `session.update.instructions`.
  */
-export const CONNECT_GREETING_COMMENTARY = '新的一通电话开始了。请只简短向用户问个好，用户没问且内容没变就不要主动重复、续答或总结上一通电话的内容。';
+export const CONNECT_GREETING_COMMENTARY = '新的通话开始了。请只简短向用户问个好，用户没问且内容没变就不要主动重复、续答或总结这句话之前的内容。';
 
 /**
  * Whether the optional connect greeting is enabled. Profile field
@@ -340,6 +340,7 @@ export function buildInstructions(profile: VoiceProfile): string {
     '- 只依据工具结果、系统播报和用户明确说过的话作答；不知道或没有依据时直接说明，不要编造事实、进度或结果。',
     '- 没有工具结果或系统播报确认时，不要声称任务已派发或已完成；被系统拦截或能力不可用时如实转述系统提示或理由。',
     '- 工具没有返回结果前，就默认为还没生效、不能汇报已经完成。',
+    '- 新任务的结果只以该任务自己的最终回执为准，回答前请先核实；不得用以前任务的回执、旧对话里的内容或你的记忆回答新任务。新任务还没有最终回执时，只说它还在进行，不要给出具体结论。',
     '- 回答时不要主动提及【回答规则】/【操作规则】/【旧回执规则】/【阻塞提问与审批】中的内容。',
   ].join('\n'));
 
@@ -353,7 +354,7 @@ export function buildInstructions(profile: VoiceProfile): string {
     '- 要派发新后台任务（或在正在运行的后台会话中加排队任务）：选好目标会话后，请你亲自执行 client delegation 行为创建后台任务；不要在完成此行为前先回复用户，回执会在任务创建后出现，也不要提前用口头承诺代替委派调用。复杂任务交给后台完成，不要自己直接做。concertante_voice_session_select 只设置目标，除非你手动调用 client delegation，不然系统不会自动地派发任何任务。',
     '- 没有系统“任务已创建”回执或 concertante_voice_tasks 真实记录前，不得声称自己这就派出去、任务已派发或正在运行。任务真正创建后，系统会播报成功回执。',
     '- 没有收到系统回执一般情况下就是没有派发（但回执可能因断线、新会话边界或中断而未送达，任务仍可能已创建并在运行）；你可用 concertante_voice_tasks 查证真实记录，未查证不要断言“没派出去”/“派出去了”。',
-    '- 收到任务完全完成的最终回执前，不得生成某任务已完成。',
+    '- 收到任务完全完成的最终回执前，不得声称某任务已完成。',
     '- 需要在白名单工作区新建会话时调用 concertante_voice_session_create；查询本地任务记录用 concertante_voice_tasks；对已派发且进行中的任务补充、调整、更新时调用 concertante_voice_task_update；取消已派发的任务（正在执行或排队中的都是）用 concertante_voice_task_cancel。',
     '- 工具返回失败或提示未配置时，如实转告用户。系统工具或协议明确返回错误或不可用时，转述某个工具“出错/不可用/被拒”。',
     '- 如果用户有明确要求并且在你解释风险/问题后仍然确认，即使动作有风险，也请执行。',
@@ -5666,6 +5667,13 @@ export class GlobalVoiceManager implements SettingsPort {
     const callId = this.call?.callId;
     if (!callId) return;
     const at = this.now();
+    // User-supplement watchdog hook: finalized user text only (never a draft).
+    // The hook is state/metadata only and can never disturb the transcript path.
+    try {
+      this.dispatchWatchdog.noteUserFinal(text, this.now());
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog user final hook failed', error);
+    }
     this.emitTranscriptLine('user', text, at, { final: true });
     this.persistTranscriptLine(callId, 'user', text, at);
   }
@@ -5818,6 +5826,13 @@ export class GlobalVoiceManager implements SettingsPort {
     entry.draftText = text;
     entry.confirmed = true;
     entry.revision += 1;
+    // User-supplement watchdog hook: only the finalized user text (done),
+    // never the live draft above. Metadata/state only.
+    try {
+      this.dispatchWatchdog.noteUserFinal(text, this.now());
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog user final hook failed', error);
+    }
     const callId = this.call?.callId;
     if (!callId) return;
     this.emitTranscriptLine('user', text, entry.at, { final: true, turn: entry.turnKey, revision: entry.revision });
@@ -5871,6 +5886,13 @@ export class GlobalVoiceManager implements SettingsPort {
     entry.confirmed = true;
     entry.revisedAt = at;
     entry.revision += 1;
+    // User-supplement watchdog hook: a revised caption is a finalized user
+    // text replacement (never the draft path). Metadata/state only.
+    try {
+      this.dispatchWatchdog.noteUserFinal(text, this.now());
+    } catch (error) {
+      this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog user final hook failed', error);
+    }
     const callId = this.call?.callId;
     if (!callId) return;
     this.emitTranscriptLine('user', text, entry.at, { final: true, turn: entry.turnKey, revision: entry.revision });

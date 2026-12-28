@@ -16,6 +16,7 @@ import type {
   AgentHandle,
   SessionEvent,
   SessionObserveFrame,
+  SessionQueueItem,
   SessionState,
   SessionToolContext,
   WaitResult,
@@ -209,10 +210,72 @@ interface ActiveRun {
   tracker?: TurnTracker;
   lastProgressText?: string;
   progressCalls: number;
+  /**
+   * Ids of the voice-supplement messages this run steered into DSH's next-step
+   * inbox that may still be pending. An id is dropped once its removal (or
+   * `queue-item-not-found`, i.e. already claimed/removed) is confirmed; the
+   * cancellation, run-end and pre-submit sweeps use this set to retract a
+   * supplement before another turn can claim it.
+   */
+  readonly pendingVoiceUpdateIds: Set<string>;
 }
 
 /** Prefix of a mid-turn voice supplement delivered through `dsh_task_update`. */
 export const VOICE_UPDATE_PREFIX = '【用户补充】';
+
+/**
+ * Voice-supplement message ids created by THIS plugin process that could not
+ * be removed from the target session's inbox at cancellation or run end,
+ * keyed by sessionId. The next task's pre-submit sweep retries them by id (and
+ * drops an entry once the id is gone). Cross-process / older leftovers are
+ * discovered from the queue content instead (`placement:'context'` + prefix).
+ */
+const lingeringVoiceUpdateIds = new Map<string, Set<string>>();
+
+function recordLingeringVoiceUpdate(sessionId: string, messageId: string): void {
+  let ids = lingeringVoiceUpdateIds.get(sessionId);
+  if (!ids) {
+    ids = new Set<string>();
+    lingeringVoiceUpdateIds.set(sessionId, ids);
+  }
+  ids.add(messageId);
+}
+
+function clearLingeringVoiceUpdate(sessionId: string, messageId: string): void {
+  const ids = lingeringVoiceUpdateIds.get(sessionId);
+  if (!ids) return;
+  ids.delete(messageId);
+  if (ids.size === 0) lingeringVoiceUpdateIds.delete(sessionId);
+}
+
+/**
+ * True when a pending inbox item is one of this plugin's voice supplements.
+ * DSH projects non-user next-step messages into `state().queue` with
+ * `placement:'context'` (a user-source next-step message is `'steering'`), and
+ * the plugin's own messages always carry the `【用户补充】` text prefix. Only
+ * such `'context'` items may be retracted across process boundaries; user
+ * `'queued'`/`'steering'` items are never touched.
+ */
+function isVoiceUpdateQueueItem(item: SessionQueueItem | undefined): boolean {
+  if (!item || typeof item !== 'object') return false;
+  if (item.placement !== 'context') return false;
+  const content = Array.isArray(item.content) ? item.content : [];
+  for (const part of content) {
+    if (part === null || typeof part !== 'object') continue;
+    const candidate = part as { type?: unknown; text?: unknown };
+    if (candidate.type === 'text' && typeof candidate.text === 'string' && candidate.text.startsWith(VOICE_UPDATE_PREFIX)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Outcome of one bounded `updateQueue({action:'remove'})` by item id. */
+type QueueRemoveOutcome =
+  | { readonly kind: 'removed' }
+  | { readonly kind: 'gone' }
+  | { readonly kind: 'failed'; readonly error: string }
+  | { readonly kind: 'stopped' };
 
 /**
  * Build the DSH `UserMessage` for a mid-turn supplement.
@@ -313,8 +376,30 @@ export class TaskExecutor implements ExecutorPort {
   /**
    * Foreground `dsh_task_update`: deliver a user supplement into THIS task's
    * still-open turn. The message is inserted with `agent.steer()` (DSH
-   * next-step inbox), so it is claimed at the next step boundary of the same
-   * turn — never queued as a followup for a later turn.
+   * `send(msg, 'next-step', true)` → the Agent's `next-step` inbox) and is
+   * normally claimed at the next step boundary of the same turn.
+   *
+   * That is NOT a guarantee that the own turn consumes it:
+   *   - DSH's `preStep` claims the whole `next-step` batch before one
+   *     `next-turn` item. A supplement that lands after the turn's last step
+   *     stays in the inbox across `turn/end`; DSH then auto-continues a fresh
+   *     turn while `inbox.hasPending`, or — if another task's prompt is
+   *     already queued in `next-turn` — merges the supplement into that
+   *     task's turn.
+   *   - `sessionController.cancel()` calls `agent.cancel(cause, {keepInbox:true})`:
+   *     cancelling the task does NOT clear the inbox, so a leftover supplement
+   *     is still there for the NEXT turn (e.g. another task's prompt) to claim.
+   *   - Once claimed and appended to durable history (`user/message`, an
+   *     append-only log), a supplement CANNOT be retracted anymore.
+   * So the fix retracts the message by id through
+   * `sessionController.updateQueue({action:{kind:'remove'}})` (which locates
+   * items in BOTH `next-turn` and `next-step`) whenever it is still pending:
+   * immediately when the post-steer live check fails, on cancellation (before
+   * and after `cancel()`), when the run reaches any terminal state, and in
+   * the next task's pre-submit sweep. Removing it appends
+   * `agent/inbox/spliced {target:'next-step', removedCount:1, outcome:'canceled'}`
+   * and never a `user/message`; `session/queue-item-not-found` means the
+   * message was already claimed/removed (nothing left to retract, debug only).
    *
    * M-1: the decision is taken on LIVE evidence only, never on the lagging
    * event tracker alone. In DSH `agent.steer()` is `send(msg, 'next-step',
@@ -333,6 +418,10 @@ export class TaskExecutor implements ExecutorPort {
    *     still 'open' (`'unknown'`/read failure fails closed).
    * The same live check is repeated AFTER `steer()`; if the turn is no longer
    * open the supplement is reported as not delivered (never `'steered'`).
+   * Because the message is already in the inbox once `steer()` returned, its
+   * id is recorded in `run.pendingVoiceUpdateIds` BEFORE that post-check and
+   * the failed delivery also triggers a best-effort immediate removal (the
+   * later cancellation / run-end / pre-submit sweeps retry it if that fails).
    *
    * Outcomes (all existing `TaskControlUpdateOutcome` values, no new port
    * outcome was added):
@@ -385,13 +474,110 @@ export class TaskExecutor implements ExecutorPort {
     try {
       (steer as (msg: unknown) => void).call(live, message);
     } catch {
+      // `steer` threw: the message never entered the inbox; nothing to record.
       return 'no-open-turn';
     }
+    // A successful `steer()` means the message IS in DSH's inbox now, even if
+    // the own turn closes in this same tick and the post-check below fails.
+    // Record ownership first so every retraction sweep can find it by id.
+    run.pendingVoiceUpdateIds.add(message.id);
     // Post-check: the live state may have changed while steering (e.g. a
     // reentrant cancel from an inbox observer, or the turn ending in the same
     // tick). Never claim delivery when the own turn is no longer open.
-    if (!this.liveOwnTurnOpen(run, live, turn)) return 'no-open-turn';
+    if (!this.liveOwnTurnOpen(run, live, turn)) {
+      // The own turn can no longer claim it: retract immediately (best effort,
+      // never throws). A failure leaves the id recorded for the cancellation /
+      // run-end / pre-submit sweeps.
+      this.retractVoiceUpdateNow(run.sessionId, message.id, run.pendingVoiceUpdateIds);
+      return 'no-open-turn';
+    }
     return 'steered';
+  }
+
+  /** Optional debug logging; metadata only, never message bodies. */
+  private debug(message: string, meta?: Record<string, unknown>): void {
+    try {
+      this.deps.logger?.debug?.(message, meta);
+    } catch {
+      // logging must never break cleanup
+    }
+  }
+
+  /**
+   * Fire-and-forget retraction of one just-steered message by id.
+   * `session/queue-item-not-found` counts as success (already claimed/removed:
+   * nothing pending anymore). On a successful removal the id is dropped from
+   * `ids`; any other outcome leaves it for the later sweeps and only logs at
+   * debug (this method is synchronous and must never throw).
+   */
+  private retractVoiceUpdateNow(sessionId: string, messageId: string, ids: Set<string>): void {
+    if (this.disposed) return;
+    let request: Promise<{ readonly accepted: true }>;
+    try {
+      request = this.deps.sessions.updateQueue({ sessionId, itemId: messageId, action: { kind: 'remove' } });
+    } catch (error) {
+      this.debug('dsh-moss-concertante: immediate voice-update retraction failed', {
+        sessionId,
+        messageId,
+        error: describeError(error),
+      });
+      return;
+    }
+    void Promise.resolve(request).then(
+      () => {
+        ids.delete(messageId);
+      },
+      (error: unknown) => {
+        if (isQueueItemNotFound(error)) {
+          ids.delete(messageId);
+          this.debug('dsh-moss-concertante: voice-update already claimed or removed', { sessionId, messageId });
+          return;
+        }
+        this.debug('dsh-moss-concertante: immediate voice-update retraction failed', {
+          sessionId,
+          messageId,
+          error: describeError(error),
+        });
+      },
+    );
+  }
+
+  /**
+   * Remove one pending inbox item by id with bounded retries (same bound as
+   * the cancellation queue cleanup). `session/queue-item-not-found` means the
+   * item is no longer pending (already claimed into append-only history, or
+   * already removed) and is reported as `gone`, never as an error. Real rc.4
+   * `updateQueue(request)` takes no AbortSignal.
+   */
+  private async removeQueueItemById(
+    sessionId: string,
+    itemId: string,
+    retryDelayMs: number,
+    sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>,
+    shouldStop: () => boolean,
+  ): Promise<QueueRemoveOutcome> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < CANCEL_RETRY_ATTEMPTS; attempt++) {
+      if (shouldStop()) return { kind: 'stopped' };
+      try {
+        await this.deps.sessions.updateQueue({ sessionId, itemId, action: { kind: 'remove' } });
+        return { kind: 'removed' };
+      } catch (error) {
+        if (isQueueItemNotFound(error)) return { kind: 'gone' };
+        lastError = error;
+        if (attempt < CANCEL_RETRY_ATTEMPTS - 1) {
+          try {
+            await sleepFn(retryDelayMs, this.disposeController.signal);
+          } catch {
+            // abort/dispose: re-checked below
+          }
+          if (shouldStop()) return { kind: 'stopped' };
+        }
+      }
+    }
+    const error = lastError === undefined ? 'unknown' : describeError(lastError);
+    this.debug('dsh-moss-concertante: voice-update queue removal failed', { sessionId, messageId: itemId, error });
+    return { kind: 'failed', error };
   }
 
   /**
@@ -750,6 +936,29 @@ export class TaskExecutor implements ExecutorPort {
     }
     if (this.disposed) return this.disposedResult();
     if (signal.aborted) return preSubmitCancelled();
+    // 5. Pre-submit sweep: before a new task is enqueued, retract this
+    //    plugin's voice supplements that are still pending from an earlier
+    //    (ended/cancelled) task. `sessionController.cancel()` keeps the inbox
+    //    (`keepInbox:true`), and DSH's preStep claims the whole next-step
+    //    batch ahead of a next-turn item, so a leftover supplement would become
+    //    the first input of THIS task's turn. Only provably-owned voice
+    //    supplements are removed (lingering ids from this process, or
+    //    `placement:'context'` + `VOICE_UPDATE_PREFIX`); user `queued` /
+    //    `steering` items are never touched. If one cannot be removed, fail
+    //    closed and do NOT submit the new task.
+    {
+      const sweepSleep = deps.sleep ?? defaultSleep;
+      const sweepRetryDelayMs = Math.max(0, Math.min(deps.pollIntervalMs ?? 1000, 100));
+      const swept = await this.sweepStaleVoiceUpdates(sessionId, signal, sweepSleep, sweepRetryDelayMs);
+      if (this.disposed) return this.disposedResult();
+      if (signal.aborted) return preSubmitCancelled();
+      if (swept === 'blocked') {
+        return {
+          status: 'ambiguous',
+          uncertainty: '会话里残留一条属于已结束/已取消任务的补充说明，未能移除；为避免串台未启动本次任务，请稍后重试。',
+        };
+      }
+    }
     const resolvedAgent = resolved.agent;
     void resolvedAgent; // identity is confirmed again by the claim signal / agents.get.
 
@@ -767,6 +976,7 @@ export class TaskExecutor implements ExecutorPort {
       reportProgress,
       tracker,
       progressCalls: 0,
+      pendingVoiceUpdateIds: new Set<string>(),
     };
     this.active.set(requestId, activeRun);
     const watchAbort = new AbortController();
@@ -1120,6 +1330,30 @@ export class TaskExecutor implements ExecutorPort {
       } catch {
         // ignore
       }
+      // 4. Run-end sweep: on ANY terminal outcome (completed/failed/cancelled/
+      //    ambiguous), retract the voice supplements this run steered whose ids
+      //    are still recorded. Covers a supplement that arrived after the
+      //    turn's last step without cancellation: otherwise DSH would
+      //    auto-continue a ghost turn (inbox.hasPending) or a later task's turn
+      //    would claim it. A message already claimed into history returns
+      //    queue-item-not-found and is only debug-logged; unremovable ids stay
+      //    in the module-level lingering map for the next pre-submit sweep.
+      try {
+        const shouldStop = (): boolean => this.disposed || isManagerDisposedReason(signal.reason);
+        if (!shouldStop() && activeRun.pendingVoiceUpdateIds.size > 0) {
+          await this.sweepKnownVoiceUpdates({
+            sessionId,
+            ids: activeRun.pendingVoiceUpdateIds,
+            cleanup: this.disposeController.signal,
+            sleepFn,
+            retryDelayMs: Math.max(0, Math.min(pollMs, 100)),
+            shouldStop,
+            recordLingering: true,
+          });
+        }
+      } catch (error) {
+        this.debug('dsh-moss-concertante: voice-update run-end sweep failed', { sessionId, error: describeError(error) });
+      }
       this.active.delete(requestId);
     }
   }
@@ -1412,6 +1646,234 @@ export class TaskExecutor implements ExecutorPort {
     return classifyTurn(facts, { cancelRequested });
   }
 
+  /**
+   * Retract this run's still-pending voice supplements by id: read the live
+   * inbox, remove every recorded id that is still present (bounded retries),
+   * drop ids confirmed gone (`removed` or `queue-item-not-found` = already
+   * claimed/removed), and report the ids that are still (or cannot be proven
+   * not) queued. A failed state read is not treated as "clean": removal is
+   * attempted for every recorded id and any failure is reported as still
+   * queued (fail closed). When `recordLingering` is set, unremovable ids are
+   * remembered in the module-level map for the next task's pre-submit sweep.
+   */
+  private async sweepKnownVoiceUpdates(input: {
+    readonly sessionId: string;
+    readonly ids: Set<string>;
+    readonly cleanup: AbortSignal;
+    readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+    readonly retryDelayMs: number;
+    readonly shouldStop: () => boolean;
+    readonly recordLingering: boolean;
+  }): Promise<{ readonly kind: 'stopped' } | { readonly kind: 'done'; readonly stillQueued: readonly string[] }> {
+    const { sessionId, ids, cleanup, sleepFn, retryDelayMs, shouldStop, recordLingering } = input;
+    if (ids.size === 0) return { kind: 'done', stillQueued: [] };
+    let st: SessionState | undefined;
+    try {
+      st = await this.deps.sessions.state({ sessionId }, cleanup);
+    } catch {
+      st = undefined;
+    }
+    if (shouldStop()) return { kind: 'stopped' };
+    let targets: string[];
+    if (st === undefined) {
+      // Cannot read the queue: try every recorded id by id.
+      targets = [...ids];
+    } else {
+      const queue = Array.isArray(st.queue) ? st.queue : [];
+      const present = new Set<string>();
+      for (const item of queue) {
+        if (item && typeof item.id === 'string' && ids.has(item.id)) present.add(item.id);
+      }
+      // Ids no longer listed are already claimed (append-only history, not
+      // retractable) or already removed: drop them from ownership.
+      for (const id of [...ids]) {
+        if (!present.has(id)) {
+          ids.delete(id);
+          this.debug('dsh-moss-concertante: voice-update no longer pending', { sessionId, messageId: id });
+        }
+      }
+      targets = [...present];
+    }
+    const failed: string[] = [];
+    for (const id of targets) {
+      const outcome = await this.removeQueueItemById(sessionId, id, retryDelayMs, sleepFn, shouldStop);
+      if (outcome.kind === 'stopped') return { kind: 'stopped' };
+      if (outcome.kind === 'removed' || outcome.kind === 'gone') {
+        ids.delete(id);
+        if (outcome.kind === 'gone') {
+          this.debug('dsh-moss-concertante: voice-update already claimed or removed', { sessionId, messageId: id });
+        }
+      } else {
+        failed.push(id);
+      }
+    }
+    if (failed.length === 0) return { kind: 'done', stillQueued: [] };
+    // A removal failed: re-read the queue to see whether the item is in fact
+    // still pending. An unreadable queue cannot prove it is gone -> keep it.
+    let after: SessionState | undefined;
+    try {
+      after = await this.deps.sessions.state({ sessionId }, cleanup);
+    } catch {
+      after = undefined;
+    }
+    if (shouldStop()) return { kind: 'stopped' };
+    const stillQueued: string[] = [];
+    if (after === undefined) {
+      stillQueued.push(...failed);
+    } else {
+      const afterQueue = Array.isArray(after.queue) ? after.queue : [];
+      for (const id of failed) {
+        if (afterQueue.some((item) => item && item.id === id)) stillQueued.push(id);
+        else {
+          ids.delete(id);
+          this.debug('dsh-moss-concertante: voice-update confirmed gone after failed removal', { sessionId, messageId: id });
+        }
+      }
+    }
+    if (recordLingering) {
+      for (const id of stillQueued) recordLingeringVoiceUpdate(sessionId, id);
+      for (const id of [...ids]) {
+        if (!stillQueued.includes(id)) ids.delete(id);
+      }
+    }
+    return { kind: 'done', stillQueued };
+  }
+
+  /**
+   * After `cancel()` was accepted, re-read the inbox and retry removal of this
+   * run's still-pending voice supplements. If one cannot be removed and is
+   * still queued (or the queue cannot prove it is gone), the cancellation is
+   * NOT reported as clean: arm the same-target gate and return `ambiguous`
+   * (same shape as the other unconfirmed-cancel branches). Returns `undefined`
+   * when the queue is provably free of this run's supplements.
+   */
+  private async retractVoiceUpdatesAfterCancel(input: {
+    readonly sessionId: string;
+    readonly ids: Set<string>;
+    readonly cleanup: AbortSignal;
+    readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+    readonly retryDelayMs: number;
+    readonly isUnloaded: () => boolean;
+    readonly turn: number | undefined;
+    readonly agent: AgentHandle | undefined;
+    readonly rpcId: string;
+    readonly partial?: string;
+  }): Promise<ExecutorResult | 'unloaded' | undefined> {
+    const { sessionId, ids, cleanup, sleepFn, retryDelayMs, isUnloaded } = input;
+    if (isUnloaded()) return 'unloaded';
+    const swept = await this.sweepKnownVoiceUpdates({
+      sessionId,
+      ids,
+      cleanup,
+      sleepFn,
+      retryDelayMs,
+      shouldStop: isUnloaded,
+      recordLingering: false,
+    });
+    if (swept.kind === 'stopped' || isUnloaded()) return 'unloaded';
+    if (swept.stillQueued.length === 0) return undefined;
+    for (const id of swept.stillQueued) recordLingeringVoiceUpdate(sessionId, id);
+    this.armCancelGate(sessionId, input.turn, input.agent, input.rpcId);
+    const text = '取消未被确认：本任务的一条补充说明未能从目标会话队列中移除，可能仍留在其收件箱中；它可能在后续 turn 中被认领执行，结果不确定，已暂缓发往该会话的下一任务并保留取消门禁，请到目标会话确认后再处理。';
+    return input.partial !== undefined
+      ? { status: 'ambiguous', result: input.partial, uncertainty: `${text}（仅保留已输出的部分内容。）` }
+      : { status: 'ambiguous', uncertainty: text };
+  }
+
+  /**
+   * Pre-submit sweep (before `sessions.prompt` of a new task): retract this
+   * plugin's voice supplements that are still pending from an earlier task.
+   * Only two kinds are candidates, and BOTH are provably this plugin's:
+   *   1. ids recorded in the module-level lingering map for this session
+   *      (created by this process when a cancel/end sweep failed), and
+   *   2. any `placement:'context'` inbox item whose text starts with
+   *      `VOICE_UPDATE_PREFIX` (cross-process / older data).
+   * User-queued (`queued`) and user-steered (`steering`) items are NEVER
+   * touched. Returns `blocked` when an owned supplement still remains in the
+   * queue after the bounded retries (or the queue cannot prove it is gone);
+   * the caller must then NOT submit the task (fail closed, no cross-talk).
+   */
+  private async sweepStaleVoiceUpdates(
+    sessionId: string,
+    signal: AbortSignal,
+    sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>,
+    retryDelayMs: number,
+  ): Promise<'clean' | 'blocked' | 'stopped'> {
+    const sessions = this.deps.sessions;
+    let st: SessionState | undefined;
+    try {
+      st = await sessions.state({ sessionId }, signal);
+    } catch {
+      // Not a queue error: the baseline state read right after this will fail
+      // the run the same way (and cannot distinguish a leak anyway).
+      return 'clean';
+    }
+    const stop = (): boolean => this.disposed || signal.aborted;
+    if (stop()) return 'stopped';
+    const queue = Array.isArray(st.queue) ? st.queue : [];
+    const lingering = lingeringVoiceUpdateIds.get(sessionId);
+    if (lingering) {
+      const inQueue = new Set<string>();
+      for (const item of queue) {
+        if (item && typeof item.id === 'string') inQueue.add(item.id);
+      }
+      // Ids no longer listed are claimed (append-only history) or removed.
+      for (const id of [...lingering]) {
+        if (!inQueue.has(id)) clearLingeringVoiceUpdate(sessionId, id);
+      }
+    }
+    const candidateIds = new Set<string>();
+    for (const item of queue) {
+      if (!item || typeof item.id !== 'string') continue;
+      if (lingering?.has(item.id) === true || isVoiceUpdateQueueItem(item)) candidateIds.add(item.id);
+    }
+    const failed: string[] = [];
+    for (const id of candidateIds) {
+      const outcome = await this.removeQueueItemById(sessionId, id, retryDelayMs, sleepFn, stop);
+      if (outcome.kind === 'stopped') return 'stopped';
+      if (outcome.kind === 'removed' || outcome.kind === 'gone') {
+        clearLingeringVoiceUpdate(sessionId, id);
+        if (outcome.kind === 'gone') {
+          this.debug('dsh-moss-concertante: stale voice-update already claimed or removed', { sessionId, messageId: id });
+        }
+      } else {
+        failed.push(id);
+      }
+    }
+    if (failed.length === 0) return 'clean';
+    let after: SessionState | undefined;
+    try {
+      after = await sessions.state({ sessionId }, signal);
+    } catch {
+      after = undefined;
+    }
+    if (stop()) return 'stopped';
+    if (after === undefined) {
+      // Cannot prove the queue is clean -> fail closed.
+      for (const id of failed) recordLingeringVoiceUpdate(sessionId, id);
+      return 'blocked';
+    }
+    const afterQueue = Array.isArray(after.queue) ? after.queue : [];
+    let blocked = false;
+    for (const id of failed) {
+      if (afterQueue.some((item) => item && item.id === id)) {
+        blocked = true;
+        recordLingeringVoiceUpdate(sessionId, id);
+      } else {
+        clearLingeringVoiceUpdate(sessionId, id);
+      }
+    }
+    // Also fail closed if any other context-prefixed voice supplement is still
+    // present after the sweep (e.g. one that appeared between the reads).
+    for (const item of afterQueue) {
+      if (!item || typeof item.id !== 'string') continue;
+      if (!isVoiceUpdateQueueItem(item)) continue;
+      blocked = true;
+      recordLingeringVoiceUpdate(sessionId, item.id);
+    }
+    return blocked ? 'blocked' : 'clean';
+  }
+
   private async finishCancellation(input: {
     readonly task: TaskRecord;
     readonly sessionId: string;
@@ -1515,6 +1977,26 @@ export class TaskExecutor implements ExecutorPort {
         if (!ownStillQueued) removeErrors.length = 0;
       }
     }
+    // 1c. Retract voice supplements (`dsh_task_update`) that this run steered
+    //     into the inbox but that were never claimed. They carry no rpcId, so
+    //     identify them by the message ids recorded after steering. Must run
+    //     BEFORE `sessions.cancel()`: the controller cancel keeps the inbox
+    //     (`keepInbox:true`), so a leftover next-step item would survive this
+    //     cancellation and be claimed by the next turn (another task's prompt).
+    //     Failures are not fatal here; the post-cancel sweep (item 3) and the
+    //     run-end sweep retry them with fail-closed handling.
+    {
+      const sweptVoice = await this.sweepKnownVoiceUpdates({
+        sessionId,
+        ids: activeRun.pendingVoiceUpdateIds,
+        cleanup,
+        sleepFn,
+        retryDelayMs,
+        shouldStop: unloaded,
+        recordLingering: false,
+      });
+      if (sweptVoice.kind === 'stopped' || unloaded()) return this.disposedResult();
+    }
     const removeNote = removeErrors.length > 0 ? `（移除排队输入时有错误：${removeErrors.join('；')}）` : '';
     const classifyOurTurn = (turn: number): ExecutorResult | undefined =>
       classifyTurn(tracker.facts(turn), { cancelRequested: true });
@@ -1585,14 +2067,58 @@ export class TaskExecutor implements ExecutorPort {
         if (unloaded()) return this.disposedResult();
         if (tracker.isEnded(t)) {
           const done = classifyOurTurn(t);
-          if (done) return done;
+          if (done) {
+            // cancel() was accepted and turn/end already arrived while it was
+            // awaited: apply the post-cancel voice sweep before reporting done.
+            if (cancelAccepted) {
+              const partialAfter = tracker.facts(t).partialText;
+              const voiceAfter = await this.retractVoiceUpdatesAfterCancel({
+                sessionId,
+                ids: activeRun.pendingVoiceUpdateIds,
+                cleanup,
+                sleepFn,
+                retryDelayMs,
+                isUnloaded: unloaded,
+                turn: t,
+                agent: activeRun.agent,
+                rpcId: requestId,
+                ...(partialAfter !== undefined ? { partial: partialAfter } : {}),
+              });
+              if (voiceAfter === 'unloaded' || unloaded()) return this.disposedResult();
+              if (voiceAfter) return voiceAfter;
+            }
+            return done;
+          }
         }
         if (cancelAccepted) {
           await tracker.waitFor(() => tracker.isEnded(t!), { timeoutMs: cancelGraceMs, signal: cleanup });
           if (unloaded()) return this.disposedResult();
           if (tracker.isEnded(t)) {
             const done = classifyOurTurn(t);
-            if (done) return done;
+            if (done) {
+              // 3. Second sweep AFTER the cancel was accepted and the turn
+              //    ended: re-read the inbox and retry any still-pending voice
+              //    supplement. If one cannot be removed and is still queued,
+              //    do not silently report the task cancelled: arm the gate and
+              //    return ambiguous (a leftover supplement could otherwise be
+              //    claimed by a later turn).
+              const partialAfter = tracker.facts(t).partialText;
+              const voiceAfter = await this.retractVoiceUpdatesAfterCancel({
+                sessionId,
+                ids: activeRun.pendingVoiceUpdateIds,
+                cleanup,
+                sleepFn,
+                retryDelayMs,
+                isUnloaded: unloaded,
+                turn: t,
+                agent: activeRun.agent,
+                rpcId: requestId,
+                ...(partialAfter !== undefined ? { partial: partialAfter } : {}),
+              });
+              if (voiceAfter === 'unloaded' || unloaded()) return this.disposedResult();
+              if (voiceAfter) return voiceAfter;
+              return done;
+            }
           }
           const facts = tracker.facts(t);
           const partial = facts.partialText;
@@ -1621,7 +2147,24 @@ export class TaskExecutor implements ExecutorPort {
               ? { status: 'ambiguous', result: partial, uncertainty: `${text}（仅保留已输出的部分内容。）` }
               : { status: 'ambiguous', uncertainty: text };
           }
-          // The turn is demonstrably over even though turn/end never arrived.
+          // The turn is demonstrably over even though turn/end never arrived:
+          // apply the post-cancel voice sweep before reporting cancelled.
+          {
+            const voiceAfter = await this.retractVoiceUpdatesAfterCancel({
+              sessionId,
+              ids: activeRun.pendingVoiceUpdateIds,
+              cleanup,
+              sleepFn,
+              retryDelayMs,
+              isUnloaded: unloaded,
+              turn: t,
+              agent: activeRun.agent,
+              rpcId: requestId,
+              ...(partial !== undefined ? { partial } : {}),
+            });
+            if (voiceAfter === 'unloaded' || unloaded()) return this.disposedResult();
+            if (voiceAfter) return voiceAfter;
+          }
           return partial !== undefined
             ? { status: 'cancelled', result: partial, uncertainty: '已请求取消；宽限期满后目标会话已不再运行本任务的 turn（未观察到 turn/end 事件），仅保留已输出的部分内容，结果可能不完整。' }
             : { status: 'cancelled', uncertainty: '已请求取消；宽限期满后目标会话已不再运行本任务的 turn（未观察到 turn/end 事件），结果不确定。' };

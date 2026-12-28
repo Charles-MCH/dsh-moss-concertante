@@ -515,10 +515,16 @@ export function createMockDsh(options = {}) {
       // Idle wake: opens the new turn boundary right away.
       openWokenTurn(record);
     };
-    /** DSH `Agent.cancel(cause)`: clears the inbox and aborts the running phase. */
-    agent.abort = (cause = { kind: 'user' }) => {
+    /**
+     * DSH `Agent.cancel(cause, options)`: aborts the running phase; clears the
+     * inbox (next-turn AND next-step) unless `options.keepInbox === true`,
+     * mirroring real `agent.cancel()` (`if (!options.keepInbox) inbox.clear()`).
+     * `sessionController.cancel()` passes `keepInbox: true`, so the pending
+     * inbox survives a controller cancel (and a later turn can claim it).
+     */
+    agent.abort = (cause = { kind: 'user' }, options = {}) => {
       const record = records.get(sessionId);
-      if (record) {
+      if (record && options?.keepInbox !== true) {
         record.nextStepInbox.length = 0;
         record.nextTurnInbox.length = 0;
       }
@@ -801,6 +807,22 @@ export function createMockDsh(options = {}) {
   }
 
   function makeState(record) {
+    // Real rc.4 `sessionController.state().queue` lists the live Agent's whole
+    // inbox (`queueItems(agent)`): next-turn items as placement 'queued', plus
+    // `inbox.nextStep` items as placement 'steering' (source.kind === 'user')
+    // or 'context' (everything else, e.g. this plugin's voice supplement).
+    // A steered message therefore stays visible in `state().queue` (with its
+    // id/content) until it is claimed or removed via updateQueue.
+    const queued = Array.isArray(record.queue)
+      ? record.queue.map((item) => ({ ...item, content: [...item.content] }))
+      : null;
+    const nextStep = queued === null
+      ? []
+      : record.nextStepInbox.map((message) => ({
+          id: message.id,
+          placement: message.source?.kind === 'user' ? 'steering' : 'context',
+          content: (Array.isArray(message.content) ? message.content : []).map((part) => ({ ...part })),
+        }));
     return {
       cursor: record.cursor,
       // Real rc.4 session-controller state: a live Agent is ALWAYS active:true
@@ -808,7 +830,7 @@ export function createMockDsh(options = {}) {
       // `agent.status === 'running'`. An idle live Agent is {active:true,running:false}.
       active: record.agent !== undefined && record.agent !== null && record.agentAvailable !== false,
       running: record.running === true,
-      queue: Array.isArray(record.queue) ? record.queue.map((item) => ({ ...item, content: [...item.content] })) : null,
+      queue: queued === null ? null : [...queued, ...nextStep],
       pendingInput: [...record.pendingInput],
     };
   }
@@ -1114,8 +1136,18 @@ export function createMockDsh(options = {}) {
       const record = getRecord(request.sessionId);
       if (record.queue === null) throw makeError('session is cold; queue item not found', 'session/queue-item-not-found');
       const index = record.queue.findIndex((item) => item.id === request.itemId);
-      if (index < 0) throw makeError(`queue item "${request.itemId}" not found`, 'session/queue-item-not-found');
-      if (request.action?.kind === 'remove') record.queue.splice(index, 1);
+      if (index >= 0) {
+        if (request.action?.kind === 'remove') record.queue.splice(index, 1);
+        record.updatedAt = now();
+        notifyWaiters(record);
+        return { accepted: true };
+      }
+      // DSH `updateQueue` locates the item across BOTH inboxes (next-turn and
+      // next-step): a steered next-step message is removable by its message id.
+      // Unknown ids throw the real `session/queue-item-not-found` RemoteError.
+      const stepIndex = record.nextStepInbox.findIndex((message) => message.id === request.itemId);
+      if (stepIndex < 0) throw makeError(`queue item "${request.itemId}" not found`, 'session/queue-item-not-found');
+      if (request.action?.kind === 'remove') record.nextStepInbox.splice(stepIndex, 1);
       record.updatedAt = now();
       notifyWaiters(record);
       return { accepted: true };
@@ -1133,12 +1165,14 @@ export function createMockDsh(options = {}) {
         throw makeError('session is a subagent session', 'session/agent-busy');
       }
       // Real DSH: `sessionController.cancel()` aborts the live Agent's phase
-      // (`agent.cancel(cause)`) synchronously; the turn then converges to
-      // `turn/end` asynchronously. Between the two, `agent.status` is still
-      // 'running' and the turn boundary is still open — the exact window in
-      // which a `steer()` is re-targeted to next-turn + latched wake.
+      // (`agent.cancel({kind:'user'}, {keepInbox:true})`) synchronously and
+      // RETAINS the pending inbox (next-turn AND next-step); the turn then
+      // converges to `turn/end` asynchronously. Between the two, `agent.status`
+      // is still 'running' and the turn boundary is still open. A next-step
+      // supplement left in the retained inbox would be claimed by the next
+      // turn's preStep (e.g. another task's prompt).
       if (record.agent && typeof record.agent === 'object' && typeof record.agent.abort === 'function') {
-        record.agent.abort({ kind: 'user' });
+        record.agent.abort({ kind: 'user' }, { keepInbox: true });
       }
       const handlers = [...cancelHandlers, ...(typeof record.cancelHandler === 'function' ? [record.cancelHandler] : [])];
       for (const handler of handlers) {

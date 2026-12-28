@@ -24,6 +24,12 @@ import {
   DISPATCH_DELEGATION_LOOKBACK_MS,
   DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT,
   DISPATCH_PROMISE_MAX_ACTIONS,
+  DISPATCH_SUPPLEMENT_REMINDER_TEXT,
+  DISPATCH_SUPPLEMENT_REMINDER_ALTERNATIVES,
+  WATCHDOG_LOOSE_VERBS_ENABLED,
+  setWatchdogLooseVerbsEnabled,
+  WATCHDOG_SUPPLEMENT_ENABLED,
+  setWatchdogSupplementEnabled,
   detectDispatchPromise,
   detectDispatchPromiseCount,
 } from '../src/watchdog/dispatch-promise.ts';
@@ -36,6 +42,16 @@ const { DEFAULT_PROFILE } = await import('../src/types.ts');
 const API_KEY = 'sk-test-watchdog-SECRET-123456';
 const REMINDER = DISPATCH_PROMISE_REMINDER_TEXT;
 const INCIDENT_TEXT = '好，那我把这条交给后端，用 Horizon 去查最近的实训。';
+
+/** Run a test body with the loose-verb screening explicitly on, then restore its default (off). */
+function withLooseVerbs(fn) {
+  setWatchdogLooseVerbsEnabled(true);
+  try {
+    return fn();
+  } finally {
+    setWatchdogLooseVerbsEnabled(false);
+  }
+}
 
 /* -------------------------------------------------------------------------- */
 /* Fake clock + timers (injected into the pure state machine)                 */
@@ -108,6 +124,12 @@ function createHarness(overrides = {}) {
     noteAssistantFinal(text, at) {
       if (typeof at === 'number') clock.advanceTo(at);
       const result = raw.noteAssistantFinal(text, at);
+      clock.advanceTo(clock.now());
+      return result;
+    },
+    noteUserFinal(text, at) {
+      if (typeof at === 'number') clock.advanceTo(at);
+      const result = raw.noteUserFinal(text, at);
       clock.advanceTo(clock.now());
       return result;
     },
@@ -304,24 +326,115 @@ test('detection: broad commitment words only count with backend intent in the sa
   for (const text of positives) {
     assert.deepEqual(detectDispatchPromise(text), { kind: 'promise' }, `expected broad promise: ${text}`);
   }
-  // No backend intent token in the sentence -> not a dispatch promise.
+  // No backend intent token AND no first-person/future marker before a verb
+  // -> not a dispatch promise (original broad-commitment rule).
   const negatives = [
-    '我帮您查一下。',
-    '这个我来办。',
-    '我这就处理。',
-    '马上办！',
-    '这些事我去办。',
-    '这个我来处理。',
-    '我们先一起办吧。',
-    '这个马上办。',
+    '这个一起办。',
+    '你们处理一下。',
+    '你们一起处理。',
+    '今天天气不错。',
   ];
   for (const text of negatives) {
-    assert.equal(detectDispatchPromise(text), undefined, `must not match without backend intent: ${text}`);
+    assert.equal(detectDispatchPromise(text), undefined, `must not match without backend intent or a future marker: ${text}`);
   }
+  // The verb-driven loose rule (WATCHDOG_LOOSE_VERBS_ENABLED, off by default)
+  // deliberately turns these old broad-commitment negatives (first-person
+  // marker + action verb) into promises; enable it explicitly and restore the
+  // default afterwards. (Checked in detail in the loose-verb test.)
+  withLooseVerbs(() => {
+    for (const text of [
+      '我帮您查一下。',
+      '这个我来办。',
+      '我这就处理。',
+      '马上办！',
+      '这些事我去办。',
+      '这个我来处理。',
+      '我们先一起办吧。',
+      '这个马上办。',
+    ]) {
+      assert.deepEqual(detectDispatchPromise(text), { kind: 'promise' }, `loose verb promise: ${text}`);
+    }
+  });
   // A question/negation marker still skips the whole sentence.
   assert.equal(detectDispatchPromise('这个任务我来办吗？'), undefined);
   assert.equal(detectDispatchPromise('这个任务先不一起办。'), undefined);
 });
+
+test('detection: verb-driven loose screening (first-person/future marker + action verb within 6 code points, or backend-pointing structure + verb), negation and claim routing', () => withLooseVerbs(() => {
+  // The real incident sentence: "设上" is in no strict phrase list; 我 / 这就
+  // within 2 code points before 设 makes it a loose promise.
+  assert.deepEqual(detectDispatchPromise('好，四场考试各提前半小时提醒，我这就设上。'), { kind: 'promise' });
+  assert.deepEqual(detectDispatchPromise('好，四场考试各提前半小时提醒，我这就设上'), { kind: 'promise' });
+  // First-person / future marker + action verb.
+  for (const text of [
+    '我帮您查一下。',
+    '我马上设置。',
+    '稍后我整理一下。',
+    '接下来写报告。',
+    '等下我发给他。',
+    '我现在就打开文件。',
+    '我来订个会议室。',
+    '我给你预约。',
+    '我先查一下航班。',
+    '我这就去设个提醒。',
+    '回头我删除这条。',
+    '我这就去办了。',
+  ]) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'promise' }, `loose verb promise: ${text}`);
+  }
+  // Backend-pointing structures: fixed backend tokens + any verb, or 让/叫…去 + verb.
+  for (const text of [
+    '让后端查一下。',
+    '让后台整理一下。',
+    '叫他去整理。',
+    '让它去查一下。',
+    '安排到后端查一下。',
+  ]) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'promise' }, `backend structure promise: ${text}`);
+  }
+  // Marker distance: 6 code points between marker end and verb still hits; 7 does not.
+  assert.deepEqual(detectDispatchPromise('我123456查。'), { kind: 'promise' });
+  assert.equal(detectDispatchPromise('我1234567查。'), undefined);
+  // No marker and no backend structure -> not a loose promise.
+  for (const text of ['查一下。', '设置提醒。', '整理一下文件。', '我来念给您听。']) {
+    assert.equal(detectDispatchPromise(text), undefined, `no marker / no backend structure: ${text}`);
+  }
+  // Negation / question markers skip the whole sentence for the new verbs too.
+  for (const text of [
+    '我不查了。',
+    '不用设置。',
+    '先别改。',
+    '不要马上安排。',
+    '没设置提醒。',
+    '别删除那个。',
+    '不让后端去查。',
+    '要不要设个提醒？',
+    '我马上查吗？',
+    '能不能查一下？',
+    '需不需要整理？',
+    '是否马上设置？',
+  ]) {
+    assert.equal(detectDispatchPromise(text), undefined, `negation/question must skip: ${text}`);
+  }
+  // Past / completed aspect -> CLAIM (120 s / non-terminal task window):
+  // 了/过/好/完 within 4 code points after the verb, or 已/已经/刚才
+  // immediately before it, unless a future adverb (这就/马上/…) is adjacent.
+  for (const text of [
+    '我帮您查了一下。',
+    '我已经设置了。',
+    '我刚才查了。',
+    '我设置好了。',
+    '我发完了。',
+    '让他去查了。',
+  ]) {
+    assert.deepEqual(detectDispatchPromise(text), { kind: 'claim' }, `loose verb claim: ${text}`);
+  }
+  // Future adverb adjacent to the verb keeps it a promise despite 了.
+  assert.deepEqual(detectDispatchPromise('我这就去办了。'), { kind: 'promise' });
+  assert.deepEqual(detectDispatchPromise('我马上安排了。'), { kind: 'promise' });
+  // Bare 我 before a verb + completion does NOT override claim routing.
+  assert.deepEqual(detectDispatchPromise('我帮您查了。'), { kind: 'claim' });
+}));
 
 test('detection: promised action count recognizes only explicit task units (numeral + optional quantifier + 任务/件事/事情/工作/活儿/活), caps at 5', () => {
   // Numeral + optional quantifier (个/件/项/份/条) + explicit task unit.
@@ -972,6 +1085,384 @@ test('state machine: broad commitment words do not arm after a tool call earlier
   }
 });
 
+test('state machine: loose verb promise (real incident) arms with broad=true, fires once after 10s, and is resolved by any foreground tool call / delegation / successful task control', () => withLooseVerbs(() => {
+  // Real incident: "好，四场考试各提前半小时提醒，我这就设上。" with no tool call -> reminder at +10s.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    const incident = '好，四场考试各提前半小时提醒，我这就设上。';
+    assert.deepEqual(watchdog.noteAssistantFinal(incident, 1_000), { kind: 'promise', armed: true, reason: 'armed' });
+    assert.equal(watchdog.snapshot().armed.broad, true);
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 11_000);
+    clock.advanceTo(10_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(11_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].text, REMINDER);
+    assert.equal(reminders[0].kind, 'promise');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 1, 'one promise reminds at most once');
+  }
+  // "我帮您查一下": a direct/foreground tool call AFTER it resolves the loose promise (no reminder).
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('我帮您查一下。', 1_000).armed, true);
+    assert.equal(watchdog.snapshot().armed.broad, true);
+    watchdog.noteToolCall(2_000, 'call-direct-1');
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    watchdog.noteToolSettled(2_500, 'call-direct-1');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Tool call BEFORE the sentence in the same turn: loose hit is not armed.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteToolCall(500, 'call-direct-before');
+    watchdog.noteToolSettled(600, 'call-direct-before');
+    assert.deepEqual(watchdog.noteAssistantFinal('我帮您查一下。', 1_000), {
+      kind: 'promise',
+      armed: false,
+      reason: 'tool-activity-in-turn',
+    });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Out-of-order foreground call (earlier timestamp, arrives after arming) resolves it too.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('我帮您查一下。', 1_000).armed, true);
+    watchdog.noteToolCall(500, 'call-out-of-order');
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // A delegation created after the loose promise resolves it.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('好，四场考试各提前半小时提醒，我这就设上。', 1_000).armed, true);
+    watchdog.noteDelegationCreated(2_000);
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // A successful update/cancel resolves it immediately (no item count).
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('我帮您查一下。', 1_000).armed, true);
+    watchdog.noteTaskControlAction(2_000, 'update');
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Strict dispatch phrases keep the old behaviour: broad=false and a later tool call only extends the deadline.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal('我马上派给后端。', 1_000).armed, true);
+    assert.equal(watchdog.snapshot().armed.broad, false);
+    watchdog.noteToolCall(2_000, 'call-query');
+    watchdog.noteToolSettled(2_500, 'call-query');
+    assert.equal(watchdog.snapshot().armed.status, 'armed');
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 12_000);
+    clock.advanceTo(12_000);
+    assert.equal(reminders.length, 1);
+  }
+}));
+
+test('state machine: loose verb claim routes through the 120s / non-terminal task window (suppressed by active task, reminds when no evidence)', () => withLooseVerbs(() => {
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.deepEqual(watchdog.noteAssistantFinal('我已经设置了。', 50_000), {
+      kind: 'claim',
+      armed: false,
+      reason: 'existing-task',
+    });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    // Terminal task created 200 s before the sentence -> outside the 120 s window.
+    watchdog.noteExistingTask(0, false);
+    assert.equal(watchdog.noteAssistantFinal('我已经设置了。', 200_000).armed, true);
+    assert.equal(watchdog.snapshot().armed.kind, 'claim');
+    assert.equal(watchdog.snapshot().armed.broad, true);
+    clock.advanceTo(210_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].text, REMINDER);
+  }
+}));
+
+test('state machine: WATCHDOG_LOOSE_VERBS_ENABLED defaults to off; enabling restores loose hits and disabling returns to the previous behaviour', () => {
+  assert.equal(WATCHDOG_LOOSE_VERBS_ENABLED, false);
+  assert.equal(detectDispatchPromise('好，四场考试各提前半小时提醒，我这就设上。'), undefined);
+  assert.equal(detectDispatchPromise('我帮您查一下。'), undefined);
+  assert.equal(detectDispatchPromise('让它去查一下。'), undefined);
+  // Old strict phrases, item counts and claim routing still work with the switch off.
+  assert.deepEqual(detectDispatchPromise(INCIDENT_TEXT), { kind: 'promise' });
+  assert.equal(detectDispatchPromiseCount('两条任务一起交给后端。'), 2);
+  assert.deepEqual(detectDispatchPromise('已经派好了。'), { kind: 'claim' });
+  setWatchdogLooseVerbsEnabled(true);
+  try {
+    assert.equal(WATCHDOG_LOOSE_VERBS_ENABLED, true);
+    assert.deepEqual(detectDispatchPromise('好，四场考试各提前半小时提醒，我这就设上。'), { kind: 'promise' });
+    assert.deepEqual(detectDispatchPromise('我帮您查一下。'), { kind: 'promise' });
+    assert.deepEqual(detectDispatchPromise('让它去查一下。'), { kind: 'promise' });
+  } finally {
+    setWatchdogLooseVerbsEnabled(false);
+  }
+  assert.equal(WATCHDOG_LOOSE_VERBS_ENABLED, false);
+  assert.equal(detectDispatchPromise('我帮您查一下。'), undefined);
+});
+
+test('reminder text: user-supplement reminder is fact first, names concertante_voice_task_update / concertante_voice_tasks, and has an alternative', () => {
+  assert.equal(
+    DISPATCH_SUPPLEMENT_REMINDER_TEXT,
+    '还没有检测到补充说明被送到后台任务；如果用户是在补充或调整要求，请现在调用 concertante_voice_task_update（taskId 不确定先查 concertante_voice_tasks）。',
+  );
+  assert.ok(Array.from(DISPATCH_SUPPLEMENT_REMINDER_TEXT).length <= 120);
+  assert.ok(DISPATCH_SUPPLEMENT_REMINDER_TEXT.startsWith('还没有检测到补充说明被送到后台任务'));
+  assert.ok(DISPATCH_SUPPLEMENT_REMINDER_TEXT.includes('concertante_voice_task_update'));
+  assert.ok(DISPATCH_SUPPLEMENT_REMINDER_TEXT.includes('concertante_voice_tasks'));
+  assert.ok(Array.isArray(DISPATCH_SUPPLEMENT_REMINDER_ALTERNATIVES));
+  assert.ok(DISPATCH_SUPPLEMENT_REMINDER_ALTERNATIVES.length >= 1);
+  for (const alternative of DISPATCH_SUPPLEMENT_REMINDER_ALTERNATIVES) {
+    assert.notEqual(alternative, DISPATCH_SUPPLEMENT_REMINDER_TEXT);
+    assert.ok(alternative.includes('concertante_voice_task_update'));
+  }
+});
+
+test('state machine: user-supplement dimension arms only with active-task evidence and an action/supplement cue; reminds once after 10s', () => {
+  // Active task (non-terminal noteExistingTask) + "让他顺便关注一下航班" -> armed supplement, fires at +10s.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.deepEqual(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000), {
+      kind: 'supplement',
+      armed: true,
+      reason: 'armed',
+    });
+    assert.equal(watchdog.snapshot().armed.kind, 'supplement');
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 11_000);
+    clock.advanceTo(10_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(11_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].text, DISPATCH_SUPPLEMENT_REMINDER_TEXT);
+    assert.equal(reminders[0].kind, 'supplement');
+    assert.equal(reminders[0].triggeredAt, 11_000);
+    assert.equal(reminders[0].triggerReason, 'deadline');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 1, 'one supplement promise reminds at most once');
+  }
+  // Active-task evidence via a delegation created within the 15 s look-back.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteDelegationCreated(1_000);
+    assert.equal(watchdog.noteUserFinal('另外再帮我关注一下航班', 5_000).armed, true);
+    clock.advanceTo(15_000);
+    assert.equal(reminders.length, 1);
+  }
+  // A delegation older than the 15 s look-back with no non-terminal task -> no active task.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteDelegationCreated(1_000);
+    assert.deepEqual(watchdog.noteUserFinal('让他顺便关注一下航班', 50_000), {
+      kind: 'supplement',
+      armed: false,
+      reason: 'no-active-task',
+    });
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // No active task at all -> never armed.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.deepEqual(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000), {
+      kind: 'supplement',
+      armed: false,
+      reason: 'no-active-task',
+    });
+    assert.equal(watchdog.snapshot().armed, null);
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // A terminal task is not active-task evidence.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, false);
+    assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000).armed, false);
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // No action verb and no supplement cue -> undefined (e.g. "今天天气不错").
+  {
+    const { watchdog } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.equal(watchdog.noteUserFinal('今天天气不错。', 1_000), undefined);
+    assert.equal(watchdog.noteUserFinal('', 1_000), undefined);
+  }
+});
+
+test('state machine: user-supplement cues and user negations/questions', () => {
+  const armedCases = [
+    '让他顺便关注一下航班', // verb 让 + cue 顺便/关注
+    '补充一下，查一下航班', // 补充 + verb 查
+    '改成明天出发', // 改成
+    '记得提醒我', // 记得
+    '再查一下航班', // 再 + 动词
+    '别查航班了', // 别…了 adjustment cue
+    '不要再设那个提醒了', // 不要…了 adjustment cue
+    '还有航班的信息也关注下', // 还有 + 关注
+    '查他的航班', // 动词 + 他
+    '我已经查过了', // user sentence is NOT subject to assistant past/claim logic -> still arms
+  ];
+  for (const text of armedCases) {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    const decision = watchdog.noteUserFinal(text, 1_000);
+    assert.ok(decision && decision.armed === true, `expected supplement armed: ${text} (${JSON.stringify(decision)})`);
+    clock.advanceTo(11_000);
+    assert.equal(reminders.length, 1, `expected reminder: ${text}`);
+    assert.equal(reminders[0].text, DISPATCH_SUPPLEMENT_REMINDER_TEXT);
+  }
+  const skippedCases = [
+    '不用补了',
+    '先别改',
+    '不用设置了',
+    '要不要补充一下？',
+    '需不需要调整一下？',
+    '能帮我查一下吗？',
+    '今天天气不错',
+  ];
+  for (const text of skippedCases) {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.equal(watchdog.noteUserFinal(text, 1_000), undefined, `expected skipped: ${text}`);
+    assert.equal(watchdog.snapshot().armed, null);
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+});
+
+test('state machine: supplement resolves only on a successful task update/cancel or a new delegation; a read-only tasks query / direct tool call never resolves (and never extends)', () => {
+  // Successful update resolves.
+  {
+    const { watchdog, clock, reminders, logs } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000).armed, true);
+    watchdog.noteToolCall(2_000, 'call-update');
+    watchdog.noteTaskControlAction(2_000, 'update');
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    watchdog.noteToolSettled(2_500, 'call-update');
+    assert.ok(logs.some((entry) => entry.meta && entry.meta.resolvedReason === 'task-control-action'));
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Successful cancel resolves.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000).armed, true);
+    watchdog.noteToolCall(2_000, 'call-cancel');
+    watchdog.noteTaskControlAction(2_000, 'cancel');
+    watchdog.noteToolSettled(2_500, 'call-cancel');
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // New delegation resolves.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000).armed, true);
+    watchdog.noteDelegationCreated(3_000);
+    assert.equal(watchdog.snapshot().armed.status, 'resolved');
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Only a tasks-list query (foreground tool call) or a direct tool call: still reminds at the original deadline.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000).armed, true);
+    watchdog.noteToolCall(2_000, 'call-tasks-list');
+    watchdog.noteToolSettled(2_500, 'call-tasks-list');
+    assert.equal(watchdog.snapshot().armed.status, 'armed');
+    assert.equal(watchdog.snapshot().armed.deadlineAt, 11_000, 'a tasks query does not extend the supplement deadline');
+    clock.advanceTo(10_999);
+    assert.equal(reminders.length, 0);
+    clock.advanceTo(11_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].text, DISPATCH_SUPPLEMENT_REMINDER_TEXT);
+  }
+  // In-flight tool at the deadline: no trigger; settlement re-evaluates and fires once.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000).armed, true);
+    watchdog.noteToolCall(9_000, 'call-tasks-list-in-flight');
+    clock.advanceTo(30_000);
+    assert.equal(reminders.length, 0, 'never triggers while a foreground tool call is in flight');
+    watchdog.noteToolSettled(30_000, 'call-tasks-list-in-flight');
+    clock.advanceTo(30_000);
+    assert.equal(reminders.length, 1);
+    assert.equal(reminders[0].triggeredAt, 30_000);
+    assert.equal(reminders[0].triggerReason, 'tool-in-flight-cleared');
+  }
+  // A task-control action BEFORE the user sentence does not resolve the supplement.
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteTaskControlAction(1_000, 'update');
+    watchdog.noteDelegationCreated(1_000);
+    assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 2_000).armed, true);
+    clock.advanceTo(12_000);
+    assert.equal(reminders.length, 1);
+  }
+});
+
+test('state machine: supplement shares the cooldown and reminder-once semantics with dispatch promises', () => {
+  const { watchdog, clock, reminders } = createHarness();
+  watchdog.noteExistingTask(0, true);
+  assert.equal(watchdog.noteAssistantFinal('我马上派。', 1_000).armed, true);
+  clock.advanceTo(11_000);
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].text, REMINDER);
+  // New supplement 12 s later: due at 22 s but cooldown until 41 s -> deferred, not dropped.
+  assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 12_000).armed, true);
+  clock.advanceTo(22_000);
+  assert.equal(reminders.length, 1, 'within 30s of the previous reminder: deferred');
+  clock.advanceTo(40_999);
+  assert.equal(reminders.length, 1);
+  clock.advanceTo(41_000);
+  assert.equal(reminders.length, 2);
+  assert.equal(reminders[1].text, DISPATCH_SUPPLEMENT_REMINDER_TEXT);
+  assert.equal(reminders[1].triggerReason, 'cooldown-elapsed');
+  assert.equal(reminders[1].reminderIndex, 2);
+});
+
+test('state machine: WATCHDOG_SUPPLEMENT_ENABLED=false makes noteUserFinal inert', () => {
+  assert.equal(WATCHDOG_SUPPLEMENT_ENABLED, true);
+  setWatchdogSupplementEnabled(false);
+  try {
+    const { watchdog, clock, reminders } = createHarness();
+    watchdog.noteExistingTask(0, true);
+    assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000), undefined);
+    assert.equal(watchdog.snapshot().armed, null);
+    clock.advanceTo(100_000);
+    assert.equal(reminders.length, 0);
+    // Assistant captions are unaffected by the supplement switch.
+    assert.equal(watchdog.noteAssistantFinal(INCIDENT_TEXT, 100_000).armed, true);
+  } finally {
+    setWatchdogSupplementEnabled(true);
+  }
+  const { watchdog, clock, reminders } = createHarness();
+  watchdog.noteExistingTask(0, true);
+  assert.equal(watchdog.noteUserFinal('让他顺便关注一下航班', 1_000).armed, true);
+  clock.advanceTo(11_000);
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].text, DISPATCH_SUPPLEMENT_REMINDER_TEXT);
+});
+
 test('state machine: seen-sentence key includes kind/broad/requiredActions so a same-normalized sentence with a different classification arms again', () => {
   // Broad vs explicit: only the whitespace inside the explicit phrase differs.
   {
@@ -1429,5 +1920,108 @@ test('integration: task-control calls count only on success - a failed update st
     assert.match(conn.submitted[0].output, /^已取消/);
     await delay(250);
     assert.equal(reminderCount(conn), 0, 'a successful cancel fulfills the explicit promise');
+  });
+});
+
+/** Deliver one finalized USER transcript turn through the normal inbound frame path. */
+function finalUser(conn, text, turn) {
+  conn.emit('frame', { action: 'input.transcript.done', data: { turn, text } });
+}
+
+/** Deliver one live USER transcript DRAFT through the normal inbound frame path. */
+function draftUser(conn, text, turn) {
+  conn.emit('frame', { action: 'input.transcript.updated', data: { turn, text } });
+}
+
+const SUPPLEMENT_FILTER = (text) => text === DISPATCH_SUPPLEMENT_REMINDER_TEXT;
+
+test('integration: finalized user supplement with active-task evidence arms and reminds on the commentary path; a live draft never arms', async () => {
+  await withManager(async ({ manager, conn }) => {
+    assert.equal(manager.getCallState(), 'attached');
+    // A delegation just created is active-task evidence (the look-back is 400 ms here).
+    delegationCreated(conn, 'dlg_watchdog_supp_1');
+    await delay(5);
+    // Draft only: never arms.
+    draftUser(conn, '让他顺便关注一下航班', 'u-draft-supp-1');
+    await delay(30);
+    assert.equal(conn.commentary.filter(SUPPLEMENT_FILTER).length, 0);
+    // Finalized user text: arms; no update/cancel/delegation -> one reminder after the 60 ms grace.
+    finalUser(conn, '让他顺便关注一下航班', 'u-final-supp-1');
+    await waitUntil(() => conn.commentary.filter(SUPPLEMENT_FILTER).length === 1, { timeoutMs: 3000, intervalMs: 5 });
+    await delay(200);
+    assert.equal(conn.commentary.filter(SUPPLEMENT_FILTER).length, 1, 'exactly one supplement reminder');
+    assert.equal(reminderCount(conn), 0, 'the supplement reminder is distinct from the dispatch reminder');
+    // It went through sendStandaloneCommentary, never the delegation Outbox.
+    assert.equal(conn.appends.some((frame) => JSON.stringify(frame).includes('补充说明')), false);
+    // No new diagnostics fields were added.
+    const state = await manager.getState();
+    assert.equal(state.diagnostics.moss.dispatchPromiseWatchdog, undefined);
+  });
+});
+
+test('integration: user supplement is resolved by a successful cancel, but a failed update or a tasks-list query does not resolve it', async () => {
+  // Successful cancel on a queued task -> resolved, no supplement reminder.
+  await withManager(async ({ conn, store }) => {
+    const now = Date.now();
+    await store.upsert({
+      taskId: 'vt-watchdog-supp-cancel-1',
+      delegationId: 'dlg_watchdog_supp_cancel_1',
+      targetSessionId: 's1',
+      targetTitle: '测试会话',
+      objective: 'mock objective',
+      status: 'queued',
+      createdAt: now,
+      updatedAt: now,
+      progress: [],
+    });
+    delegationCreated(conn, 'dlg_watchdog_supp_cancel_2');
+    await delay(5);
+    finalUser(conn, '让他顺便关注一下航班', 'u-supp-cancel');
+    await delay(5);
+    conn.emit('function-call', {
+      callId: 'call_supp_cancel_1',
+      name: 'concertante_voice_task_cancel',
+      arguments: JSON.stringify({ taskId: 'vt-watchdog-supp-cancel-1' }),
+      responseId: 'run_supp_cancel',
+    });
+    await waitUntil(() => conn.submitted.length >= 1, { timeoutMs: 3000, intervalMs: 5 });
+    assert.match(conn.submitted[0].output, /^已取消/);
+    await delay(250);
+    assert.equal(conn.commentary.filter(SUPPLEMENT_FILTER).length, 0, 'a successful cancel resolves the supplement');
+  });
+  // Failed task_update (unknown taskId): not resolved -> supplement reminder fires.
+  await withManager(async ({ conn }) => {
+    delegationCreated(conn, 'dlg_watchdog_supp_update_fail_1');
+    await delay(5);
+    finalUser(conn, '让他顺便关注一下航班', 'u-supp-update-fail');
+    await delay(5);
+    conn.emit('function-call', {
+      callId: 'call_supp_update_fail_1',
+      name: 'concertante_voice_task_update',
+      arguments: JSON.stringify({ taskId: 'vt-does-not-exist', message: '补充：关注航班' }),
+      responseId: 'run_supp_update_fail',
+    });
+    await waitUntil(() => conn.submitted.length >= 1, { timeoutMs: 3000, intervalMs: 5 });
+    assert.match(conn.submitted[0].output, /^未找到任务 /);
+    await waitUntil(() => conn.commentary.filter(SUPPLEMENT_FILTER).length === 1, { timeoutMs: 3000, intervalMs: 5 });
+    await delay(150);
+    assert.equal(conn.commentary.filter(SUPPLEMENT_FILTER).length, 1, 'a failed update never resolves a supplement');
+  });
+  // Only a tasks-list query (foreground tool call): not resolved -> reminder fires.
+  await withManager(async ({ conn }) => {
+    delegationCreated(conn, 'dlg_watchdog_supp_query_1');
+    await delay(5);
+    finalUser(conn, '让他顺便关注一下航班', 'u-supp-query');
+    await delay(5);
+    conn.emit('function-call', {
+      callId: 'call_supp_tasks_1',
+      name: 'concertante_voice_tasks',
+      arguments: '{}',
+      responseId: 'run_supp_query',
+    });
+    await waitUntil(() => conn.submitted.length >= 1, { timeoutMs: 3000, intervalMs: 5 });
+    await waitUntil(() => conn.commentary.filter(SUPPLEMENT_FILTER).length === 1, { timeoutMs: 3000, intervalMs: 5 });
+    await delay(200);
+    assert.equal(conn.commentary.filter(SUPPLEMENT_FILTER).length, 1, 'a tasks query never resolves a supplement');
   });
 });

@@ -59,14 +59,48 @@
  *  - No per-call reminder cap. Every new promise sentence can arm again; two
  *    reminders are at least COOLDOWN_MS apart (the later one is deferred, not
  *    dropped). One promise is reminded at most once.
+ *  - Verb-driven loose screening (switch WATCHDOG_LOOSE_VERBS_ENABLED, default
+ *    OFF): in
+ *    addition to the strict dispatch phrases above, a sentence that pairs a
+ *    first-person/future marker with an action verb (within 6 code points
+ *    before the verb) or a backend-pointing structure (让后端/交给后端/… or
+ *    让…去/叫…去 + verb) is a LOOSE hit (broad=true). This is deliberately
+ *    over-broad: it is only a coarse trigger and a later LLM pass reviews
+ *    the reminder. It is off by default because MOSS platform built-in tools
+ *    (reminders/timers, web search, memory, …) are executed by the platform
+ *    itself and their calls never appear in the local action list; a loose
+ *    verb hit on a sentence like “我这就设上” would remind even though the
+ *    platform already handled it. Re-enable only after the LLM review pass is
+ *    wired in. A loose hit with a foreground tool call earlier in the
+ *    same turn is not armed; any foreground tool call after arming (any
+ *    timestamp), a delegation created, or a successful cancel/update
+ *    resolves it immediately. A verb hit followed by a completion aspect
+ *    (了/过/好/完 within 4 code points) or immediately preceded by
+ *    已/已经/刚才 is routed to CLAIM mode (120 s / non-terminal task
+ *    window), unless a future adverb (这就/马上/立刻/… ) is adjacent to the
+ *    verb. Strict dispatch phrases and the explicit task-unit count keep
+ *    their original behaviour.
+ *  - User-supplement dimension (switch WATCHDOG_SUPPLEMENT_ENABLED): the
+ *    manager feeds the finalized USER caption to noteUserFinal(). When a
+ *    non-terminal task exists (or a delegation was created within the
+ *    look-back window) and the user sentence carries an action verb or a
+ *    supplement/adjustment cue, one `supplement` promise is armed for the
+ *    normal grace. Only a successful task update/cancel or a NEW delegation
+ *    resolves it; a read-only tasks query or a direct tool call never does.
+ *    A user negation/question sentence is skipped. Clock, timers, delivery
+ *    and the in-flight probe remain injectable.
  *  - No protocol / wire / diagnostics-schema changes. Only metadata (times,
  *    kind, reason, delivered flag) is logged; never the transcript text.
  *  - Clock, timers, delivery and the in-flight probe are injectable so the
  *    state machine is unit-testable without real time.
  */
 
-/** A sentence that commits to dispatch ("promise") or asserts it happened ("claim"). */
-export type DispatchPromiseKind = 'promise' | 'claim';
+/**
+ * A sentence that commits to dispatch ("promise") or asserts it happened
+ * ("claim"); "supplement" is the user-caption dimension (the user supplied or
+ * adjusted requirements while a backend task was active).
+ */
+export type DispatchPromiseKind = 'promise' | 'claim' | 'supplement';
 
 /** What `detectDispatchPromise` returns: exactly `{ kind }` or `undefined`. */
 export interface DispatchPromiseMatch {
@@ -107,6 +141,24 @@ export const DISPATCH_PROMISE_REMINDER_ALTERNATIVES: readonly string[] = [
 export const DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT = (requiredActions: number, detectedActions: number): string =>
   `你承诺了 ${requiredActions} 件事，目前只检测到 ${detectedActions} 个后台动作；请把剩下的也通过 client delegation 行为拉起。`;
 
+/**
+ * Reminder for the user-supplement dimension: the user's finalized caption
+ * carried a supplement/adjustment cue while an active backend task existed,
+ * but no successful task update/cancel or new delegation followed. The fact
+ * comes first, then one direct instruction naming the existing voice task
+ * tools (taskId may need concertante_voice_tasks first).
+ *
+ * Alternative kept for easy swapping:
+ *   1. 「还没有检测到补充说明被送到后台任务；如果用户是在补充或调整要求，请先查 concertante_voice_tasks 确认 taskId，再调用 concertante_voice_task_update 送到对应任务。」
+ */
+export const DISPATCH_SUPPLEMENT_REMINDER_TEXT =
+  '还没有检测到补充说明被送到后台任务；如果用户是在补充或调整要求，请现在调用 concertante_voice_task_update（taskId 不确定先查 concertante_voice_tasks）。';
+
+/** Alternatives kept in code (not spoken unless chosen above). */
+export const DISPATCH_SUPPLEMENT_REMINDER_ALTERNATIVES: readonly string[] = [
+  '还没有检测到补充说明被送到后台任务；如果用户是在补充或调整要求，请先查 concertante_voice_tasks 确认 taskId，再调用 concertante_voice_task_update 送到对应任务。',
+];
+
 /** Upper bound on promised actions recognized from an item count (default 1). */
 export const DISPATCH_PROMISE_MAX_ACTIONS = 5;
 
@@ -123,6 +175,35 @@ export const DISPATCH_DELEGATION_LOOKBACK_MS = 15_000;
 export const DISPATCH_PROMISE_GRACE_MS = 10_000;
 /** Minimum spacing between two reminders (a cooldown, never a cap). */
 export const DISPATCH_REMINDER_COOLDOWN_MS = 30_000;
+
+/**
+ * Module-level kill switch for the verb-driven loose screening of assistant
+ * captions (first-person/future marker + action verb, or backend-pointing
+ * structure + verb). Defaults to `false`: MOSS platform built-in tools
+ * (reminders/timers, web search, memory, …) are executed by the platform and
+ * their calls are invisible to the local action list, so a loose verb hit on
+ * sentences like “我这就设上” would remind even though the platform already
+ * handled it. `false` keeps the previous detection behaviour (strict dispatch
+ * phrases + the original broad commitment words only). Turn it back on only
+ * after the LLM review pass is wired in.
+ */
+export let WATCHDOG_LOOSE_VERBS_ENABLED = false;
+
+/** Flip the module-level {@link WATCHDOG_LOOSE_VERBS_ENABLED} switch. */
+export function setWatchdogLooseVerbsEnabled(enabled: boolean): void {
+  WATCHDOG_LOOSE_VERBS_ENABLED = enabled === true;
+}
+
+/**
+ * Module-level kill switch for the user-supplement dimension
+ * (noteUserFinal). `false` makes noteUserFinal inert (previous behaviour).
+ */
+export let WATCHDOG_SUPPLEMENT_ENABLED = true;
+
+/** Flip the module-level {@link WATCHDOG_SUPPLEMENT_ENABLED} switch. */
+export function setWatchdogSupplementEnabled(enabled: boolean): void {
+  WATCHDOG_SUPPLEMENT_ENABLED = enabled === true;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Detection                                                                  */
@@ -237,6 +318,70 @@ const CLAIM_MASK_PATTERN = /已(?:经)?派|派好了|派出去了|已(?:经)?安
 const CLAIM_MASK_CHAR = '\u0000';
 
 /**
+ * Action verbs used by the verb-driven loose screening (assistant captions)
+ * and the user-supplement cue. Deliberately broad: the rule is only a coarse
+ * trigger and an LLM review pass follows the reminder. Longer forms are
+ * tried first at the same position (查询 before 查, 设置 before 设, …).
+ */
+const ACTION_VERBS: readonly string[] = [
+  '派', '交给', '安排', '让', '叫', '查', '查询', '找', '翻', '搜', '搜索',
+  '整理', '汇总', '总结', '写', '设', '设置', '建', '创建', '新建', '加', '添加',
+  '补充', '取消', '停', '停止', '改', '修改', '调整', '订', '预约', '发', '发送',
+  '提醒', '通知', '读', '打开', '下载', '上传', '跑', '执行', '弄', '办', '处理',
+  '搞定', '核对', '确认', '删除', '清空', '导出', '生成', '翻译', '回复', '转发',
+  '填', '提交', '启动', '关闭',
+];
+const ACTION_VERB_ALTERNATION = [...ACTION_VERBS].sort((a, b) => b.length - a.length).join('|');
+
+/**
+ * First-person / future markers for the loose assistant-screen hit: a marker
+ * that ends at most 6 code points before an action verb makes the sentence a
+ * broad promise.
+ */
+const LOOSE_FUTURE_MARKERS: readonly string[] = [
+  '我', '我来', '我去', '我帮', '我这就', '我马上', '我立刻', '我现在', '我给你', '我先',
+  '这就', '马上', '立刻', '现在就', '回头', '稍后', '等下', '接下来',
+];
+const LOOSE_FUTURE_MARKER_MAX_CODE_POINTS = 6;
+
+/**
+ * Future adverbs that keep a verb hit a promise even when a completion aspect
+ * follows (e.g. 我这就去办了): only the genuinely future markers, not the
+ * bare first-person 我 (which also appears in past sentences like 我刚才查了).
+ */
+const LOOSE_FUTURE_ADVERBS: readonly string[] = ['这就', '马上', '立刻', '现在就', '回头', '稍后', '等下', '接下来'];
+
+/** Backend-pointing structures + any action verb in the sentence. */
+const LOOSE_BACKEND_STRUCTURE_PATTERN = /让后端|让后台|交给后端|派给后端|交给后台|安排到后端/;
+const LOOSE_BACKEND_DIRECTIVE_MAX_CODE_POINTS = 6;
+
+/** Completed aspect right after a loose verb hit (<= 4 code points). */
+const LOOSE_COMPLETED_ASPECT = /[了过好完]/;
+const LOOSE_COMPLETED_MAX_CODE_POINTS = 4;
+
+/** Question markers that keep a "别…了 / 不要…了" adjustment cue a question. */
+const SUPPLEMENT_QUESTION_PATTERN = /[吗呢？?]|要不要|是否|需不需要|能不能|可不可以|有没有/;
+
+/** Supplement / adjustment cues in a finalized USER caption. */
+const SUPPLEMENT_CUE_PATTERNS: readonly RegExp[] = [
+  /补充/,
+  /加上/,
+  /再加/,
+  /顺便/,
+  /另外/,
+  /还有/,
+  /重点/,
+  /关注/,
+  /改成/,
+  /改为/,
+  /换成/,
+  /记得/,
+  /同时/,
+  /别[^。！？；\n]{0,12}了/,
+  /不要[^。！？；\n]{0,12}了/,
+];
+
+/**
  * Negation / question markers. This is a superset of the agreed list
  * (不派/没派/未派/没有派/不用派/先不/暂不/要不要/是否/需不需要/吗/呢/？/能不能)
  * adding the same negations for the other dispatch verbs so "没有交给后端"
@@ -278,6 +423,17 @@ const NEGATION_OR_QUESTION_PATTERN = new RegExp(
     '派出去没(?:有)?',
     '交给(?:后端|后台)没(?:有)?',
     '派给后端没(?:有)?',
+    // Verb-driven loose screening: a negation before ANY action verb skips
+    // the whole sentence (不查 / 没设置 / 先别改 / 不要补充 / 不用再提醒 /
+    // 不让后端 / 不能安排 …). Scoped to a following verb so ordinary words
+    // containing 不/没/别 (不错, 补不上, 特别安排, 别人) do not act as
+    // blanket markers.
+    `(?:先|暂|暂且|暂时|现在|目前|真的|还是)?(?:不要|不用|无需|不必|没有|别|未|没|不|甭|勿)(?:再|先|现在|马上|立刻|这就|急着|需要|用|能|可以|会|要|该|太|多|怎么)?(?:${ACTION_VERB_ALTERNATION})`,
+    // Additional question markers.
+    '有没有',
+    '是不是',
+    '可不可以',
+    '该不该',
     // ASCII question mark (transcripts may normalize punctuation).
     '\\?',
   ].join('|'),
@@ -338,6 +494,165 @@ function hasAdjacentPastMarker(sentence: string, phraseStart: number): boolean {
   return false;
 }
 
+/** Number of code points in `text`. */
+function codePointLength(text: string): number {
+  return Array.from(text).length;
+}
+
+/**
+ * True when a first-person/future marker ends at most 6 code points before
+ * `verbIndex` (a loose hit).
+ */
+function hasFutureMarkerBeforeVerb(sentence: string, verbIndex: number): boolean {
+  for (const marker of LOOSE_FUTURE_MARKERS) {
+    let from = 0;
+    for (;;) {
+      const index = sentence.indexOf(marker, from);
+      if (index === -1) break;
+      const end = index + marker.length;
+      if (
+        end <= verbIndex
+        && codePointLength(sentence.slice(end, verbIndex)) <= LOOSE_FUTURE_MARKER_MAX_CODE_POINTS
+      ) {
+        return true;
+      }
+      from = index + 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when a future adverb (这就/马上/立刻/… ) ends within 6 code points
+ * before the verb with no past marker (已/已经/刚才) in between. Used only
+ * for the "completed aspect still counts as promise" exception.
+ */
+function hasAdjacentFutureAdverb(sentence: string, verbIndex: number): boolean {
+  for (const adverb of LOOSE_FUTURE_ADVERBS) {
+    let from = 0;
+    for (;;) {
+      const index = sentence.indexOf(adverb, from);
+      if (index === -1) break;
+      const end = index + adverb.length;
+      if (end <= verbIndex) {
+        const between = sentence.slice(end, verbIndex);
+        if (
+          codePointLength(between) <= LOOSE_FUTURE_MARKER_MAX_CODE_POINTS
+          && !/已|已经|刚才/.test(between)
+        ) {
+          return true;
+        }
+      }
+      from = index + 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when the verb at `verbIndex` follows a `让…去` / `叫…去` directive by
+ * at most 6 code points (the "让…去 + 动词" backend-pointing structure).
+ */
+function isVerbAfterBackendDirective(sentence: string, verbIndex: number): boolean {
+  const pattern = /(?:让|叫)[^。！？；\n]{0,12}?去/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(sentence)) !== null) {
+    const end = match.index + match[0].length;
+    if (verbIndex < end) continue;
+    if (codePointLength(sentence.slice(end, verbIndex)) <= LOOSE_BACKEND_DIRECTIVE_MAX_CODE_POINTS) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Claim vs promise for one loose verb hit: immediately preceded by
+ * 已/已经/刚才 -> claim; completed aspect (了/过/好/完) within 4 code points
+ * after the verb -> claim unless a future adverb is adjacent before the verb;
+ * otherwise promise.
+ */
+function classifyLooseVerb(sentence: string, hit: PatternHit): DispatchPromiseKind {
+  const before = sentence.slice(0, hit.index);
+  if (before.endsWith('已经') || before.endsWith('已') || before.endsWith('刚才')) return 'claim';
+  const after = Array.from(sentence.slice(hit.index + hit.text.length))
+    .slice(0, LOOSE_COMPLETED_MAX_CODE_POINTS)
+    .join('');
+  if (LOOSE_COMPLETED_ASPECT.test(after)) {
+    return hasAdjacentFutureAdverb(sentence, hit.index) ? 'promise' : 'claim';
+  }
+  return 'promise';
+}
+
+/**
+ * Verb-driven loose screening for one sentence. `maskedPromiseText` is the
+ * claim-masked copy (same indices as `sentence`) so verbs inside an explicit
+ * claim span never become a loose promise. A hit needs either a
+ * first-person/future marker within 6 code points before the verb or a
+ * backend-pointing structure plus a verb. Promise candidates win over claim
+ * candidates within the same sentence.
+ */
+function findLooseVerbHit(
+  sentence: string,
+  maskedPromiseText: string,
+): { hit: PatternHit; kind: DispatchPromiseKind } | null {
+  const candidates: Array<{ hit: PatternHit; kind: DispatchPromiseKind }> = [];
+  const backendStructure = LOOSE_BACKEND_STRUCTURE_PATTERN.test(maskedPromiseText);
+  const verbPattern = new RegExp(ACTION_VERB_ALTERNATION, 'g');
+  let match: RegExpExecArray | null;
+  while ((match = verbPattern.exec(maskedPromiseText)) !== null) {
+    const hit: PatternHit = { index: match.index, text: match[0] };
+    const hasMarker = hasFutureMarkerBeforeVerb(sentence, hit.index);
+    const hasBackend = backendStructure || isVerbAfterBackendDirective(sentence, hit.index);
+    if (!hasMarker && !hasBackend) continue;
+    candidates.push({ hit, kind: classifyLooseVerb(sentence, hit) });
+  }
+  if (candidates.length === 0) return null;
+  return candidates.find((candidate) => candidate.kind === 'promise') ?? candidates[0] ?? null;
+}
+
+/** True when the sentence contains any action verb. */
+function hasActionVerb(sentence: string): boolean {
+  return new RegExp(ACTION_VERB_ALTERNATION).test(sentence);
+}
+
+/**
+ * True when a user sentence carries an action verb or a supplement /
+ * adjustment cue (补充/加上/再加/顺便/另外/还有/重点/关注/改成/改为/换成/
+ * 别…了/不要…了/记得/同时, 再/多 + 动词, 动词 + 他/它/后端/后台/任务/这个/
+ * 那个).
+ */
+function hasSupplementCue(sentence: string): boolean {
+  if (SUPPLEMENT_CUE_PATTERNS.some((pattern) => pattern.test(sentence))) return true;
+  if (new RegExp(`(?:再|多)[^。！？；\\n]{0,4}?(?:${ACTION_VERB_ALTERNATION})`).test(sentence)) return true;
+  if (new RegExp(`(?:${ACTION_VERB_ALTERNATION})[^。！？；\\n]{0,6}?(?:他|它|后端|后台|任务|这个|那个)`).test(sentence)) {
+    return true;
+  }
+  return hasActionVerb(sentence);
+}
+
+/**
+ * First sentence of a finalized USER caption that carries a supplement cue
+ * and is neither a question nor a negation. "别…了 / 不要…了" is a cue by
+ * itself (an adjustment request) and is not swallowed by the negation
+ * filter; "不用补了 / 先别改" style negations are skipped as a whole.
+ */
+function scanUserSupplement(text: string): { sentence: string } | undefined {
+  if (typeof text !== 'string' || text.length === 0) return undefined;
+  const chunks = text.match(SENTENCE_CHUNK_PATTERN);
+  if (chunks === null) return undefined;
+  for (const raw of chunks) {
+    const sentence = raw.trim();
+    if (sentence.length === 0) continue;
+    if (SUPPLEMENT_QUESTION_PATTERN.test(sentence)) continue;
+    const negativeCue = /别[^。！？；\n]{0,12}了|不要[^。！？；\n]{0,12}了/.test(sentence);
+    if (!negativeCue && NEGATION_OR_QUESTION_PATTERN.test(sentence)) continue;
+    if (!hasSupplementCue(sentence)) continue;
+    return { sentence };
+  }
+  return undefined;
+}
+
 /**
  * Recognized promised-action count for one sentence (always 1..MAX_ACTIONS).
  * Returns 1 when no explicit task-unit count is recognized.
@@ -394,6 +709,20 @@ function scanDispatchPromise(text: string): ScannedSentence | undefined {
         broad: true,
         requiredActions: detectActionCount(sentence),
       };
+    }
+    // Verb-driven loose screening: first-person/future marker + action verb
+    // (within 6 code points) or a backend-pointing structure + verb. Always a
+    // broad hit; a past/completed verb is routed to CLAIM mode.
+    if (WATCHDOG_LOOSE_VERBS_ENABLED) {
+      const loose = findLooseVerbHit(sentence, promiseText);
+      if (loose !== null) {
+        return {
+          kind: loose.kind,
+          sentence,
+          broad: true,
+          requiredActions: detectActionCount(sentence),
+        };
+      }
     }
     if (claimIndex >= 0) {
       return { kind: 'claim', sentence, broad: false, requiredActions: detectActionCount(sentence) };
@@ -513,7 +842,8 @@ export interface DispatchArmDecision {
     | 'delegation-just-before'
     | 'existing-task'
     | 'actions-already-done'
-    | 'tool-activity-in-turn';
+    | 'tool-activity-in-turn'
+    | 'no-active-task';
 }
 
 interface ArmedPromise {
@@ -779,6 +1109,73 @@ export class DispatchPromiseWatchdog {
   }
 
   /**
+   * Feed one finalized USER caption (only `input.transcript.done` /
+   * `input.transcript.revised` text, never a live draft). Arms a single
+   * `supplement` promise when (a) there is active-task evidence (a
+   * non-terminal task from noteExistingTask, or a delegation created within
+   * the look-back window) and (b) the sentence carries an action verb or a
+   * supplement/adjustment cue and is not a negation/question. The deadline
+   * is the normal grace. A successful task-control call (update/cancel) or a
+   * NEW delegation created after the sentence resolves it; a read-only tasks
+   * query or a direct tool call never does. The assistant past/claim logic
+   * does not apply here. Returns the decision for tests/logging, or undefined
+   * when no supplement cue was detected.
+   */
+  noteUserFinal(text: string, at?: number): DispatchArmDecision | undefined {
+    if (this.disposed) return undefined;
+    const when = this.at(at);
+    if (!WATCHDOG_SUPPLEMENT_ENABLED) return undefined;
+    if (typeof text !== 'string' || text.length === 0) return undefined;
+    if (!this.attached || this.paused) return undefined;
+    const cue = scanUserSupplement(text);
+    if (cue === undefined) return undefined;
+    if (!this.hasActiveTaskEvidence(when)) {
+      this.log('info', 'user supplement cue ignored: no active task evidence', {
+        at: when,
+        kind: 'supplement',
+        armed: false,
+        reason: 'no-active-task',
+      });
+      return { kind: 'supplement', armed: false, reason: 'no-active-task' };
+    }
+    const previousPending = this.armed !== null && this.armed.status === 'armed' ? this.armed : null;
+    if (previousPending !== null) {
+      this.log('info', 'pending promise superseded by a user supplement', {
+        at: when,
+        promiseAt: previousPending.promiseAt,
+        kind: previousPending.kind,
+        deadlineAt: previousPending.deadlineAt,
+        resolved: true,
+        resolvedReason: 'superseded',
+      });
+      this.resolveArmed(previousPending, 'superseded', when);
+    }
+    const next: ArmedPromise = {
+      kind: 'supplement',
+      key: `supplement\u0000${sentenceKey(cue.sentence)}`,
+      promiseAt: when,
+      deadlineAt: when + this.graceMs,
+      hadToolCallInTurn: false,
+      broad: false,
+      requiredActions: 1,
+      status: 'armed',
+    };
+    this.armed = next;
+    this.log('info', 'armed', {
+      at: when,
+      promiseAt: next.promiseAt,
+      kind: next.kind,
+      deadlineAt: next.deadlineAt,
+      hadToolCallInTurn: false,
+      broad: false,
+      requiredActions: next.requiredActions,
+      graceMs: this.graceMs,
+    });
+    this.schedule(when);
+    return { kind: 'supplement', armed: true, reason: 'armed' };
+  }
+
+  /**
    * A foreground function call started. Marks the turn as having used a tool;
    * when a promise is pending and this call came after it, the deadline is
    * extended to max(current deadline, at + graceMs). When `callId` is given
@@ -797,6 +1194,11 @@ export class DispatchPromiseWatchdog {
     if (typeof callId === 'string' && callId.length > 0) this.inFlight.add(callId);
     const armed = this.armed;
     if (armed === null || armed.status !== 'armed') return;
+    // User-supplement promise: a foreground tool call (e.g. a read-only
+    // concertante_voice_tasks query or a direct tool) neither resolves the
+    // supplement nor extends its deadline. Only a successful task update /
+    // cancel or a new delegation resolves it (see the note* hooks below).
+    if (armed.kind === 'supplement') return;
     if (armed.broad) {
       this.resolveArmed(armed, 'tool-activity', when, 'broad commitment resolved: foreground tool activity after the promise');
       return;
@@ -865,6 +1267,16 @@ export class DispatchPromiseWatchdog {
       });
       return;
     }
+    if (armed.kind === 'supplement') {
+      this.resolveArmed(armed, 'delegation-created', when, 'supplement resolved: new delegation created');
+      return;
+    }
+    if (armed.broad) {
+      // Loose verb hit / broad commitment: any delegation created after the
+      // promise resolves it immediately (no item count).
+      this.resolveArmed(armed, 'delegation-created', when, 'loose promise resolved: delegation created');
+      return;
+    }
     const detected = this.countActionsInWindow(armed.promiseAt - this.delegationLookbackMs, when);
     if (detected >= armed.requiredActions) {
       this.resolveArmed(armed, 'delegation-created', when, 'promise resolved: delegation created');
@@ -893,6 +1305,16 @@ export class DispatchPromiseWatchdog {
     const armed = this.armed;
     if (armed === null || armed.status !== 'armed') return;
     if (when < armed.promiseAt) return;
+    if (armed.kind === 'supplement') {
+      this.resolveArmed(armed, 'task-control-action', when, 'supplement resolved: successful task-control action');
+      return;
+    }
+    if (armed.broad) {
+      // Loose verb hit / broad commitment: a successful update or cancel
+      // resolves it immediately (no item count).
+      this.resolveArmed(armed, 'task-control-action', when, 'loose promise resolved: successful task-control action');
+      return;
+    }
     const detected = this.countActionsInWindow(armed.promiseAt - this.delegationLookbackMs, when);
     if (detected >= armed.requiredActions) {
       this.resolveArmed(armed, 'task-control-action', when, 'promise resolved: task-control action reached the required count');
@@ -1102,6 +1524,22 @@ export class DispatchPromiseWatchdog {
     return false;
   }
 
+  /**
+   * Active-task evidence for the user-supplement dimension: any currently
+   * non-terminal task from noteExistingTask, or a delegation created within
+   * the look-back window (default 15 s).
+   */
+  private hasActiveTaskEvidence(now: number): boolean {
+    for (const active of this.tasks.values()) {
+      if (active) return true;
+    }
+    const delegationAt = this.lastDelegationCreatedAt;
+    if (delegationAt !== null && delegationAt <= now && now - delegationAt <= this.delegationLookbackMs) {
+      return true;
+    }
+    return false;
+  }
+
   private resolveArmed(
     armed: ArmedPromise,
     reason: DispatchResolveReason,
@@ -1196,7 +1634,11 @@ export class DispatchPromiseWatchdog {
       this.schedule(now);
       return;
     }
-    const detectedActions = this.countActionsInWindow(armed.promiseAt - this.delegationLookbackMs, now);
+    // A user-supplement promise is only fulfilled by an action AFTER the user
+    // sentence; pre-sentence actions are not evidence for it.
+    const detectedActions = armed.kind === 'supplement'
+      ? this.countActionsInWindow(armed.promiseAt, now)
+      : this.countActionsInWindow(armed.promiseAt - this.delegationLookbackMs, now);
     if (detectedActions >= armed.requiredActions) {
       this.resolveArmed(armed, 'task-control-action', now, 'promise resolved: enough backend actions detected before the reminder');
       return;
@@ -1246,9 +1688,11 @@ export class DispatchPromiseWatchdog {
     };
     // count = 0 keeps the existing text; 0 < count < N uses the count-aware
     // text ("你承诺了 N 件事，目前只检测到 count 个后台动作；…").
-    const reminderText = armed.requiredActions > 1 && detectedActions > 0
-      ? DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(armed.requiredActions, detectedActions)
-      : DISPATCH_PROMISE_REMINDER_TEXT;
+    const reminderText = armed.kind === 'supplement'
+      ? DISPATCH_SUPPLEMENT_REMINDER_TEXT
+      : armed.requiredActions > 1 && detectedActions > 0
+        ? DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(armed.requiredActions, detectedActions)
+        : DISPATCH_PROMISE_REMINDER_TEXT;
     let delivered = false;
     try {
       const result = this.deliverFn?.(reminderText, info);

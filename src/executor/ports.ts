@@ -197,6 +197,12 @@ export interface TaskExecutorDeps {
   readonly now?: () => number;
   /** Injectable sleep (ms, signal) for deterministic tests. */
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Optional logger for best-effort diagnostics only (metadata: session id,
+   * message id, error text — never message bodies). Queue cleanup failures are
+   * debug-logged here and never surfaced as tool errors or probe results.
+   */
+  readonly logger?: { debug?(...args: unknown[]): void };
   /** clientTimeZone sent with prompt; defaults to the host's IANA zone or 'UTC'. */
   readonly clientTimeZone?: string;
   /** Per-wait timeout handed to sessionController.wait; default 30000ms. */
