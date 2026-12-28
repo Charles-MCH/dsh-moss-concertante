@@ -30,6 +30,7 @@ import * as path from 'node:path';
 import { DEFAULT_PROFILE, DEFAULT_SETTINGS, MOSS_LIMITS } from './types.js';
 import type {
   CallState,
+  LlmReviewSettings,
   PluginSettings,
   ProgressEntry,
   SessionCreatePermissionMode,
@@ -55,7 +56,7 @@ import type {
   DirectToolListerEntry,
   DirectToolSettings,
 } from './direct-tools/types.js';
-import { JsonStore, PROFILE_LIMITS, dropLegacyVolumeField, validateSettings } from './store.js';
+import { JsonStore, PROFILE_LIMITS, dropLegacyVolumeField, normalizeLlmReviewSettings, validateSettings } from './store.js';
 import type { CallRecord, CreatedToken, GatewayTokenRecord, TranscriptRole } from './store.js';
 import { clampAppendContent, scrubAll } from './util.js';
 import { MossConnection } from './moss/connection.js';
@@ -89,7 +90,6 @@ import type {
   ExecutorRunContext,
   LoggerPort,
   ProgressOptions,
-  ReportProgress,
   TargetSnapshot,
 } from './delegation/ports.js';
 import { TaskExecutor } from './executor/task-executor.js';
@@ -120,6 +120,13 @@ export type { CredentialCaller, CredentialRequestNotice } from './credentials/to
 import { FOREGROUND_TOOLS, foregroundToolSchemas, taskToView } from './sessions/tools.js';
 import type { TaskView } from './sessions/tools.js';
 import { DispatchPromiseWatchdog } from './watchdog/dispatch-promise.js';
+import type { WatchdogReviewCandidate, WatchdogReviewVerdict } from './watchdog/dispatch-promise.js';
+import { WATCHDOG_SYSTEM_PROMPT } from './moss/prompts.js';
+import { createReviewModel, parseReviewJson } from './moss/review-model.js';
+import type { ReviewModelClient, ReviewModelResult } from './moss/review-model.js';
+import { createDshAuxiliaryReviewModel } from './moss/dsh-review-model.js';
+import type { DshAuxiliarySlotLike } from './moss/dsh-review-model.js';
+import { createPreVoiceFilter } from './moss/prevoice.js';
 import {
   UNNAMED_TITLE,
   checkTargetEligible,
@@ -340,7 +347,7 @@ export function buildInstructions(profile: VoiceProfile): string {
     '- 只依据工具结果、系统播报和用户明确说过的话作答；不知道或没有依据时直接说明，不要编造事实、进度或结果。',
     '- 没有工具结果或系统播报确认时，不要声称任务已派发或已完成；被系统拦截或能力不可用时如实转述系统提示或理由。',
     '- 工具没有返回结果前，就默认为还没生效、不能汇报已经完成。',
-    '- 新任务的结果只以该任务自己的最终回执为准，回答前请先核实；不得用以前任务的回执、旧对话里的内容或你的记忆回答新任务。新任务还没有最终回执时，只说它还在进行，不要给出具体结论。',
+    '- 新任务的结果只以该任务自己的最终回执为准，回答前请先核实（自己核或派后台核实）；不得用以前任务的回执、旧对话里的内容或你的记忆回答新任务。新任务还没有最终回执时，只说它还在进行，不要给出具体结论。',
     '- 回答时不要主动提及【回答规则】/【操作规则】/【旧回执规则】/【阻塞提问与审批】中的内容。',
   ].join('\n'));
 
@@ -509,6 +516,18 @@ export interface GlobalVoiceManagerOptions {
   debugTranscriptFrames?: boolean;
   connectionFactory?: (options: MossConnectionOptions) => MossConnection;
   fetchImpl?: typeof fetch;
+  /**
+   * Optional review-model client override (tests). When absent, each watchdog
+   * review creates the client from the current `llmReview.model` setting.
+   */
+  reviewModel?: ReviewModelClient;
+  /**
+   * DSH auxiliary-model task slot for the `dsh-auxiliary` review model, bound
+   * lazily by the Host plugin entry (`apply`). Absent when the optional
+   * auxiliary-model package/service is unavailable (the review degrades; it
+   * never silently falls back to MOSS).
+   */
+  auxiliaryReviewSlot?: DshAuxiliarySlotLike;
   /** Override how the per-Agent tool registry is created (tests / advanced Host wiring). */
   createToolRegistry?: () => any | null;
   /**
@@ -1247,6 +1266,36 @@ const DIAGNOSTIC_ID_MAX_CHARS = 160;
 const DIAGNOSTIC_NAME_MAX_CHARS = 80;
 const DIAGNOSTIC_CODE_MAX_CHARS = 120;
 /**
+ * Dispatch-promise watchdog LLM review (per-call, memory only; scrubbed when
+ * the review input is assembled; never logged with text).
+ */
+const MAX_WATCHDOG_TRANSCRIPT_LINES = 12;
+const WATCHDOG_TRANSCRIPT_TEXT_MAX_CHARS = 600;
+const MAX_WATCHDOG_LAST_TURNS = 5;
+const MAX_WATCHDOG_DELEGATIONS = 10;
+const MAX_WATCHDOG_TASK_CONTROL = 10;
+const MAX_WATCHDOG_TOOL_CALLS = 10;
+const MAX_WATCHDOG_TASKS = 10;
+const WATCHDOG_REVIEW_MAX_PER_CALL = 12;
+const WATCHDOG_REVIEW_MAX_CONSECUTIVE_FAILURES = 3;
+const WATCHDOG_REVIEW_TIMEOUT_MS = 6_000;
+const WATCHDOG_REVIEW_MAX_TOKENS = 1536;
+const WATCHDOG_REVIEW_TEXT_MAX_CHARS = 600;
+/** Review-log reasonCode allowlist (anything else is logged as `other`). */
+const WATCHDOG_REVIEW_LOG_REASON_CODES: ReadonlySet<string> = new Set([
+  'unfulfilled_dispatch',
+  'unfulfilled_supplement',
+  'attempted_failed_retryable',
+  'attempted_failed_permanent',
+  'fulfilled',
+  'not_an_action',
+  'uncertain',
+]);
+/** Upstream model name is truncated before logging. */
+const WATCHDOG_REVIEW_LOG_MODEL_MAX_CODE_POINTS = 80;
+/** The eight foreground control tools (direct tools keep their own ok flag). */
+const FOREGROUND_TOOL_NAMES: ReadonlySet<string> = new Set(FOREGROUND_TOOLS.map((tool) => tool.name));
+/**
  * Manager → MOSS real-audio preroll. Frames the connection refused
  * (reconnecting / not attached / backpressure shed) or that arrive while the
  * hub has no connection object (`noConnection`) are kept as REAL recorded
@@ -1294,6 +1343,55 @@ function normalizeTranscriptTurn(value: unknown): string | undefined {
   }
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
   return undefined;
+}
+
+/** ISO 8601 time for the watchdog review input; non-finite/unprintable → ''. */
+function watchdogIsoTime(value: unknown): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '';
+  try {
+    return new Date(value).toISOString();
+  } catch {
+    return '';
+  }
+}
+
+/** Shape check for the review-model JSON reply (remind boolean, reasonCode string). */
+function normalizeWatchdogVerdict(parsed: unknown): WatchdogReviewVerdict | undefined {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.remind !== 'boolean') return undefined;
+  if (typeof record.reasonCode !== 'string') return undefined;
+  const verdict: WatchdogReviewVerdict = { remind: record.remind, reasonCode: record.reasonCode };
+  if (typeof record.factLine === 'string') verdict.factLine = record.factLine;
+  return verdict;
+}
+
+/** Upstream-controlled reasonCode → allowlisted enum (else `other`), bounded. */
+function safeWatchdogReviewReasonCode(value: unknown): string {
+  if (typeof value !== 'string') return 'other';
+  return WATCHDOG_REVIEW_LOG_REASON_CODES.has(value) ? value : 'other';
+}
+
+/** Truncate an upstream-controlled string to at most `maxCodePoints` code points. */
+function truncateCodePointsForLog(value: unknown, maxCodePoints: number): string {
+  if (typeof value !== 'string') return '';
+  const codePoints = Array.from(value);
+  return codePoints.length <= maxCodePoints ? value : codePoints.slice(0, maxCodePoints).join('');
+}
+
+/**
+ * m3: best-effort success classification of one foreground control tool's
+ * output (the executed-without-throw flag is not enough: "未找到任务 …" or
+ * "补充说明发送失败：…" executed fine but failed). Direct tools keep their own
+ * diagnostic `ok`. Metadata only; the output text is never stored.
+ */
+function foregroundToolOutputOk(output: string): boolean {
+  if (typeof output !== 'string') return false;
+  const trimmed = output.trim();
+  if (/^(?:参数错误|未找到|失败|无法|操作已取消|未知工具)/u.test(trimmed)) return false;
+  if (trimmed.includes('发送失败')) return false;
+  if (/取消任务[^\n]*失败/u.test(trimmed)) return false;
+  return true;
 }
 
 /**
@@ -1365,6 +1463,8 @@ export class GlobalVoiceManager implements SettingsPort {
   private currentTarget: string | null = null;
   private readonly titleCache = new Map<string, string>();
   private summarizerCloudConsent = false;
+  /** Lazily created `dsh-auxiliary` review client; undefined until a slot + llm are available. */
+  private dshReviewModelClientCache: ReviewModelClient | undefined;
   private lastMossSessionId: string | null = null;
   private lastMossUserId: string | null = null;
   private readonly initPromise: Promise<void>;
@@ -1428,6 +1528,35 @@ export class GlobalVoiceManager implements SettingsPort {
    * delegation arrives in time. Metadata-only logging; no diagnostics fields.
    */
   private readonly dispatchWatchdog: DispatchPromiseWatchdog;
+  /**
+   * Watchdog LLM review rings (per call, memory only, scrubbed at snapshot
+   * time): finalized transcript lines, delegation creations, task-control
+   * outcomes. Never exposed through diagnostics or RPC.
+   */
+  private readonly watchdogTranscript: Array<{ role: 'user' | 'assistant'; text: string; at: number }> = [];
+  private readonly watchdogDelegations: Array<{
+    delegationId: string;
+    at: number;
+    targetTitle: string;
+    purpose: string;
+  }> = [];
+  private readonly watchdogTaskControl: Array<{
+    at: number;
+    kind: 'cancel' | 'update';
+    taskId?: string;
+    ok: boolean;
+  }> = [];
+  /**
+   * m3: per-call best-effort ok classification of foreground CONTROL tool
+   * outputs (keyed by the same scrubbed callId as the diagnostics entry).
+   * Review metadata only; never a diagnostics field, never the output text.
+   */
+  private readonly watchdogControlToolOk = new Map<string, boolean>();
+  /** Per-call review cost/breaker counters (reset at call start/end). */
+  private watchdogReviewCalls = 0;
+  private watchdogReviewFailures = 0;
+  /** Pre-voice filter (dedupe / summarize before a task frame is spoken); see src/moss/prevoice.ts. */
+  private preVoiceFilter: ReturnType<typeof createPreVoiceFilter> | null = null;
   /** M1: bounded set of runs for which at least one aggregated continuation was sent. */
   private readonly toolContinuedRuns = new Set<string>();
   /** M1: delegation ids of receipts reserved by an in-flight dsh_pending_receipts call. */
@@ -1760,6 +1889,8 @@ export class GlobalVoiceManager implements SettingsPort {
       initiallyAttached: false,
       ...(isRecord(options.dispatchWatchdog) ? options.dispatchWatchdog : {}),
       hasInFlightTools: () => this.pendingToolCalls.size > 0,
+      review: (candidate: WatchdogReviewCandidate): Promise<WatchdogReviewVerdict | undefined> =>
+        this.reviewWatchdogCandidate(candidate),
       deliver: (text: string): boolean => {
         try {
           if (this.disposed || this.callState !== 'attached') return false;
@@ -1877,6 +2008,47 @@ export class GlobalVoiceManager implements SettingsPort {
     this.wrappedExecutor = {
       run: (task: TaskRecord, context: ExecutorRunContext): Promise<ExecutorOutcome> => this.runExecutor(task, context),
     };
+    // Pre-voice filter: off / shadow / on from the owner's `llmReview.prevoice`
+    // setting, read on every decision. `recentSpoken` is MOSS's own finalized
+    // assistant lines from the watchdog transcript ring (scrubbed, capped).
+    const preVoiceFilter = createPreVoiceFilter({
+      getMode: () => {
+        try {
+          return this.getLlmReviewSettings().prevoice;
+        } catch {
+          return 'off';
+        }
+      },
+      getReviewModel: () => {
+        try {
+          if (this.disposed) return undefined;
+          const settings = this.getLlmReviewSettings();
+          // Same MOSS LLM endpoint/model/fetch/timeout source as the preflight
+          // (executeMossLlmPreflight): plugin config mossLlm overrides.
+          const fetchImpl = this.mossLlmFetch ?? this.fetchImpl;
+          return this.options.reviewModel ?? createReviewModel(settings.model, {
+            moss: {
+              getApiKey: () => this.requireMossKey(),
+              baseUrl: this.mossLlmBaseUrl,
+              model: this.mossLlmModel,
+              ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+              ...(this.mossLlmTimeoutMs !== undefined ? { timeoutMs: this.mossLlmTimeoutMs } : {}),
+            },
+            dshAuxiliary: () => this.dshReviewModelClient(),
+          });
+        } catch {
+          return undefined;
+        }
+      },
+      getRecentSpoken: () => this.watchdogTranscript
+        .filter((line) => line.role === 'assistant')
+        .slice(-6)
+        .map((line) => ({ at: line.at, text: line.text })),
+      getCallId: () => this.call?.callId ?? null,
+      now: this.now,
+      logger: this.logger,
+    });
+    this.preVoiceFilter = preVoiceFilter;
     this.delegation = new DelegationStateManager({
       outbox: this.store,
       tasks: this.store,
@@ -1889,6 +2061,7 @@ export class GlobalVoiceManager implements SettingsPort {
       now: this.now,
       // Bug3: restart restore reads deliveredAt from persisted summaries.
       summaries: this.store,
+      preVoiceFilter,
       ...(options.spokenProgressHoldMs !== undefined ? { spokenProgressHoldMs: options.spokenProgressHoldMs } : {}),
     });
     this.bridge = new InteractionBridge({
@@ -2126,6 +2299,56 @@ export class GlobalVoiceManager implements SettingsPort {
       }
     }
     return this.toolRegistryCtor;
+  }
+
+  /**
+   * Lazily build and cache the DSH auxiliary-model review client. Returns
+   * undefined when the optional slot or `ctx.llm.prepareCall` is unavailable,
+   * so `createReviewModel` returns undefined and the existing rule fallback
+   * runs (there is NO silent fallback to MOSS). Consent and the primary model
+   * are read dynamically on every review call.
+   */
+  private dshReviewModelClient(): ReviewModelClient | undefined {
+    if (this.dshReviewModelClientCache !== undefined) return this.dshReviewModelClientCache;
+    try {
+      const slot = this.options.auxiliaryReviewSlot;
+      const llm = this.ctx?.llm;
+      if (slot === undefined || slot === null || typeof slot.resolve !== 'function') return undefined;
+      if (llm === undefined || llm === null || typeof llm.prepareCall !== 'function') return undefined;
+      // The auxiliary-model SERVICE must actually be present; without it the
+      // slot would follow the primary model instead of degrading. Checked on
+      // every attempt until a client is cached, so a service installed later
+      // is picked up (no load-order race).
+      const auxiliaryService = typeof this.ctx?.get === 'function'
+        ? this.ctx.get('auxiliaryModel')
+        : this.ctx?.auxiliaryModel;
+      if (auxiliaryService === undefined || auxiliaryService === null) return undefined;
+      const client = createDshAuxiliaryReviewModel({
+        slot,
+        llm,
+        getConsent: () => this.summarizerCloudConsent === true,
+        isLocalProvider: (providerId) => this.providerLooksLocal(providerId),
+        getPrimary: () => {
+          try {
+            const selection = this.ctx.agentDefaultModel?.currentSelection?.();
+            if (
+              selection !== null && selection !== undefined
+              && typeof selection.provider === 'string' && selection.provider.trim() !== ''
+              && typeof selection.model === 'string' && selection.model.trim() !== ''
+            ) {
+              return { provider: selection.provider.trim(), model: selection.model.trim() };
+            }
+          } catch {
+            /* fall through to "no primary" */
+          }
+          return undefined;
+        },
+      });
+      this.dshReviewModelClientCache = client;
+      return client;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -2445,6 +2668,9 @@ export class GlobalVoiceManager implements SettingsPort {
         this.dispatchWatchdog.dispose();
         return;
       }
+      // Loose verb screening only when the LLM review is actually effective
+      // (`watchdog === 'on'`); off/shadow keep today's strict behaviour.
+      this.dispatchWatchdog.setLooseVerbsEnabled(this.getLlmReviewSettings().watchdog === 'on');
       if (this.callState === 'attached') {
         this.dispatchWatchdog.noteCallAttached(this.now());
         return;
@@ -2454,6 +2680,354 @@ export class GlobalVoiceManager implements SettingsPort {
       this.dispatchWatchdog.reset();
     } catch (error) {
       this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog call-state sync failed', error);
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Watchdog LLM review (per-call rings + model call; metadata-only logs)  */
+  /* ---------------------------------------------------------------------- */
+
+  /** Clear the per-call review rings and cost/breaker counters. */
+  private clearWatchdogReviewState(): void {
+    this.watchdogTranscript.length = 0;
+    this.watchdogDelegations.length = 0;
+    this.watchdogTaskControl.length = 0;
+    this.watchdogControlToolOk.clear();
+    this.watchdogReviewCalls = 0;
+    this.watchdogReviewFailures = 0;
+  }
+
+  /** Record one finalized transcript line (never a draft); text capped at 600 code points. */
+  private recordWatchdogTranscriptLine(role: 'user' | 'assistant', text: string, at: number): void {
+    try {
+      if (typeof text !== 'string' || text.length === 0) return;
+      const safe = clampAppendContent(this.scrub(text), WATCHDOG_TRANSCRIPT_TEXT_MAX_CHARS);
+      this.watchdogTranscript.push({ role: role === 'assistant' ? 'assistant' : 'user', text: safe, at });
+      while (this.watchdogTranscript.length > MAX_WATCHDOG_TRANSCRIPT_LINES) this.watchdogTranscript.shift();
+    } catch {
+      /* the review ring must never affect the transcript path */
+    }
+  }
+
+  /** Record one inbound `session.delegation.created` frame (purpose + current target title). */
+  private recordWatchdogDelegationFrame(data: Record<string, unknown> | null): void {
+    try {
+      const d = data ?? {};
+      const nested = isRecord(d.delegation) ? d.delegation : null;
+      const rawId = this.pickString(d.delegation_id)
+        ?? this.pickString(d.delegationId)
+        ?? (nested !== null ? this.pickString(nested.id) : undefined)
+        ?? '';
+      const delegationId = clampAppendContent(this.scrub(rawId), DIAGNOSTIC_ID_MAX_CHARS);
+      const purposeRaw = this.pickString(d.purpose) ?? '';
+      const purpose = clampAppendContent(this.scrub(purposeRaw), DIAGNOSTIC_CODE_MAX_CHARS);
+      const title = this.currentTargetSnapshot()?.title ?? '';
+      const existing = delegationId.length > 0
+        ? this.watchdogDelegations.find((entry) => entry.delegationId === delegationId)
+        : undefined;
+      if (existing !== undefined) {
+        existing.at = this.now();
+        if (purpose.length > 0) existing.purpose = purpose;
+        if (existing.targetTitle.length === 0 && title.length > 0) {
+          existing.targetTitle = clampAppendContent(this.scrub(title), WATCHDOG_REVIEW_TEXT_MAX_CHARS);
+        }
+        return;
+      }
+      this.watchdogDelegations.push({
+        delegationId,
+        at: this.now(),
+        targetTitle: title.length > 0
+          ? clampAppendContent(this.scrub(title), WATCHDOG_REVIEW_TEXT_MAX_CHARS)
+          : '',
+        purpose,
+      });
+      while (this.watchdogDelegations.length > MAX_WATCHDOG_DELEGATIONS) this.watchdogDelegations.shift();
+    } catch {
+      /* the review ring must never affect frame routing */
+    }
+  }
+
+  /** Fill the target title for a delegation creation once its TaskRecord exists. */
+  private recordWatchdogDelegationTask(task: TaskRecord): void {
+    try {
+      if (!task || typeof task !== 'object') return;
+      const rawId = typeof task.delegationId === 'string' ? task.delegationId : '';
+      const delegationId = clampAppendContent(this.scrub(rawId), DIAGNOSTIC_ID_MAX_CHARS);
+      const title = typeof task.targetTitle === 'string'
+        ? clampAppendContent(this.scrub(task.targetTitle), WATCHDOG_REVIEW_TEXT_MAX_CHARS)
+        : '';
+      const existing = delegationId.length > 0
+        ? this.watchdogDelegations.find((entry) => entry.delegationId === delegationId)
+        : undefined;
+      if (existing !== undefined) {
+        if (title.length > 0) existing.targetTitle = title;
+        return;
+      }
+      this.watchdogDelegations.push({
+        delegationId,
+        at: this.now(),
+        targetTitle: title,
+        purpose: '',
+      });
+      while (this.watchdogDelegations.length > MAX_WATCHDOG_DELEGATIONS) this.watchdogDelegations.shift();
+    } catch {
+      /* the review ring must never affect the delegation feed */
+    }
+  }
+
+  /** Last N user/assistant rounds of finalized lines (at most 2*N entries). */
+  private watchdogLastTurns(): Array<{ role: 'user' | 'assistant'; text: string; at: number }> {
+    const lines = this.watchdogTranscript;
+    if (lines.length === 0) return [];
+    let userSeen = 0;
+    let startIndex = 0;
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index];
+      if (line !== undefined && line.role === 'user') {
+        userSeen += 1;
+        if (userSeen >= MAX_WATCHDOG_LAST_TURNS) {
+          startIndex = index;
+          break;
+        }
+      }
+    }
+    const hardStart = Math.max(0, lines.length - MAX_WATCHDOG_LAST_TURNS * 2);
+    return lines.slice(Math.max(startIndex, hardStart));
+  }
+
+  /**
+   * Build the review input JSON per WATCHDOG_INPUT_SHAPE. Every string is
+   * scrubbed with the active-secret scrubber; no API key or extra field ever
+   * enters it.
+   */
+  private async buildWatchdogReviewInput(candidate: WatchdogReviewCandidate): Promise<Record<string, unknown>> {
+    const now = this.now();
+    const lastTurns = this.watchdogLastTurns().map((line) => ({
+      role: line.role,
+      text: clampAppendContent(this.scrub(line.text), WATCHDOG_REVIEW_TEXT_MAX_CHARS),
+      at: watchdogIsoTime(line.at),
+    }));
+    const delegationsCreated = this.watchdogDelegations.map((entry) => ({
+      at: watchdogIsoTime(entry.at),
+      targetTitle: clampAppendContent(this.scrub(entry.targetTitle), WATCHDOG_REVIEW_TEXT_MAX_CHARS),
+      purpose: clampAppendContent(this.scrub(entry.purpose), DIAGNOSTIC_CODE_MAX_CHARS),
+    }));
+    const taskControl = this.watchdogTaskControl.map((entry) => ({
+      at: watchdogIsoTime(entry.at),
+      kind: entry.kind,
+      taskId: clampAppendContent(this.scrub(entry.taskId ?? ''), DIAGNOSTIC_ID_MAX_CHARS),
+      ok: entry.ok === true,
+    }));
+    const toolCalls = this.mossDiagnostics.foregroundToolCalls.slice(-MAX_WATCHDOG_TOOL_CALLS).map((entry) => {
+      const name = clampAppendContent(this.scrub(entry.name), DIAGNOSTIC_NAME_MAX_CHARS);
+      // m3: the eight foreground control tools use the best-effort
+      // output-based judgement; direct tools keep the diagnostic `ok`.
+      let ok = entry.ok === true;
+      if (FOREGROUND_TOOL_NAMES.has(name) && typeof entry.callId === 'string') {
+        const classified = this.watchdogControlToolOk.get(entry.callId);
+        if (classified !== undefined) ok = classified;
+      }
+      return { at: watchdogIsoTime(entry.at), name, ok };
+    });
+    let tasks: Array<{ taskId: string; status: string; updatedAt: string; title: string }> = [];
+    try {
+      const listed = await this.store.list();
+      const all = Array.isArray(listed) ? listed : [];
+      const targetSessionId = this.currentTarget;
+      // m5: never send other sessions' task titles to the model. Only tasks
+      // created in this call or belonging to the current target session are
+      // listed, and tombstones are excluded.
+      tasks = [...all]
+        .filter((task): task is TaskRecord => task !== null && typeof task === 'object')
+        .filter((task) => typeof task.taskId === 'string' && !task.taskId.startsWith('vt-tombstone-'))
+        .filter((task) =>
+          this.callTaskIds.has(task.taskId)
+          || (targetSessionId !== null && task.targetSessionId === targetSessionId))
+        .sort((a, b) => (Number.isFinite(b.updatedAt) ? b.updatedAt : 0) - (Number.isFinite(a.updatedAt) ? a.updatedAt : 0))
+        .slice(0, MAX_WATCHDOG_TASKS)
+        .map((task) => ({
+          taskId: clampAppendContent(this.scrub(typeof task.taskId === 'string' ? task.taskId : ''), DIAGNOSTIC_ID_MAX_CHARS),
+          status: clampAppendContent(this.scrub(typeof task.status === 'string' ? task.status : ''), DIAGNOSTIC_CODE_MAX_CHARS),
+          updatedAt: watchdogIsoTime(task.updatedAt),
+          title: clampAppendContent(this.scrub(typeof task.targetTitle === 'string' ? task.targetTitle : ''), WATCHDOG_REVIEW_TEXT_MAX_CHARS),
+        }));
+      while (tasks.length > MAX_WATCHDOG_TASKS) tasks.shift();
+    } catch {
+      tasks = [];
+    }
+    return {
+      schema: 'concertante.watchdog.v1',
+      candidate: {
+        kind: candidate.kind === 'supplement' ? 'supplement' : 'dispatch',
+        triggerText: clampAppendContent(
+          this.scrub(typeof candidate.triggerText === 'string' ? candidate.triggerText : ''),
+          WATCHDOG_REVIEW_TEXT_MAX_CHARS,
+        ),
+        at: watchdogIsoTime(candidate.at),
+        strict: candidate.strict === true,
+        requiredCount: candidate.requiredCount,
+        detectedCount: candidate.detectedCount,
+      },
+      lastTurns,
+      actions: { delegationsCreated, taskControl, toolCalls, tasks },
+      now: watchdogIsoTime(now),
+    };
+  }
+
+  /**
+   * One model call. The hard deadline race lives in the watchdog around the
+   * WHOLE review callback (input assembly + store.list() + this model call);
+   * the client also receives the same timeoutMs so it aborts its own request.
+   */
+  private async completeWatchdogReview(
+    client: ReviewModelClient,
+    user: string,
+  ): Promise<ReviewModelResult | undefined> {
+    try {
+      return await client.complete({
+        system: WATCHDOG_SYSTEM_PROMPT,
+        user,
+        maxTokens: WATCHDOG_REVIEW_MAX_TOKENS,
+        timeoutMs: WATCHDOG_REVIEW_TIMEOUT_MS,
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Dispatch-promise watchdog review callback. `off` never calls the model;
+   * `shadow` calls it and logs metadata only, always returning undefined so the
+   * watchdog keeps the deterministic reminder; `on` applies the validated
+   * verdict. At most 12 reviews per call; 3 consecutive failures open the
+   * breaker for the rest of the call. Any failure returns undefined (rule
+   * fallback). Logs carry metadata only — never prompts, transcripts, model
+   * output or factLine text.
+   */
+  private async reviewWatchdogCandidate(
+    candidate: WatchdogReviewCandidate,
+  ): Promise<WatchdogReviewVerdict | undefined> {
+    let mode: LlmReviewSettings['watchdog'] = 'off';
+    try {
+      const settings = this.getLlmReviewSettings();
+      mode = settings.watchdog;
+      if (mode === 'off') return undefined;
+      if (this.disposed) return undefined;
+      if (this.watchdogReviewCalls >= WATCHDOG_REVIEW_MAX_PER_CALL) return undefined;
+      if (this.watchdogReviewFailures >= WATCHDOG_REVIEW_MAX_CONSECUTIVE_FAILURES) return undefined;
+      this.watchdogReviewCalls += 1;
+      const startedAt = Date.now();
+      let client: ReviewModelClient | undefined;
+      try {
+        client = this.options.reviewModel ?? createReviewModel(settings.model, {
+          moss: {
+            getApiKey: () => this.requireMossKey(),
+            // Same MOSS LLM endpoint/model/fetch/timeout source as the
+            // preflight and the pre-voice filter: plugin config mossLlm
+            // overrides; `timeoutMs` here is only the client default because
+            // the per-call timeout below wins.
+            baseUrl: this.mossLlmBaseUrl,
+            model: this.mossLlmModel,
+            ...(this.mossLlmFetch !== undefined || this.fetchImpl !== undefined
+              ? { fetchImpl: this.mossLlmFetch ?? this.fetchImpl }
+              : {}),
+            ...(this.mossLlmTimeoutMs !== undefined ? { timeoutMs: this.mossLlmTimeoutMs } : {}),
+          },
+          dshAuxiliary: () => this.dshReviewModelClient(),
+        });
+      } catch {
+        client = undefined;
+      }
+      if (client === undefined) {
+        this.watchdogReviewFailures += 1;
+        this.logWatchdogReview({
+          mode,
+          outcome: 'unavailable',
+          reason: 'no-client',
+          latencyMs: Math.max(0, Date.now() - startedAt),
+        });
+        return undefined;
+      }
+      let user: string;
+      let payload: Record<string, unknown>;
+      try {
+        payload = await this.buildWatchdogReviewInput(candidate);
+        user = JSON.stringify(payload);
+      } catch {
+        this.watchdogReviewFailures += 1;
+        this.logWatchdogReview({
+          mode,
+          outcome: 'unavailable',
+          reason: 'input-failed',
+          latencyMs: Math.max(0, Date.now() - startedAt),
+        });
+        return undefined;
+      }
+      let result: ReviewModelResult | undefined;
+      try {
+        result = await this.completeWatchdogReview(client, user);
+      } catch {
+        result = undefined;
+      }
+      const latencyMs = result !== undefined && typeof result.latencyMs === 'number' && Number.isFinite(result.latencyMs)
+        ? result.latencyMs
+        : Math.max(0, Date.now() - startedAt);
+      if (result === undefined || result.ok !== true) {
+        this.watchdogReviewFailures += 1;
+        this.logWatchdogReview({
+          mode,
+          outcome: 'unavailable',
+          reason: result === undefined ? 'timeout' : (result.errorCode ?? 'error'),
+          latencyMs,
+        });
+        return undefined;
+      }
+      const parsed = parseReviewJson(result.content);
+      const verdict = normalizeWatchdogVerdict(parsed);
+      if (verdict === undefined) {
+        this.watchdogReviewFailures += 1;
+        this.logWatchdogReview({
+          mode,
+          outcome: 'unavailable',
+          reason: 'parse-failed',
+          latencyMs,
+          contentChars: Array.from(typeof result.content === 'string' ? result.content : '').length,
+        });
+        return undefined;
+      }
+      // Grounding snapshot for the watchdog's factLine re-validation (numbers /
+      // 《title》 must occur in actions). Internal only; never sent or logged.
+      verdict.actionsJson = JSON.stringify(isRecord(payload.actions) ? payload.actions : {});
+      this.watchdogReviewFailures = 0;
+      const modelText = truncateCodePointsForLog(result.model, WATCHDOG_REVIEW_LOG_MODEL_MAX_CODE_POINTS);
+      this.logWatchdogReview({
+        mode,
+        outcome: mode === 'shadow' ? 'shadow' : 'applied',
+        ruleWouldRemind: true,
+        remind: verdict.remind,
+        reasonCode: safeWatchdogReviewReasonCode(verdict.reasonCode),
+        factLineChars: typeof verdict.factLine === 'string' ? Array.from(verdict.factLine).length : 0,
+        latencyMs,
+        model: modelText,
+      });
+      if (mode === 'shadow') return undefined;
+      return verdict;
+    } catch {
+      try {
+        this.watchdogReviewFailures += 1;
+      } catch {
+        /* ignore */
+      }
+      return undefined;
+    }
+  }
+
+  /** Metadata-only review log (never transcript, prompt, output or factLine text). */
+  private logWatchdogReview(meta: Record<string, unknown>): void {
+    try {
+      this.logger.info?.('dsh-moss-concertante: watchdog review', meta);
+    } catch {
+      /* logging must never affect the voice path */
     }
   }
 
@@ -2822,6 +3396,15 @@ export class GlobalVoiceManager implements SettingsPort {
   getSessionCreatePermission(): SessionCreatePermissionMode {
     const value = this.settings.sessionCreatePermission;
     return value === 'workspace-write' || value === 'default' ? value : 'auto';
+  }
+
+  /**
+   * SettingsPort: LLM review switches (model / watchdog / prevoice), read from
+   * the current settings. Any illegal/absent field falls back to its default
+   * (`model: 'moss'`, `watchdog: 'off'`, `prevoice: 'off'`).
+   */
+  getLlmReviewSettings(): LlmReviewSettings {
+    return normalizeLlmReviewSettings(this.settings.llmReview);
   }
 
   async addAllowedSession(id: string): Promise<void> {
@@ -3373,6 +3956,7 @@ export class GlobalVoiceManager implements SettingsPort {
     m.delegationEvents.length = 0;
     m.delegationTasks.length = 0;
     m.inboundErrors.length = 0;
+    this.clearWatchdogReviewState();
   }
 
   /* ---------------------------------------------------------------------- */
@@ -3406,10 +3990,10 @@ export class GlobalVoiceManager implements SettingsPort {
           }
           return false;
         }
-        // L2: the delegation layer returns a Promise for priority spoken
-        // notices that carry a noticeKey: it resolves true only after the
-        // Outbox append really succeeded. Propagate it unchanged (normalised
-        // to a boolean) so the bridge marks the record announced only then.
+        // L2/B1: the delegation layer returns a Promise for priority spoken
+        // notices that carry a noticeKey (real persistence outcome) and for
+        // every filtered on/shadow progress frame (decide + accept). Propagate
+        // it unchanged (normalised to a boolean) so async callers await it.
         const reported = originalReport(safe, { ...(opts ?? {}) }) as unknown;
         if (
           reported !== null &&
@@ -3431,15 +4015,15 @@ export class GlobalVoiceManager implements SettingsPort {
     handle = {
       taskId: task.taskId,
       task,
-      // The public ReportProgress contract stays `boolean`; the runtime
-      // thenable is recognised by InteractionBridge (L2).
-      reportProgress: wrappedReport as unknown as ReportProgress,
+      // ReportProgress now allows a Promise<boolean> for the filtered path;
+      // the runtime thenable is also recognised by InteractionBridge (L2).
+      reportProgress: wrappedReport,
       ...(typeof context.onStatus === 'function' ? { onStatus: context.onStatus } : {}),
     };
     this.activeRun = handle;
     let pending: Promise<ExecutorOutcome>;
     try {
-      const wrappedContext: ExecutorRunContext = { ...context, reportProgress: wrappedReport as unknown as ReportProgress };
+      const wrappedContext: ExecutorRunContext = { ...context, reportProgress: wrappedReport };
       pending = Promise.resolve(this.executor.run(task, wrappedContext) as Promise<ExecutorOutcome>);
     } catch (error) {
       pending = Promise.reject(error);
@@ -3567,7 +4151,10 @@ export class GlobalVoiceManager implements SettingsPort {
     // Recent spoken progress (agent report, priority notice or earlier
     // receipt) -> stay silent so the receipt never talks over it.
     const spoken = sinceLastSpoken >= this.autoReceiptSpokenGapMs;
-    const accepted = this.reportThroughActiveRun(safeText, { spoken, priority: false });
+    // Timeline receipts keep the synchronous contract (source relabel below and
+    // the Timeline tracker's `=== true` check), so they bypass the pre-voice
+    // filter instead of taking its asynchronous path.
+    const accepted = this.reportThroughActiveRun(safeText, { spoken, priority: false, bypassPreVoice: true });
     if (!accepted) return false;
     try {
       const progress = run.task.progress as ProgressEntry[];
@@ -3845,6 +4432,7 @@ export class GlobalVoiceManager implements SettingsPort {
     } catch {
       /* diagnostics must never break the delegation feed */
     }
+    this.recordWatchdogDelegationTask(task);
   }
 
   /** Scrub + clamp one opaque diagnostic id/label (ids are never secret text, but scrub anyway). */
@@ -4574,6 +5162,11 @@ export class GlobalVoiceManager implements SettingsPort {
     } catch {
       /* the watchdog must never affect teardown */
     }
+    try {
+      this.clearWatchdogReviewState();
+    } catch {
+      /* review rings must never affect teardown */
+    }
     // Direct tools: hang-up / stop / teardown cancels every in-flight direct call
     // and drops the prepared offer for the next call generation.
     try {
@@ -4600,6 +5193,12 @@ export class GlobalVoiceManager implements SettingsPort {
     for (const runId of [...this.scopeEndedRuns]) this.emitRunAudioEnd(runId, epochAtStart);
     this.scopeEndedRuns.clear();
     this.finalizeAllLiveAssistantTranscripts('teardown');
+    try {
+      // The teardown fallback captions must not survive into the next call.
+      this.clearWatchdogReviewState();
+    } catch {
+      /* review rings must never affect teardown */
+    }
     this.resetAudioRunState();
     let graceful = false;
     let sessionClosed = false;
@@ -5464,6 +6063,7 @@ export class GlobalVoiceManager implements SettingsPort {
       // Dispatch-promise watchdog hook: a delegation created after the
       // promise resolves it (also feeds the 15 s just-before / claim windows).
       if (action === 'session.delegation.created') {
+        this.recordWatchdogDelegationFrame(data);
         try {
           this.dispatchWatchdog.noteDelegationCreated(this.now());
         } catch (error) {
@@ -5615,6 +6215,8 @@ export class GlobalVoiceManager implements SettingsPort {
     at: number,
     extra?: { runId?: string; final?: boolean; turn?: string; revision?: number },
   ): void {
+    // Watchdog review ring: only finalized lines (never a live draft).
+    if (extra?.final === true) this.recordWatchdogTranscriptLine(role, text, at);
     const line: TranscriptEvent = { role, text, at };
     const callId = this.call?.callId;
     if (typeof callId === 'string' && callId.length > 0) line.callId = callId;
@@ -6077,6 +6679,9 @@ export class GlobalVoiceManager implements SettingsPort {
     // metadata/state only and can never disturb the transcript path.
     if (params.reason === 'done') {
       try {
+        // Keep the loose-verb screening in step with the current setting even
+        // if it changed mid-call (off/shadow keep the strict behaviour).
+        this.dispatchWatchdog.setLooseVerbsEnabled(this.getLlmReviewSettings().watchdog === 'on');
         this.dispatchWatchdog.noteAssistantFinal(text, at);
       } catch (error) {
         this.logger.debug?.('dsh-moss-concertante: dispatch-promise watchdog final hook failed', error);
@@ -6231,7 +6836,23 @@ export class GlobalVoiceManager implements SettingsPort {
       // tool really succeeded (reported at the tool's single exit). A failed
       // cancel/update (not found / terminal / bad arguments / aborted) must
       // never fulfill a promise. State/metadata only.
-      taskControlOutcome: (kind: 'cancel' | 'update', ok: boolean): void => {
+      taskControlOutcome: (kind: 'cancel' | 'update', ok: boolean, taskId?: string): void => {
+        // The watchdog review list records BOTH success and failure (ok:false)
+        // so the model can see a failed attempt; the deterministic action
+        // count only advances on success.
+        try {
+          this.watchdogTaskControl.push({
+            at: this.now(),
+            kind: kind === 'cancel' ? 'cancel' : 'update',
+            ok: ok === true,
+            ...(typeof taskId === 'string' && taskId.length > 0
+              ? { taskId: clampAppendContent(this.scrub(taskId), DIAGNOSTIC_ID_MAX_CHARS) }
+              : {}),
+          });
+          while (this.watchdogTaskControl.length > MAX_WATCHDOG_TASK_CONTROL) this.watchdogTaskControl.shift();
+        } catch {
+          /* review ring must never affect the tool path */
+        }
         if (!ok) return;
         try {
           this.dispatchWatchdog.noteTaskControlAction(this.now(), kind);
@@ -6517,6 +7138,22 @@ export class GlobalVoiceManager implements SettingsPort {
       // text) is scrubbed with the complete active-secret set before submission.
       output = this.scrub(output);
       outputChars = Array.from(output).length;
+      // m3: remember the best-effort ok classification of a foreground CONTROL
+      // tool output for the watchdog review input only (never a diagnostics
+      // field, never the text). Direct tools never reach this function.
+      if (matchedTool !== undefined && trackedCallId !== undefined) {
+        try {
+          const callKey = clampAppendContent(this.scrub(trackedCallId), DIAGNOSTIC_ID_MAX_CHARS);
+          this.watchdogControlToolOk.set(callKey, foregroundToolOutputOk(output));
+          while (this.watchdogControlToolOk.size > 256) {
+            const oldest = this.watchdogControlToolOk.keys().next();
+            if (oldest.done) break;
+            this.watchdogControlToolOk.delete(oldest.value);
+          }
+        } catch {
+          /* review metadata must never affect the tool path */
+        }
+      }
       if (this.disposed) {
         errorCode = errorCode ?? 'disposed';
         return;
@@ -7594,6 +8231,11 @@ export class GlobalVoiceManager implements SettingsPort {
         sessionCreatePermission: raw.sessionCreatePermission === undefined
           ? current.sessionCreatePermission
           : (raw.sessionCreatePermission as PluginSettings['sessionCreatePermission']),
+        llmReview: raw.llmReview === undefined
+          ? current.llmReview
+          : (isRecord(raw.llmReview)
+            ? ({ ...current.llmReview, ...(raw.llmReview as Record<string, unknown>) } as PluginSettings['llmReview'])
+            : (raw.llmReview as PluginSettings['llmReview'])),
       };
       if (isRecord(candidate.credentials) && isRecord(candidate.credentials[MOSS_KEY_REF]) && candidate.credentials[MOSS_KEY_REF]!.allowBackendModelRead === true) {
         throw voiceError('moss-key-not-allowed', 'MOSS API Key 不在用户凭据库的“后端模型可读”范围内，不能开启 allowBackendModelRead。');
@@ -7621,6 +8263,13 @@ export class GlobalVoiceManager implements SettingsPort {
         throw voiceError('save-failed', `保存设置失败：${errorMessage(error)}`);
       }
       this.settings = saved;
+      // m6: keep the watchdog's loose-verb switch in step with a mid-call
+      // settings change (the review mode itself is read on every review).
+      try {
+        this.dispatchWatchdog.setLooseVerbsEnabled(this.getLlmReviewSettings().watchdog === 'on');
+      } catch {
+        /* settings sync must never break saving */
+      }
       // M1/M2: targets removed from the whitelist lose their current-target
       // status AND their active/queued tasks are cancelled; their outbox
       // frames can never be sent again (live-whitelist gate in the delegation
@@ -8178,6 +8827,12 @@ export class GlobalVoiceManager implements SettingsPort {
     // Dispatch-promise watchdog: release its timer and every bit of state.
     try {
       this.dispatchWatchdog.dispose();
+    } catch {
+      /* ignore */
+    }
+    // Pre-voice filter: drop its per-task spoken history and counters.
+    try {
+      this.preVoiceFilter?.dispose();
     } catch {
       /* ignore */
     }

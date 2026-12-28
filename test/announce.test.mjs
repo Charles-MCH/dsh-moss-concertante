@@ -5,7 +5,7 @@
 // two tests wire the real plugin entry / manager against the mock DSH + MOSS.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
@@ -999,6 +999,81 @@ test('announce queue read failure: announce/flush return "通知队列读取失�
   });
 });
 
+test('announce store rename retry: two transient rename failures then success -> save resolves with the latest snapshot and leaves no temp file', async () => {
+  await withTempDir(async (dir) => {
+    let attempts = 0;
+    const store = new AnnounceFileStore({
+      dataDir: dir,
+      rename: async (from, to) => {
+        attempts += 1;
+        if (attempts === 2 || attempts === 3) {
+          const error = new Error('injected transient rename failure');
+          error.code = attempts === 2 ? 'EPERM' : 'EACCES';
+          throw error;
+        }
+        await rename(from, to);
+      },
+    });
+    const first = [queuedRecord({ id: 'ann_first', eventId: 'evt_first', text: `${PREFIX_S1}第一份` })];
+    const latest = [
+      queuedRecord({ id: 'ann_first', eventId: 'evt_first', text: `${PREFIX_S1}第一份` }),
+      queuedRecord({ id: 'ann_latest', eventId: 'evt_latest', createdAt: T0 + 1, text: `${PREFIX_S1}最新快照` }),
+    ];
+    await store.save(first);
+    assert.equal(attempts, 1);
+    await store.save(latest);
+    assert.equal(attempts, 4, 'the latest save retried twice and then succeeded');
+    const parsed = JSON.parse(await readFile(path.join(dir, ANNOUNCE_QUEUE_FILE), 'utf8'));
+    assert.deepEqual(parsed.records.map((record) => record.id), ['ann_first', 'ann_latest']);
+    assert.deepEqual(parsed.records.map((record) => record.text), [`${PREFIX_S1}第一份`, `${PREFIX_S1}最新快照`]);
+    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith('.tmp')), [], 'no temp file is left behind');
+  });
+});
+
+test('announce store rename retry: persistent transient failure -> save rejects with the original error after 5 attempts and leaves no temp file; non-transient errors throw immediately', async () => {
+  await withTempDir(async (dir) => {
+    let attempts = 0;
+    const original = new Error('persistent rename failure');
+    original.code = 'EPERM';
+    const store = new AnnounceFileStore({
+      dataDir: dir,
+      rename: async () => {
+        attempts += 1;
+        throw original;
+      },
+    });
+    await assert.rejects(
+      () => store.save([queuedRecord({ id: 'ann_never', eventId: 'evt_never' })]),
+      (error) => {
+        assert.equal(error, original, 'the original error is rethrown');
+        assert.equal(error.code, 'EPERM');
+        return true;
+      },
+    );
+    assert.equal(attempts, 5, 'initial attempt + 4 retries');
+    assert.equal(await fileExists(path.join(dir, ANNOUNCE_QUEUE_FILE)), false, 'a failed rename never publishes the target');
+    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith('.tmp')), [], 'no temp file is left behind');
+  });
+  await withTempDir(async (dir) => {
+    let attempts = 0;
+    const fatal = new Error('non-transient rename failure');
+    fatal.code = 'EIO';
+    const store = new AnnounceFileStore({
+      dataDir: dir,
+      rename: async () => {
+        attempts += 1;
+        throw fatal;
+      },
+    });
+    await assert.rejects(
+      () => store.save([queuedRecord({ id: 'ann_fatal', eventId: 'evt_fatal' })]),
+      (error) => error === fatal,
+    );
+    assert.equal(attempts, 1, 'non-transient errors are thrown without retry');
+    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith('.tmp')), []);
+  });
+});
+
 test('announce load validation: wrong field types, non-queued status, empty/oversized text and expired entries are dropped with dropped-invalid audits; valid records are still delivered', async () => {
   await withTempDir(async (dir) => {
     const raw = [
@@ -1612,7 +1687,7 @@ test('announce wiring: queued notifications replay after call configure in creat
     await waitUntil(() => announcements().length >= 7, { timeoutMs: 6000, intervalMs: 10 });
     await waitUntil(() => manager.getCallState() === 'attached', { timeoutMs: 5000, intervalMs: 10 });
     assert.deepEqual(announcements().slice(5), [6, 7].map(expected), 'reconnect replays the rest in order');
-    await waitUntil(async () => (await queueRecords()).length === 0, { timeoutMs: 3000, intervalMs: 10 });
+    await waitUntil(async () => (await queueRecords()).length === 0, { timeoutMs: 10000, intervalMs: 25 });
     const file = JSON.parse(await readFile(path.join(dir, ANNOUNCE_QUEUE_FILE), 'utf8'));
     assert.deepEqual(file.records, []);
     assert.equal(manager.getCallSnapshot().lastError, null);

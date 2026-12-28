@@ -96,20 +96,80 @@ function errorMessage(error: unknown): string {
  * service the plugin did not `inject` throws (`cannot get property "X" without
  * inject`), so prefer `ctx.get(name)` and guard the property fallback. Returns
  * undefined when the service is unavailable.
+ *
+ * m-8: swallowed lookup errors are still reported as a debug record (service
+ * name, stage, error type and a short message capped at 200 code points — never
+ * credential values) and optionally handed to `onFailure` so the caller can
+ * surface a short reason code such as `read-failed` in its not-ready reason.
  */
-export function readService(ctx: any, name: string): any {
+export interface ReadServiceFailure {
+  readonly service: string;
+  readonly stage: 'get' | 'property';
+  readonly errorType: string;
+  readonly message: string;
+}
+
+function describeServiceReadError(error: unknown): { errorType: string; message: string } {
+  let errorType: string = typeof error;
+  let message = '';
+  try {
+    if (error instanceof Error) {
+      errorType = error.name || 'Error';
+      message = typeof error.message === 'string' ? error.message : '';
+    } else if (typeof error === 'string') {
+      message = error;
+    } else if (error !== null && error !== undefined) {
+      message = String(error);
+    }
+  } catch {
+    message = '';
+  }
+  // Cap at 200 Unicode code points (never split a surrogate pair).
+  return { errorType, message: Array.from(message).slice(0, 200).join('') };
+}
+
+export function readService(
+  ctx: any,
+  name: string,
+  logger?: DirectToolsAgentLogger,
+  onFailure?: (failure: ReadServiceFailure) => void,
+): any {
   if (ctx === null || typeof ctx !== 'object') return undefined;
+  const report = (stage: 'get' | 'property', error: unknown): void => {
+    try {
+      const described = describeServiceReadError(error);
+      try {
+        logger?.debug?.('dsh-moss-concertante: direct-tools service lookup failed', {
+          service: name,
+          stage,
+          errorType: described.errorType,
+          message: described.message,
+        });
+      } catch {
+        /* logging must never affect the lookup */
+      }
+      try {
+        onFailure?.({ service: name, stage, ...described });
+      } catch {
+        /* observer must never affect the lookup */
+      }
+    } catch {
+      /* diagnostics must never affect the lookup */
+    }
+  };
   try {
     if (typeof ctx.get === 'function') {
       const value = ctx.get(name);
       if (value !== undefined && value !== null) return value;
     }
-  } catch {
+  } catch (error) {
+    report('get', error);
     /* fall through to the guarded property read */
   }
   try {
     return ctx[name];
-  } catch {
+  } catch (error) {
+    report('property', error);
     return undefined;
   }
 }
@@ -226,6 +286,8 @@ export class DirectToolsAgent implements DirectToolLister {
   /** External agent/disposed subscription and bounded poison disposals. */
   private readonly disposeEventDispose: (() => void) | null;
   private readonly lostDisposals = new Set<Promise<void>>();
+  /** m-8: last swallowed service lookup error in this Agent instance. */
+  private lastReadFailure: ReadServiceFailure | null = null;
 
   constructor(options: DirectToolsAgentOptions) {
     if (options === null || typeof options !== 'object') throw new TypeError('DirectToolsAgent requires an options object');
@@ -317,19 +379,20 @@ export class DirectToolsAgent implements DirectToolLister {
     if (this.agent !== null || this.handle !== null || this.guardDispose !== null) {
       await this.disposeCurrent();
     }
+    this.lastReadFailure = null;
     try {
       const cwd = this.workspaceDir;
       // Fixed, empty dedicated workspace: create if missing, never write files into it.
       await fs.mkdir(cwd, { recursive: true });
       this.poisoned = false;
-      const presets = readService(this.ctx, 'agentPresets');
+      const presets = this.lookupService('agentPresets');
       if (!presets || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') {
         throw new Error('DSH 未提供 Agent preset 服务（agentPresets），无法创建直供专用会话');
       }
       const resolved = await presets.resolve();
       const agentPreset = typeof resolved?.id === 'string' && resolved.id.length > 0 ? resolved.id : undefined;
       if (agentPreset === undefined) throw new Error('解析默认 Agent preset 失败');
-      const agents = readService(this.ctx, 'agents');
+      const agents = this.lookupService('agents');
       if (!agents || typeof agents.create !== 'function') throw new Error('ctx.agents.create 不可用');
       const sessionId = `moss-direct-tools-${this.uuid()}`;
       let guardDisposer: (() => void) | null = null;
@@ -342,7 +405,7 @@ export class DirectToolsAgent implements DirectToolLister {
           meta,
           setup: async (agentCtx: any) => {
             await presets.mount(agentCtx, agentPreset);
-            const scopedTools = readService(agentCtx, 'tools');
+            const scopedTools = this.lookupService('tools', agentCtx);
             if (!scopedTools || typeof scopedTools.guard !== 'function') {
               throw new Error('专用 Agent 作用域的 tools.guard 不可用');
             }
@@ -377,7 +440,7 @@ export class DirectToolsAgent implements DirectToolLister {
       this.loadedServers.clear();
       this.activeLoaderNames.clear();
       // Self-check: only a successful `getAll(agent)` makes the Agent ready.
-      const tools = readService(this.ctx, 'tools');
+      const tools = this.lookupService('tools');
       if (!tools || typeof tools.getAll !== 'function') throw new Error('ctx.tools.getAll 不可用');
       const visible = tools.getAll(handle.agent);
       if (!Array.isArray(visible)) throw new Error('ctx.tools.getAll 返回异常');
@@ -385,12 +448,26 @@ export class DirectToolsAgent implements DirectToolLister {
       this.failure = null;
       return this.status();
     } catch (error) {
-      const reason = errorMessage(error);
+      // The lookup helper may assign this while the try block awaits; TS's
+      // property narrowing cannot see that write, so read it through a cast.
+      const readFailure = this.lastReadFailure as ReadServiceFailure | null;
+      const baseReason = errorMessage(error);
+      const reason = readFailure === null ? baseReason : `${baseReason}（read-failed）`;
       await this.disposeCurrent();
       this.failure = reason;
-      this.logger.debug?.('dsh-moss-concertante: direct-tools dedicated agent unavailable', { reason });
+      this.logger.debug?.('dsh-moss-concertante: direct-tools dedicated agent unavailable', {
+        reason,
+        ...(readFailure !== null ? { readFailedService: readFailure.service } : {}),
+      });
       return { ready: false, error: reason };
     }
+  }
+
+  /** readService bound to this Agent's logger + `read-failed` failure capture. */
+  private lookupService(name: string, ctx: any = this.ctx): any {
+    return readService(ctx, name, this.logger, (failure) => {
+      this.lastReadFailure = failure;
+    });
   }
 
   /** Normal disposal: dispose the handle first, then withdraw the guard. Idempotent. */
@@ -557,7 +634,7 @@ export class DirectToolsAgent implements DirectToolLister {
 
   /** Map the current Agent's visible definitions to lister entries (loaders filtered). */
   private collectVisibleEntries(agent: any): DirectToolListerEntry[] {
-    const tools = readService(this.ctx, 'tools');
+    const tools = this.lookupService('tools');
     if (!tools || typeof tools.getAll !== 'function') throw new Error('ctx.tools.getAll 不可用');
     const definitions = tools.getAll(agent);
     if (!Array.isArray(definitions)) throw new Error('ctx.tools.getAll 返回异常');
@@ -588,7 +665,7 @@ export class DirectToolsAgent implements DirectToolLister {
   async loadOnDemandServers(): Promise<void> {
     try {
       if (!this.isReady() || this.agent === null) return;
-      const tools = readService(this.ctx, 'tools');
+      const tools = this.lookupService('tools');
       if (!tools || typeof tools.getAll !== 'function') return;
       const definitions = tools.getAll(this.agent);
       if (!Array.isArray(definitions)) return;
@@ -636,7 +713,7 @@ export class DirectToolsAgent implements DirectToolLister {
       if (typeof server !== 'string' || server.length === 0) return false;
       if (!this.isReady() || this.agent === null) return false;
       loaderName = `mcp__${server}__load_tools`;
-      const tools = readService(this.ctx, 'tools');
+      const tools = this.lookupService('tools');
       if (!tools || typeof tools.get !== 'function' || typeof tools.execute !== 'function') return false;
       const definition = tools.get(loaderName, this.agent);
       if (definition === undefined) return false;
@@ -670,7 +747,7 @@ export class DirectToolsAgent implements DirectToolLister {
       const settings = normalizeDirectToolSettings(this.getSettings());
       const timeoutMs = settings.timeoutMs > 0 ? settings.timeoutMs : 2500;
       const agent = this.agent;
-      const agents = readService(this.ctx, 'agents');
+      const agents = this.lookupService('agents');
       const timeoutSignal = AbortSignal.timeout(timeoutMs);
       const task = async (maintenance: AbortSignal): Promise<any> => {
         const signal = AbortSignal.any([maintenance, timeoutSignal]);

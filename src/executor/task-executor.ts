@@ -783,10 +783,22 @@ export class TaskExecutor implements ExecutorPort {
       // M17d: only a strict `true` means the delegation layer accepted and
       // persisted the report. `false`, `undefined` or a throw is reported back
       // as accepted:false with a bounded reason — never a fake accepted:true.
+      // With the pre-voice filter active the reporter returns a thenable
+      // (resolved after the filter's decide + accept); await it before
+      // judging, while keeping the synchronous boolean path unchanged.
       let accepted = false;
       let thrown: unknown;
       try {
-        accepted = reporter(prefixed, { spoken: true }) === true;
+        const reported = reporter(prefixed, { spoken: true }) as unknown;
+        if (
+          reported !== null
+          && (typeof reported === 'object' || typeof reported === 'function')
+          && typeof (reported as { then?: unknown }).then === 'function'
+        ) {
+          accepted = (await Promise.resolve(reported as Promise<unknown>)) === true;
+        } else {
+          accepted = reported === true;
+        }
       } catch (error) {
         thrown = error;
         accepted = false;

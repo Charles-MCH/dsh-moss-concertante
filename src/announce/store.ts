@@ -27,6 +27,11 @@ export function defaultAnnounceDataDir(): string {
 export interface AnnounceStoreOptions {
   /** Defaults to `~/.dsh/moss-concertante` (the manager passes `store.dataDir`). */
   readonly dataDir?: string;
+  /**
+   * Test-only injection point for the atomic queue-file rename; defaults to
+   * `node:fs/promises` `rename` (same file-system semantics).
+   */
+  readonly rename?: (oldPath: string, newPath: string) => Promise<void>;
 }
 
 /**
@@ -45,9 +50,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Windows transient rename errors seen under concurrent load (EPERM / EACCES /
+ * EBUSY). Retried with a bounded, increasing backoff; every other error is
+ * thrown immediately.
+ */
+const TRANSIENT_RENAME_CODES: ReadonlySet<string> = new Set(['EPERM', 'EACCES', 'EBUSY']);
+/** Waits between rename attempts; 4 waits → at most 5 attempts, 120 ms total. */
+const RENAME_RETRY_DELAYS_MS: readonly number[] = [10, 20, 40, 50];
+
+function isTransientRenameError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === 'string' && TRANSIENT_RENAME_CODES.has(code);
+}
+
+function waitForRetry(delayMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, delayMs);
+  });
+}
+
 export class AnnounceFileStore {
   /** Resolved data directory (the announce file lives directly inside it). */
   readonly dataDir: string;
+  private readonly rename: (oldPath: string, newPath: string) => Promise<void>;
   private saveTail: Promise<void> = Promise.resolve();
 
   constructor(options: AnnounceStoreOptions = {}) {
@@ -56,6 +82,9 @@ export class AnnounceFileStore {
       throw new TypeError('AnnounceFileStore.dataDir must be a non-empty string');
     }
     this.dataDir = path.resolve(dataDir);
+    this.rename = typeof options.rename === 'function'
+      ? options.rename
+      : (oldPath, newPath) => fs.rename(oldPath, newPath);
   }
 
   get filePath(): string {
@@ -111,6 +140,23 @@ export class AnnounceFileStore {
     return write;
   }
 
+  /**
+   * Rename the temp file over the target. Transient Windows sharing errors are
+   * retried a bounded number of times; any other error, or the last transient
+   * failure, rethrows the original error (atomic rename semantics are kept).
+   */
+  private async renameWithRetry(tmp: string, target: string): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await this.rename(tmp, target);
+        return;
+      } catch (error) {
+        if (!isTransientRenameError(error) || attempt >= RENAME_RETRY_DELAYS_MS.length) throw error;
+        await waitForRetry(RENAME_RETRY_DELAYS_MS[attempt]!);
+      }
+    }
+  }
+
   /** Write a unique temp file next to `<file>`, fsync it, then atomically rename it over `<file>`. */
   private async writeAtomic(payload: string): Promise<void> {
     const target = this.filePath;
@@ -125,7 +171,7 @@ export class AnnounceFileStore {
       await handle.sync();
       await handle.close();
       handle = undefined;
-      await fs.rename(tmp, target);
+      await this.renameWithRetry(tmp, target);
       renamed = true;
       // Best-effort directory fsync (supported on POSIX; Windows may reject).
       try {

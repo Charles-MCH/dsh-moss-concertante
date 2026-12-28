@@ -383,8 +383,11 @@ export interface SessionToolContext {
    * Outcome of one task-control tool execution, reported once from the tool's
    * single exit: `ok` is true only when the cancel/update actually succeeded.
    * Used by the dispatch-promise watchdog to count real backend actions only.
+   * `taskId` is the resolved REAL task id (vt-…) when a task was found, even
+   * for a failed/terminal outcome; absent for bad arguments / not-found /
+   * aborted calls.
    */
-  readonly taskControlOutcome?: (kind: 'cancel' | 'update', ok: boolean) => void;
+  readonly taskControlOutcome?: (kind: 'cancel' | 'update', ok: boolean, taskId?: string) => void;
   /** Permission preset writer for sessions created by this plugin's create tool only. */
   readonly permissions?: SessionPermissionPort;
   /** Per-call cancellation; forwarded to DSH controller calls. */

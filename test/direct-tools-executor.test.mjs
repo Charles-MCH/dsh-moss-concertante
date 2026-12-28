@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import { createMockDsh, waitUntil } from './helpers/mock-dsh.mjs';
 import { startMockMoss } from './helpers/mock-moss-server.mjs';
 
-const { DirectToolsAgent, inferNamePrefix, readService } = await import('../src/direct-tools/agent.ts');
+const { DirectToolsAgent, inferNamePrefix, readService, definitionToListerEntry } = await import('../src/direct-tools/agent.ts');
 const {
   DirectToolsInvoker,
   DIRECT_TOOLS_AGENT_BUSY_TEXT,
@@ -1678,6 +1678,70 @@ test('readService prefers ctx.get and never throws on a non-injected Cordis prop
   assert.deepEqual(readService(throwingGet, 'tools'), { ok: 2 });
   assert.equal(readService(null, 'tools'), undefined);
   assert.equal(readService(undefined, 'tools'), undefined);
+
+  // m-8: swallowed lookup errors are debug-logged with service/stage/error
+  // type and a message capped at 200 code points (never the raw Cordis error
+  // beyond the cap), and handed to the optional failure observer.
+  const logged = [];
+  const failures = [];
+  const longMessage = `cannot get property "agentPresets" without inject ${'x'.repeat(300)}`;
+  const throwingBoth = {
+    get() {
+      throw new RangeError('get failed');
+    },
+    get agentPresets() {
+      throw new Error(longMessage);
+    },
+  };
+  const logger = {
+    debug(...args) {
+      logged.push(args);
+    },
+  };
+  assert.equal(
+    readService(throwingBoth, 'agentPresets', logger, (failure) => failures.push(failure)),
+    undefined,
+  );
+  assert.equal(logged.length, 2, 'both the ctx.get failure and the property failure are logged');
+  assert.equal(failures.length, 2);
+  for (const [message, payload] of logged) {
+    assert.match(String(message), /service lookup failed/);
+    assert.equal(payload.service, 'agentPresets');
+    assert.ok(payload.stage === 'get' || payload.stage === 'property');
+    assert.equal(typeof payload.errorType, 'string');
+    assert.ok(Array.from(payload.message).length <= 200, 'logged error message is capped at 200 code points');
+  }
+  assert.equal(logged[0][1].stage, 'get');
+  assert.equal(logged[0][1].errorType, 'RangeError');
+  assert.equal(logged[1][1].stage, 'property');
+  assert.equal(logged[1][1].errorType, 'Error');
+  assert.equal(Array.from(logged[1][1].message).length, 200);
+  assert.equal(longMessage.includes(logged[1][1].message), true);
+  assert.equal(failures[1].stage, 'property');
+  assert.equal(Array.from(failures[1].message).length, 200);
+
+  // Successful lookups never log; a throwing logger/observer never breaks the lookup.
+  const okLogged = [];
+  assert.deepEqual(readService({ tools: { ok: 3 } }, 'tools', { debug: (...a) => okLogged.push(a) }), { ok: 3 });
+  assert.equal(okLogged.length, 0);
+  const brokenLogger = {
+    debug() {
+      throw new Error('logger down');
+    },
+  };
+  let observerCalled = false;
+  assert.equal(
+    readService({
+      get() {
+        throw new Error('boom');
+      },
+    }, 'tools', brokenLogger, () => {
+      observerCalled = true;
+      throw new Error('observer down');
+    }),
+    undefined,
+  );
+  assert.equal(observerCalled, true);
 });
 
 test('inferNamePrefix derives a display group from the leading name segment', () => {
@@ -1690,6 +1754,15 @@ test('inferNamePrefix derives a display group from the leading name segment', ()
   assert.equal(inferNamePrefix('X_tool'), '');
   assert.equal(inferNamePrefix('mcp__srv__lookup'), 'mcp');
   assert.equal(inferNamePrefix(''), '');
+
+  // A name outside the known DSH list is labelled 'unknown' and grouped by its
+  // name prefix for display (no automatic review gate / no 'dsh' source).
+  const unknownEntry = definitionToListerEntry({ name: 'future_bundled_tool', description: 'x' });
+  assert.equal(unknownEntry.sourceKind, 'unknown');
+  assert.equal(unknownEntry.sourceName, 'future');
+  const knownEntry = definitionToListerEntry({ name: 'read', description: 'x' });
+  assert.equal(knownEntry.sourceKind, 'dsh');
+  assert.equal(knownEntry.sourceName, 'dsh');
 });
 
 test('direct-tools agent: a context whose agentPresets property throws degrades to not-ready without crashing', async (t) => {
@@ -1715,6 +1788,7 @@ test('direct-tools agent: a context whose agentPresets property throws degrades 
   const status = await agent.ensure();
   assert.equal(status.ready, false);
   assert.match(status.error ?? '', /agentPresets/);
+  assert.match(status.error ?? '', /read-failed/, 'the not-ready reason carries the short read-failed code');
   assert.doesNotMatch(status.error ?? '', /without inject/, 'the raw Cordis error is not surfaced');
   assert.equal(dsh.createdAgents.length, 0, 'no Agent is created without a preset service');
   await agent.dispose();

@@ -272,10 +272,27 @@ export interface PluginSettings {
    * Older Hosts omit it; the UI treats absence as the default `'auto'`.
    */
   sessionCreatePermission?: SessionCreatePermissionMode;
+  /**
+   * LLM review switches (`llmReview.model / watchdog / prevoice`). Older
+   * Hosts omit it; the settings card treats absence as the defaults
+   * (`model: 'moss'`, `watchdog: 'off'`, `prevoice: 'off'`).
+   */
+  llmReview?: LlmReviewSettings;
 }
 
 /** See {@link PluginSettings.sessionCreatePermission}. */
 export type SessionCreatePermissionMode = 'auto' | 'workspace-write' | 'default';
+
+/** Review model backend for `llmReview.model`. */
+export type LlmReviewModel = 'moss' | 'dsh-auxiliary';
+/** Per-feature switch for `llmReview.watchdog` / `llmReview.prevoice`. */
+export type LlmReviewMode = 'off' | 'shadow' | 'on';
+/** See {@link PluginSettings.llmReview}. */
+export interface LlmReviewSettings {
+  model: LlmReviewModel;
+  watchdog: LlmReviewMode;
+  prevoice: LlmReviewMode;
+}
 
 /**
  * Patch accepted by `settings.set`: `directTools` is merged field-by-field on

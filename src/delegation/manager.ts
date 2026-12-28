@@ -57,6 +57,9 @@ import {
   type LoggerPort,
   type ManagerEventMap,
   type OutboxPort,
+  type PreVoiceDecision,
+  type PreVoiceFilterPort,
+  type PreVoiceFrame,
   type ProgressOptions,
   type ReportProgress,
   type SummariesPort,
@@ -78,6 +81,10 @@ export const COMPLETED_FALLBACK_MESSAGE = '任务已完成。';
 export const FAILED_FALLBACK_MESSAGE = '任务执行失败。';
 export const CANCELLED_FALLBACK_MESSAGE = '任务已取消。';
 export const AMBIGUOUS_FALLBACK_MESSAGE = '任务结果不确定，请到目标会话查看。';
+/** m-6: hard cap (Unicode code points) for a queued task's amended objective. */
+export const QUEUED_AMEND_MAX_CODE_POINTS = 4000;
+/** m-6: refusal text when a queued amendment would push the objective over the cap. */
+export const QUEUED_AMEND_LIMIT_MESSAGE = '补充说明过多，任务目标已达上限；请等任务开始后再补充，或改派新任务';
 
 /** H8: reason recorded when a task was still non-terminal in the store at process start. */
 export const RESTORED_AMBIGUOUS_REASON = '进程已重启，执行结果不确定';
@@ -252,6 +259,31 @@ export function buildFinalTruncationHint(targetTitle?: string, targetSessionId?:
   if (title.length === 0) return FINAL_TRUNCATION_GENERIC_HINT;
   const clampedTitle = clampAppendContent(title, FINAL_TRUNCATION_TITLE_MAX_CHARS);
   return `……（回执较长已截断，完整结果在目标会话《${clampedTitle}》里）`;
+}
+
+/** Title cap for the summary pointer hint (fits comfortably with a <=1800 summary). */
+export const SUMMARY_POINTER_TITLE_MAX_CHARS = 80;
+
+/**
+ * Pointer sentence appended by the CODE after a pre-voice summary (summaries
+ * are lossy; the complete result lives in the target DSH session):
+ *   `（完整结果在目标会话《标题》里）`
+ *
+ *  - the title is normalized to one line and clamped to
+ *    `SUMMARY_POINTER_TITLE_MAX_CHARS`;
+ *  - no title -> the first 8 code points of the target session id;
+ *  - neither -> `（完整结果在目标会话里）` (no empty 《》).
+ */
+export function buildSummaryPointerHint(targetTitle?: string, targetSessionId?: string): string {
+  const rawTitle = normalizeHintTitle(targetTitle);
+  let title = rawTitle;
+  if (title.length === 0) {
+    const id = normalizeHintTitle(targetSessionId);
+    title = id.length > 0 ? Array.from(id).slice(0, 8).join('') : '';
+  }
+  if (title.length === 0) return '（完整结果在目标会话里）';
+  const clampedTitle = clampAppendContent(title, SUMMARY_POINTER_TITLE_MAX_CHARS);
+  return `（完整结果在目标会话《${clampedTitle}》里）`;
 }
 
 /**
@@ -482,6 +514,45 @@ export interface DelegationStateManagerOptions {
    * `false` only for legacy unit harnesses that count every frame.
    */
   taskCreatedReceipt?: boolean;
+  /**
+   * Optional pre-voice dedup/summarize filter (LLM-backed, see
+   * src/moss/prevoice.ts). When present it is consulted for delegation-layer
+   * final / progress / waiting frames BEFORE the 2000-code-point clamp and
+   * BEFORE the Outbox write. The one-time "任务已创建" receipt, approval /
+   * question notices and frames without a delegationId never call it. A
+   * missing port, a throw, an invalid shape or a timeout all fall back to
+   * sending the original text unchanged.
+   */
+  preVoiceFilter?: PreVoiceFilterPort;
+}
+
+/** Manager-side hard timeout for one `filter.decide()` call; a timeout sends the original. */
+export const PREVOICE_DECIDE_TIMEOUT_MS = 8000;
+
+interface PreVoiceRecord {
+  filter: PreVoiceFilterPort;
+  frame: PreVoiceFrame;
+}
+
+/**
+ * Defensive normalisation of an injected port's decision: anything unknown,
+ * malformed or `shadow` means "send the original text". `rewrite` text is
+ * kept verbatim here; the caller still clamps / truncates it.
+ */
+function normalizePreVoiceDecision(value: unknown): PreVoiceDecision {
+  if (!isRecord(value)) return { action: 'pass' };
+  if (value.action === 'drop') {
+    const reasonCode = typeof value.reasonCode === 'string' && value.reasonCode.length > 0
+      ? value.reasonCode
+      : 'unspecified';
+    return { action: 'drop', reasonCode };
+  }
+  if (value.action === 'rewrite') {
+    if (typeof value.content !== 'string' || value.content.trim().length === 0) return { action: 'pass' };
+    return { action: 'rewrite', content: value.content, summarized: true };
+  }
+  // 'pass', 'shadow' and anything unknown: the caller sends the original.
+  return { action: 'pass' };
 }
 
 interface TrackedFrame {
@@ -512,6 +583,10 @@ interface TrackedFrame {
   noticeRun?: ActiveRun;
   /** L1: true once the frame carrying `noticeKey` was durably persisted. */
   noticeKeyCommitted?: boolean;
+  /** Pre-voice history entry for this frame; recorded only after outbox.append succeeds. */
+  preVoiceRecord?: PreVoiceRecord;
+  /** True once the pre-voice history entry above was recorded. */
+  preVoiceRecorded?: boolean;
 }
 
 interface ActiveRun {
@@ -547,7 +622,24 @@ interface ActiveRun {
    * it is appended as `commentary in_progress`. Replaced by a newer spoken
    * report, dropped by the final result / priority notice / dispose / cancel.
    */
-  pendingSpoken?: { text: string; timer: ReturnType<typeof setTimeout> };
+  pendingSpoken?: {
+    text: string;
+    timer: ReturnType<typeof setTimeout>;
+    /** Pre-voice record handed to the filter only when this held text is really sent. */
+    record?: PreVoiceRecord;
+  };
+  /**
+   * M1: serialized pre-voice "decide + accept" chain for this run. A new
+   * filtered frame is appended after the previous frame's whole decision,
+   * preserving frame order even when decision latency differs. Never rejects.
+   */
+  preVoiceTail: Promise<void>;
+  /**
+   * M1: increments synchronously whenever a priority frame enters. An
+   * in-flight non-priority decision that started before the increment is
+   * preempted and dropped after its await (no Outbox write, no history).
+   */
+  preVoiceEpoch: number;
 }
 
 type Settle =
@@ -584,8 +676,11 @@ export class DelegationStateManager {
   private readonly timers: DelegationTimers;
   private readonly summaries: SummariesPort | undefined;
   private readonly taskCreatedReceipt: boolean;
+  private readonly preVoiceFilter: PreVoiceFilterPort | undefined;
 
   private disposed = false;
+  /** Set by drain(): a final emitted while draining skips the model and passes synchronously. */
+  private draining = false;
   /** Set by the Host after drain(): no further task/outbox writes may reach disk. */
   private persistenceClosed = false;
   /** Serialised tail for every persistence / transport side effect. Never rejects. */
@@ -626,6 +721,8 @@ export class DelegationStateManager {
   private attachedEventJustSeen = false;
   /** A final (commentary completed/failed) frame was already produced for this delegation. */
   private readonly finalEmitted = new Set<DelegationId>();
+  /** M6: abort controllers for in-flight final-frame pre-voice decisions (drain/dispose cancels). */
+  private readonly finalDecideControllers = new Set<AbortController>();
   /** M7: final frame emitted but not yet durably persisted (or currently being persisted). */
   private readonly finalPending = new Set<DelegationId>();
   /** Task ids already reported through `needs-summary`. */
@@ -719,6 +816,12 @@ export class DelegationStateManager {
     }
     this.summaries = options.summaries;
     this.taskCreatedReceipt = options.taskCreatedReceipt !== false;
+    const candidateFilter = options.preVoiceFilter as unknown;
+    this.preVoiceFilter = isRecord(candidateFilter)
+      && typeof candidateFilter.decide === 'function'
+      && typeof candidateFilter.record === 'function'
+      ? (candidateFilter as unknown as PreVoiceFilterPort)
+      : undefined;
 
     const subscriptions: Array<[string, ConnectionEventHandler]> = [
       ['append-acked', this.handleAppendAcked],
@@ -917,6 +1020,10 @@ export class DelegationStateManager {
   async drain(timeoutMs: number = 5000): Promise<boolean> {
     const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5000;
     const deadline = Date.now() + budget;
+    this.draining = true;
+    // M6: a final frame waiting for the review model must not delay the drain;
+    // cancel its decision immediately (it falls back to the original text).
+    this._cancelFinalPreVoiceDecisions();
     const active = this.active;
     if (active) this._discardPendingSpoken(active);
     if (active && !active.controller.signal.aborted) {
@@ -1119,16 +1226,15 @@ export class DelegationStateManager {
   async cancelTaskLocally(taskId: TaskId, reason?: string): Promise<TaskControlCancelOutcome> {
     if (this.disposed) return 'not-found';
     if (typeof taskId !== 'string' || taskId.length === 0) return 'not-found';
+    // m-4: only a task this manager instance actually owns (live in memory)
+    // may be cancelled locally. Never fall back to a persisted clone: an old
+    // record from a previous lifetime is not ours to settle or notify MOSS
+    // about, so report `ambiguous` and let the tool ask the user to confirm.
     let task = this.tasksById.get(taskId);
-    if (!task) {
-      try {
-        task = (await this.tasks.get(taskId)) ?? undefined;
-      } catch (err) {
-        this._log('warn', `tasks.get failed in cancelTaskLocally(${taskId})`, err);
-        return 'not-found';
-      }
+    if (!task && this.active !== null && this.active.task.taskId === taskId) {
+      task = this.active.task;
     }
-    if (!task) return 'not-found';
+    if (!task) return 'ambiguous';
     if (isTerminalStatus(task.status)) return task.status === 'ambiguous' ? 'ambiguous' : 'terminal';
     const effectiveReason = typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : 'voice';
     // For a queued task, initiate the MOSS cancel notification while the task
@@ -1162,30 +1268,69 @@ export class DelegationStateManager {
   async waitForTerminal(taskId: TaskId, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
     if (typeof taskId !== 'string' || taskId.length === 0) return false;
     const budget = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
-    const deadline = Date.now() + budget;
-    while (true) {
-      if (signal?.aborted) return false;
+    const clock = (): number => {
       try {
-        const stored = await this.tasks.get(taskId);
-        if (stored && isTerminalStatus(stored.status)) return true;
+        return this.now();
       } catch {
-        // Transient read failure: keep polling until the budget runs out.
+        return Date.now();
       }
-      if (signal?.aborted) return false;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return false;
-      await new Promise<void>((resolve) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const onAbort = (): void => {
-          if (timer !== undefined) clearTimeout(timer);
-          resolve();
-        };
-        timer = setTimeout(() => {
-          signal?.removeEventListener('abort', onAbort);
-          resolve();
-        }, Math.min(20, remaining));
-        signal?.addEventListener('abort', onAbort, { once: true });
-      });
+    };
+    const deadline = clock() + budget;
+    const terminalInMemory = (): boolean => {
+      const task = this.tasksById.get(taskId);
+      if (task !== undefined && isTerminalStatus(task.status)) return true;
+      const activeTask = this.active?.task;
+      if (activeTask !== undefined && activeTask.taskId === taskId && isTerminalStatus(activeTask.status)) return true;
+      // Queue entries are taskIds only; their records live in tasksById above.
+      return false;
+    };
+    if (signal?.aborted) return false;
+    if (terminalInMemory()) return true;
+    let terminalNotified = false;
+    let wake: (() => void) | null = null;
+    const onTaskUpdated = (updated: TaskRecord): void => {
+      if (!updated || updated.taskId !== taskId) return;
+      if (!isTerminalStatus(updated.status)) return;
+      terminalNotified = true;
+      const resolve = wake;
+      wake = null;
+      resolve?.();
+    };
+    this.on('task-updated', onTaskUpdated);
+    try {
+      while (true) {
+        if (signal?.aborted) return false;
+        if (terminalInMemory() || terminalNotified) return true;
+        try {
+          const stored = await this.tasks.get(taskId);
+          if (stored && isTerminalStatus(stored.status)) return true;
+        } catch {
+          // Transient read failure: keep waiting until the budget runs out.
+        }
+        if (signal?.aborted) return false;
+        if (terminalInMemory() || terminalNotified) return true;
+        const remaining = deadline - clock();
+        if (remaining <= 0) return false;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          let timer: unknown;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            if (timer !== undefined) this.timers.clearTimeout(timer);
+            signal?.removeEventListener('abort', finish);
+            if (wake === finish) wake = null;
+            resolve();
+          };
+          wake = finish;
+          timer = this.timers.setTimeout(finish, Math.min(100, Math.max(1, remaining)));
+          signal?.addEventListener('abort', finish, { once: true });
+          if (signal?.aborted || terminalInMemory() || terminalNotified) finish();
+        });
+      }
+    } finally {
+      this.off('task-updated', onTaskUpdated);
+      wake = null;
     }
   }
 
@@ -1215,9 +1360,17 @@ export class DelegationStateManager {
     }
     const clean = this._scrub(message.trim());
     if (clean.length === 0) return 'not-queued';
+    const nextObjective = `${task.objective}\n\n【用户补充】${clean}`;
+    if (Array.from(nextObjective).length > QUEUED_AMEND_MAX_CODE_POINTS) {
+      this._log(
+        'info',
+        `refusing queued amendment for ${taskId}: objective would exceed ${QUEUED_AMEND_MAX_CODE_POINTS} code points`,
+      );
+      throw new Error(QUEUED_AMEND_LIMIT_MESSAGE);
+    }
     // `objective` is readonly in the public shape; this is the manager's own
     // mutable task record and the prompt is built from it when the task starts.
-    (task as { objective: string }).objective = `${task.objective}\n\n【用户补充】${clean}`;
+    (task as { objective: string }).objective = nextObjective;
     task.updatedAt = this.now();
     this._enqueue(async () => {
       if (this.persistenceClosed) return;
@@ -1322,6 +1475,7 @@ export class DelegationStateManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this._cancelFinalPreVoiceDecisions();
     this.holdReplay = false;
     for (const { event, handler } of this.connectionSubscriptions) {
       try {
@@ -1733,6 +1887,8 @@ export class DelegationStateManager {
         spokenNoticeKeys: new Set<string>(),
         finalized: false,
         cancelRequested: false,
+        preVoiceTail: Promise.resolve(),
+        preVoiceEpoch: 0,
       };
       this.active = run;
       task.status = 'running';
@@ -1751,8 +1907,8 @@ export class DelegationStateManager {
       // succeeded -> true, failed/parked -> false). The public ReportProgress
       // type stays boolean for the executor's fire-and-forget call sites; the
       // Host's wrapped reporter detects the thenable at runtime.
-      const reportProgress = ((text: string, opts?: ProgressOptions): boolean | Promise<boolean> =>
-        this._reportProgress(run, text, opts)) as unknown as ReportProgress;
+      const reportProgress: ReportProgress = (text: string, opts?: ProgressOptions) =>
+        this._reportProgress(run, text, opts);
       const onStatus = (status: TaskStatus, detail?: string): void => {
         this._onExecutorStatus(run, status, detail);
       };
@@ -1800,6 +1956,18 @@ export class DelegationStateManager {
     }
     // Bug2: the final result (or a forced termination) drops any buffered spoken progress.
     this._discardPendingSpoken(run);
+  }
+
+  /** M6: abort every in-flight final-frame pre-voice decision (falls back to pass). */
+  private _cancelFinalPreVoiceDecisions(): void {
+    for (const controller of [...this.finalDecideControllers]) {
+      try {
+        controller.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.finalDecideControllers.clear();
   }
 
   /** Arm the cancel-grace timer (only once per run; requires an already-aborted signal). */
@@ -1958,6 +2126,16 @@ export class DelegationStateManager {
   // Progress reporting
   // -------------------------------------------------------------------------
 
+  /** Synchronous enable probe for the pre-voice filter; missing/throwing means off. */
+  private _preVoiceFilterEnabled(filter: PreVoiceFilterPort | undefined): boolean {
+    if (filter === undefined || typeof filter.enabled !== 'function') return false;
+    try {
+      return filter.enabled() === true;
+    } catch {
+      return false;
+    }
+  }
+
   private _reportProgress(run: ActiveRun, text: string, options?: ProgressOptions): boolean | Promise<boolean> {
     if (this.disposed) return false;
     if (run.finalized || run.cancelRequested || this.active !== run) return false;
@@ -1967,7 +2145,120 @@ export class DelegationStateManager {
     if (this.serverTerminal.has(task.delegationId)) return false;
     if (this.summaryDelivered.has(task.delegationId)) return false;
     if (typeof text !== 'string') return false;
-    const clamped = clampAppend(this._scrub(text));
+    const scrubbed = this._scrub(text);
+    if (scrubbed.length === 0) return false; // empty content would be invalid_content
+
+    const filter = this.preVoiceFilter;
+    const filterActive = this._preVoiceFilterEnabled(filter);
+    // M1: with the filter active, a priority frame supersedes any buffered
+    // spoken progress and bumps the run's preemption epoch synchronously,
+    // before any await. In-flight non-priority decisions that started earlier
+    // see the changed epoch and drop their result instead of racing the
+    // priority notice into the Outbox. With the filter off there are no
+    // in-flight decisions and the original synchronous path is untouched.
+    const priority = options?.priority === true;
+    const entryEpoch = run.preVoiceEpoch;
+    if (priority && filterActive) {
+      this._discardPendingSpoken(run);
+      run.preVoiceEpoch += 1;
+    }
+
+    // Hard bypass: approval / question notices, frames without a delegationId
+    // and any host whose filter is disabled (mode off / no enable probe) never
+    // reach the pre-voice port and keep the synchronous boolean path. Callers
+    // that need the synchronous boolean contract (Timeline receipts) opt out
+    // explicitly, because the filtered path resolves asynchronously.
+    const bypassFilter = filter === undefined
+      || !filterActive
+      || typeof task.delegationId !== 'string'
+      || task.delegationId.length === 0
+      || options?.noticeKind === 'approval'
+      || options?.noticeKind === 'question'
+      || options?.bypassPreVoice === true;
+    if (bypassFilter) {
+      return this._acceptProgress(run, scrubbed, options);
+    }
+    const kind: PreVoiceFrame['kind'] = options?.noticeKind === 'waiting_user' ? 'waiting' : 'progress';
+    const preFrame: PreVoiceFrame = {
+      kind,
+      status: task.status,
+      delegationId: task.delegationId,
+      content: scrubbed,
+      ...(typeof task.targetTitle === 'string' && task.targetTitle.length > 0 ? { targetTitle: task.targetTitle } : {}),
+      ...(typeof task.targetSessionId === 'string' && task.targetSessionId.length > 0
+        ? { targetSessionId: task.targetSessionId }
+        : {}),
+    };
+    // M1: serialize decide + accept per run. Each new filtered frame waits for
+    // the previous frame's whole decision/accept, so a slow decide can never
+    // land after a faster one. The caller still receives its own frame's
+    // promise (the tail itself never rejects).
+    const accepted = run.preVoiceTail.then(async (): Promise<boolean> => {
+      if (this.disposed) return false;
+      if (run.finalized || run.cancelRequested || this.active !== run) return false;
+      if (!priority && run.preVoiceEpoch !== entryEpoch) {
+        this._log('debug', `prevoice ${kind} frame preempted by a priority notice`, {
+          delegationId: task.delegationId,
+          kind,
+        });
+        return false;
+      }
+      let decision: PreVoiceDecision = { action: 'pass' };
+      try {
+        decision = await this._decidePreVoice(preFrame);
+      } catch {
+        decision = { action: 'pass' };
+      }
+      if (this.disposed) return false;
+      if (!priority && run.preVoiceEpoch !== entryEpoch) {
+        this._log('debug', `prevoice ${kind} frame preempted by a priority notice`, {
+          delegationId: task.delegationId,
+          kind,
+        });
+        return false;
+      }
+      if (decision.action === 'drop') {
+        this._log('debug', `prevoice dropped ${kind} frame`, {
+          delegationId: task.delegationId,
+          kind,
+          reasonCode: decision.reasonCode,
+        });
+        return false;
+      }
+      const chosen = decision.action === 'rewrite' && typeof decision.content === 'string'
+        ? this._scrub(decision.content)
+        : scrubbed;
+      return this._acceptProgress(run, chosen, options, { filter, frame: preFrame });
+    });
+    run.preVoiceTail = accepted.then(
+      () => undefined,
+      () => undefined,
+    );
+    return accepted;
+  }
+
+  /**
+   * Shared tail of a progress/waiting report: clamp, spoken budget, hold
+   * buffer, dedupe and frame persistence. `content` is already scrubbed (and,
+   * for a pre-voice rewrite, replaced by the validated summary text). When
+   * `record` is present the accepted text is reported to the pre-voice
+   * history once it is really sent.
+   */
+  private _acceptProgress(
+    run: ActiveRun,
+    content: string,
+    options?: ProgressOptions,
+    record?: PreVoiceRecord,
+  ): boolean | Promise<boolean> {
+    if (this.disposed) return false;
+    if (run.finalized || run.cancelRequested || this.active !== run) return false;
+    const task = run.task;
+    if (this.suppressed.has(task.delegationId)) return false;
+    if (isTerminalStatus(task.status)) return false;
+    if (this.serverTerminal.has(task.delegationId)) return false;
+    if (this.summaryDelivered.has(task.delegationId)) return false;
+    if (typeof content !== 'string') return false;
+    const clamped = clampAppend(content);
     if (clamped.length === 0) return false; // empty content would be invalid_content
 
     const now = this.now();
@@ -2017,7 +2308,7 @@ export class DelegationStateManager {
     // result, then final says it again" can no longer happen for the common
     // progress-then-finish sequence.
     if (spoken && !priority && this.spokenProgressHoldMs > 0) {
-      this._holdSpokenProgress(run, clamped, now);
+      this._holdSpokenProgress(run, clamped, now, record);
       return true;
     }
     // A priority interactive notice is never buffered: it is spoken
@@ -2034,6 +2325,9 @@ export class DelegationStateManager {
       tries: 1,
     };
     const tracked = this._track(frame);
+    // m1: the pre-voice history entry is attached to the frame and only
+    // recorded once outbox.append succeeded (_persistAndSendNow).
+    if (record !== undefined) tracked.preVoiceRecord = record;
     // L1: claim the structured notice key synchronously (so a same-tick repeat
     // is rejected) but only consume it for good once the frame is persisted
     // (_persistAndSend / _persistAndSendNow marks noticeKeyCommitted; an
@@ -2075,20 +2369,25 @@ export class DelegationStateManager {
    * after the hold window. A newer spoken report replaces the buffered text
    * (its timer is cleared); the previous text stays in `task.progress` only.
    */
-  private _holdSpokenProgress(run: ActiveRun, text: string, now: number): void {
+  private _holdSpokenProgress(run: ActiveRun, text: string, now: number, record?: PreVoiceRecord): void {
     const task = run.task;
     this._discardPendingSpoken(run);
     task.progress.push({ at: now, text, source: 'backend-tool' });
     task.updatedAt = now;
-    const pending: { text: string; timer: ReturnType<typeof setTimeout> } = {
+    const pending: {
+      text: string;
+      timer: ReturnType<typeof setTimeout>;
+      record?: PreVoiceRecord;
+    } = {
       text,
       timer: undefined as unknown as ReturnType<typeof setTimeout>,
+      ...(record !== undefined ? { record } : {}),
     };
     run.pendingSpoken = pending;
     pending.timer = this._setUnrefTimer(() => {
       if (run.pendingSpoken !== pending) return;
       run.pendingSpoken = undefined;
-      this._flushHeldSpokenProgress(run, pending.text);
+      this._flushHeldSpokenProgress(run, pending.text, pending.record);
     }, this.spokenProgressHoldMs);
     this._enqueue(async () => {
       if (this.persistenceClosed) return;
@@ -2107,7 +2406,7 @@ export class DelegationStateManager {
    * everything else (final already queued, cancelled, disposed, server
    * terminal, target removed, summary delivered) drops it silently.
    */
-  private _flushHeldSpokenProgress(run: ActiveRun, text: string): void {
+  private _flushHeldSpokenProgress(run: ActiveRun, text: string, record?: PreVoiceRecord): void {
     if (this.disposed || run.finalized || run.cancelRequested || this.active !== run) return;
     const task = run.task;
     if (this.suppressed.has(task.delegationId)) return;
@@ -2124,6 +2423,7 @@ export class DelegationStateManager {
       tries: 1,
     };
     const tracked = this._track(frame);
+    if (record !== undefined) tracked.preVoiceRecord = record;
     this._enqueue(async () => {
       if (this.persistenceClosed) return;
       await this._persistAndSend(tracked);
@@ -2429,6 +2729,108 @@ export class DelegationStateManager {
       return;
     }
     if (typeof content !== 'string') return;
+    const filter = this.preVoiceFilter;
+    if (filter === undefined || !this._preVoiceFilterEnabled(filter) || this.draining) {
+      // Legacy path: no filter port configured or filter disabled (mode off);
+      // build + enqueue synchronously.
+      const tracked = this._buildFinalTracked(delegationId, content, status);
+      if (tracked === undefined) return;
+      this._enqueue(async () => {
+        await this._persistAndSend(tracked);
+      });
+      return;
+    }
+
+    const scrubbed = this._scrub(content);
+    const task = this._taskForDelegation(delegationId);
+    const preFrame: PreVoiceFrame = {
+      kind: 'final',
+      status,
+      delegationId,
+      content: scrubbed,
+      ...(task !== undefined && typeof task.targetTitle === 'string' && task.targetTitle.length > 0
+        ? { targetTitle: task.targetTitle }
+        : {}),
+      ...(task !== undefined && typeof task.targetSessionId === 'string' && task.targetSessionId.length > 0
+        ? { targetSessionId: task.targetSessionId }
+        : {}),
+    };
+    // Reserve the single final slot synchronously while the decision is
+    // pending so two terminal paths can never race two finals.
+    this.finalPending.add(delegationId);
+    // M6: the final's decide starts OUTSIDE the serialised persistence chain
+    // so waiting on the review model never blocks other frames' persistence.
+    // drain()/dispose() abort this controller: the decision immediately falls
+    // back to pass (drain persists the original; dispose keeps its no-write
+    // semantics).
+    const controller = new AbortController();
+    this.finalDecideControllers.add(controller);
+    const finish = (decision: PreVoiceDecision): void => {
+      this._enqueue(async () => {
+        let handedToPersist = false;
+        try {
+          if (
+            this.disposed
+            || this.persistenceClosed
+            || this.suppressed.has(delegationId)
+            || this.serverTerminal.has(delegationId)
+            || this.finalEmitted.has(delegationId)
+          ) {
+            return;
+          }
+          let text = scrubbed;
+          if (decision.action === 'drop') {
+            // m2: the delegation layer never drops a final frame. A drop
+            // decision from the port is treated as pass (send the original).
+            // Metadata only: never log the receipt body.
+            this._log('debug', 'prevoice filter returned drop for a final frame; sending original', {
+              delegationId,
+              kind: 'final',
+              reasonCode: decision.reasonCode,
+              fallback: false,
+            });
+          } else if (decision.action === 'rewrite') {
+            // Summaries are lossy: the code always appends the pointer sentence
+            // to the target session. The tail still goes through the existing
+            // 2000-code-point protection below.
+            text = `${this._scrub(decision.content)}${buildSummaryPointerHint(task?.targetTitle, task?.targetSessionId)}`;
+          }
+          const tracked = this._buildFinalTracked(delegationId, text, status, { filter, frame: preFrame });
+          if (tracked === undefined) return;
+          handedToPersist = true;
+          await this._persistAndSend(tracked);
+        } finally {
+          if (!handedToPersist && this.finalPending.has(delegationId)) {
+            this.finalPending.delete(delegationId);
+          }
+        }
+      });
+    };
+    // Never throws / never rejects: pass on missing port, throw, timeout or abort.
+    void this._decidePreVoice(preFrame, controller.signal).then(
+      (decision) => {
+        this.finalDecideControllers.delete(controller);
+        finish(decision);
+      },
+      () => {
+        this.finalDecideControllers.delete(controller);
+        finish({ action: 'pass' });
+      },
+    );
+  }
+
+  /**
+   * Build the single final Outbox frame from already-scrubbed text (applies
+   * the 2000-code-point truncation + pointer hint), remember the text that is
+   * actually sent in the pre-voice history and reserve the final slot.
+   * Returns undefined when nothing appendable remains.
+   */
+  private _buildFinalTracked(
+    delegationId: DelegationId,
+    content: string,
+    status: 'completed' | 'failed',
+    record?: PreVoiceRecord,
+  ): TrackedFrame | undefined {
     const scrubbed = this._scrub(content);
     const originalChars = Array.from(scrubbed).length;
     let clamped: string;
@@ -2450,7 +2852,7 @@ export class DelegationStateManager {
     }
     if (clamped.length === 0) {
       this._log('warn', `refusing to append empty final for delegation ${delegationId}`);
-      return;
+      return undefined;
     }
     // M7: finalEmitted is set ONLY after outbox.append succeeded (see
     // _persistAndSendNow). finalPending reserves the single final slot while
@@ -2466,10 +2868,79 @@ export class DelegationStateManager {
       tries: 1,
     };
     const tracked = this._track(frame, true);
+    // m1: history is recorded only after the frame is durably persisted.
+    if (record !== undefined) tracked.preVoiceRecord = record;
     this.finalPending.add(delegationId);
-    this._enqueue(async () => {
-      await this._persistAndSend(tracked);
-    });
+    return tracked;
+  }
+
+  /**
+   * Ask the pre-voice filter about one frame. Never rejects: a missing port,
+   * a throw, an invalid shape or the manager-side hard timeout all resolve to
+   * `{ action: 'pass' }` so the caller sends the original text.
+   */
+  private async _decidePreVoice(frame: PreVoiceFrame, signal?: AbortSignal): Promise<PreVoiceDecision> {
+    const filter = this.preVoiceFilter;
+    if (filter === undefined) return { action: 'pass' };
+    if (signal?.aborted === true) return { action: 'pass' };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      const timeout = new Promise<PreVoiceDecision>((resolve) => {
+        timer = setTimeout(() => resolve({ action: 'pass' }), PREVOICE_DECIDE_TIMEOUT_MS);
+        try {
+          (timer as unknown as { unref?: () => void }).unref?.();
+        } catch {
+          /* ignore */
+        }
+      });
+      const decided = Promise.resolve()
+        .then(() => filter.decide(frame))
+        .then((value) => normalizePreVoiceDecision(value))
+        .catch(() => {
+          this._log('debug', 'prevoice filter decide failed; sending original', {
+            delegationId: frame.delegationId,
+            kind: frame.kind,
+          });
+          return { action: 'pass' } as PreVoiceDecision;
+        });
+      if (signal === undefined) {
+        return await Promise.race([decided, timeout]);
+      }
+      const aborted = new Promise<PreVoiceDecision>((resolve) => {
+        onAbort = () => resolve({ action: 'pass' });
+        if (signal.aborted) {
+          resolve({ action: 'pass' });
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      return await Promise.race([decided, timeout, aborted]);
+    } catch {
+      return { action: 'pass' };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (signal !== undefined && onAbort !== undefined) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  /** Report the text that was actually sent to the filter's per-task history (never throws). */
+  private _recordPreVoice(record: PreVoiceRecord | undefined, sentText: string): void {
+    if (record === undefined) return;
+    try {
+      record.filter.record(record.frame, sentText);
+    } catch {
+      this._log('debug', 'prevoice filter record failed', {
+        delegationId: record.frame.delegationId,
+        kind: record.frame.kind,
+      });
+    }
   }
 
   /** Task record of a delegation, used only to render the final-receipt pointer hint. */
@@ -2633,6 +3104,12 @@ export class DelegationStateManager {
       // The frame stays persisted in the outbox as an undelivered receipt.
       this._notifySummaryForDelegation(delegationId);
       return;
+    }
+    // m1: history records the actually persisted text only after outbox.append
+    // succeeded. Parked / dropped / append-failed frames never reach here.
+    if (tracked.preVoiceRecord !== undefined && tracked.preVoiceRecorded !== true) {
+      tracked.preVoiceRecorded = true;
+      this._recordPreVoice(tracked.preVoiceRecord, frame.content);
     }
     if (!this._isDelegationTargetAllowed(delegationId)) {
       // Live whitelist gate: the target was removed, keep the frame persisted

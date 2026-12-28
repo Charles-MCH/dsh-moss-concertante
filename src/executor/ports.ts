@@ -38,12 +38,17 @@ export interface ProgressReportOptions {
 }
 
 /**
- * Delegation layer progress sink. Synchronous: returns true when accepted and
- * persisted, false when dropped (empty/duplicate/terminal/cancelled), or
- * undefined when it did not accept the report. Only a strict `true` counts as
- * accepted. Never throws or blocks.
+ * Delegation layer progress sink. Returns true when accepted (and, for the
+ * keyed priority path, persisted), false when dropped
+ * (empty/duplicate/terminal/cancelled), or undefined when it did not accept
+ * the report. Only a strict `true` counts as accepted. With the pre-voice
+ * filter active the result may be a Promise of that boolean; callers that
+ * need the outcome must await a thenable.
  */
-export type ProgressReporter = (text: string, options?: ProgressReportOptions) => boolean | void;
+export type ProgressReporter = (
+  text: string,
+  options?: ProgressReportOptions,
+) => boolean | void | Promise<boolean | void>;
 
 export interface ExecutorRunOptions {
   readonly signal: AbortSignal;

@@ -38,6 +38,7 @@ const {
 const { TaskExecutor, createVoiceUpdateMessage, VOICE_UPDATE_PREFIX } = execMod;
 const { TurnTracker } = trackerMod;
 const { DelegationStateManager, TASK_CANCELLED_CODE, TASK_CREATED_RECEIPT_PREFIX } = delegationMod;
+const { QUEUED_AMEND_MAX_CODE_POINTS, QUEUED_AMEND_LIMIT_MESSAGE } = delegationMod;
 const { OPERATION_ABORTED_MESSAGE } = toolsMod;
 
 // Finalized source wording (read from src/sessions/task-control-tools.ts; do not rewrite).
@@ -481,7 +482,7 @@ test('task-control outcome callback: reported once from the single exit; ok only
     const outcomes = [];
     const ctx = ctxOf(dsh, {
       taskControl: extra.noPort ? undefined : port,
-      taskControlOutcome: (kind, ok) => outcomes.push([kind, ok]),
+      taskControlOutcome: (kind, ok, taskId) => outcomes.push([kind, ok, taskId]),
       ...(extra.signal ? { signal: extra.signal } : {}),
     });
     const out = await dsh_task_cancel.execute(args, ctx);
@@ -493,7 +494,7 @@ test('task-control outcome callback: reported once from the single exit; ok only
     const outcomes = [];
     const ctx = ctxOf(dsh, {
       taskControl: extra.noPort ? undefined : port,
-      taskControlOutcome: (kind, ok) => outcomes.push([kind, ok]),
+      taskControlOutcome: (kind, ok, taskId) => outcomes.push([kind, ok, taskId]),
       ...(extra.signal ? { signal: extra.signal } : {}),
     });
     const out = await dsh_task_update.execute(args, ctx);
@@ -504,69 +505,69 @@ test('task-control outcome callback: reported once from the single exit; ok only
   {
     const { out, outcomes } = await cancelRun({ cancel: 'cancelled-queued' });
     assert.equal(out, '已取消排队中的任务 task-1。');
-    assert.deepEqual(outcomes, [['cancel', true]]);
+    assert.deepEqual(outcomes, [['cancel', true, 'task-1']]);
   }
   {
     const { out, outcomes } = await cancelRun({ cancel: 'cancelled-active', waitForTerminal: false });
     assert.equal(out.startsWith('已对任务 '), true);
-    assert.deepEqual(outcomes, [['cancel', true]]);
+    assert.deepEqual(outcomes, [['cancel', true, 'task-1']]);
   }
   // Failed cancels: not-found, terminal, bad arguments, abort, port error, missing port.
   {
     const { outcomes } = await cancelRun({ cancel: 'not-found' });
-    assert.deepEqual(outcomes, [['cancel', false]]);
+    assert.deepEqual(outcomes, [['cancel', false, 'task-1']]);
   }
   {
     const { outcomes } = await cancelRun({ cancel: 'terminal' });
-    assert.deepEqual(outcomes, [['cancel', false]]);
+    assert.deepEqual(outcomes, [['cancel', false, 'task-1']]);
   }
   {
     const { outcomes } = await cancelRun({}, { taskId: '' });
-    assert.deepEqual(outcomes, [['cancel', false]]);
+    assert.deepEqual(outcomes, [['cancel', false, undefined]]);
   }
   {
     const aborted = new AbortController();
     aborted.abort();
     const { outcomes } = await cancelRun({}, { taskId: 'task-1' }, { signal: aborted.signal });
-    assert.deepEqual(outcomes, [['cancel', false]]);
+    assert.deepEqual(outcomes, [['cancel', false, undefined]]);
   }
   {
     const { outcomes } = await cancelRun({ cancel: () => { throw new Error('boom'); } });
-    assert.deepEqual(outcomes, [['cancel', false]]);
+    assert.deepEqual(outcomes, [['cancel', false, 'task-1']]);
   }
   {
     const { outcomes } = await cancelRun({}, { taskId: 'task-1' }, { noPort: true });
-    assert.deepEqual(outcomes, [['cancel', false]]);
+    assert.deepEqual(outcomes, [['cancel', false, 'task-1']]);
   }
   // Successful updates: "已把补充说明送进" and "还在排队，补充说明已并入".
   {
     const { out, outcomes } = await updateRun({ update: 'steered' });
     assert.equal(out.startsWith('已把补充说明送进'), true);
-    assert.deepEqual(outcomes, [['update', true]]);
+    assert.deepEqual(outcomes, [['update', true, 'task-1']]);
   }
   {
     const { out, outcomes } = await updateRun({ update: 'queued-amended' });
     assert.equal(out.includes('还在排队，补充说明已并入'), true);
-    assert.deepEqual(outcomes, [['update', true]]);
+    assert.deepEqual(outcomes, [['update', true, 'task-1']]);
   }
   // Failed updates: no-open-turn, ambiguous, terminal, not-found, bad arguments, abort, missing port.
   for (const overrides of [{ update: 'no-open-turn' }, { update: 'ambiguous' }, { update: 'terminal' }, { update: 'not-found' }]) {
     const { outcomes } = await updateRun(overrides);
-    assert.deepEqual(outcomes, [['update', false]], JSON.stringify(overrides));
+    assert.deepEqual(outcomes, [['update', false, 'task-1']], JSON.stringify(overrides));
   }
   {
     const { outcomes } = await updateRun({}, { taskId: 'task-1', message: '   ' });
-    assert.deepEqual(outcomes, [['update', false]]);
+    assert.deepEqual(outcomes, [['update', false, undefined]]);
   }
   {
     const aborted = new AbortController();
     aborted.abort();
     const { outcomes } = await updateRun({}, undefined, { signal: aborted.signal });
-    assert.deepEqual(outcomes, [['update', false]]);
+    assert.deepEqual(outcomes, [['update', false, undefined]]);
   }
   {
     const { outcomes } = await updateRun({}, undefined, { noPort: true });
-    assert.deepEqual(outcomes, [['update', false]]);
+    assert.deepEqual(outcomes, [['update', false, 'task-1']]);
   }
   // An alias note appended at the end does not change the prefix classification.
   {
@@ -581,11 +582,43 @@ test('task-control outcome callback: reported once from the single exit; ok only
     const outcomes = [];
     const out = await dsh_task_cancel.execute(
       { taskId: alias },
-      ctxOf(dsh, { taskControl: port, taskControlOutcome: (kind, ok) => outcomes.push([kind, ok]) }),
+      ctxOf(dsh, { taskControl: port, taskControlOutcome: (kind, ok, taskId) => outcomes.push([kind, ok, taskId]) }),
     );
     assert.equal(out.startsWith('已取消'), true);
     assert.equal(out.includes(alias), true);
-    assert.deepEqual(outcomes, [['cancel', true]]);
+    assert.deepEqual(outcomes, [['cancel', true, realId]]);
+  }
+  // Alias + not-found: the alias never resolved, so no taskId is reported.
+  {
+    const dsh = createMockDsh({ allowed: ['s1'], sessions: [], tasks: [] });
+    const outcomes = [];
+    const out = await dsh_task_cancel.execute(
+      { taskId: 'dlg_unknown_alias' },
+      ctxOf(dsh, { taskControl: fakePort({}), taskControlOutcome: (kind, ok, taskId) => outcomes.push([kind, ok, taskId]) }),
+    );
+    assert.match(out, /^未找到任务 /);
+    assert.deepEqual(outcomes, [['cancel', false, undefined]]);
+  }
+  // Alias + abort: abort is checked before resolution, so no taskId is reported.
+  {
+    const aborted = new AbortController();
+    aborted.abort();
+    const dsh = createMockDsh({
+      allowed: ['s1'],
+      sessions: [],
+      tasks: [makeTask({ taskId: 'vt-abort-alias-1', delegationId: 'dlg_abort_alias_1', status: 'queued' })],
+    });
+    const outcomes = [];
+    const out = await dsh_task_update.execute(
+      { taskId: 'dlg_abort_alias_1', message: '改成表格' },
+      ctxOf(dsh, {
+        taskControl: fakePort({}),
+        taskControlOutcome: (kind, ok, taskId) => outcomes.push([kind, ok, taskId]),
+        signal: aborted.signal,
+      }),
+    );
+    assert.equal(out, '操作已取消：请求已中止，未执行任何写入或变更。');
+    assert.deepEqual(outcomes, [['update', false, undefined]]);
   }
 });
 
@@ -1496,10 +1529,12 @@ test('cancelTaskLocally (queued): removes the waiting task immediately while the
   }
 });
 
-test('cancelTaskLocally: terminal → terminal, ambiguous → ambiguous, unknown → not-found (no change, no extra cancel/frame)', async () => {
+test('cancelTaskLocally: terminal → terminal, ambiguous → ambiguous, unknown/missing → ambiguous (no change, no extra cancel/frame)', async () => {
   const h = createDelegationHarness();
   try {
-    assert.equal(await h.manager.cancelTaskLocally('missing'), 'not-found');
+    // m-4: a task id this instance has never seen in memory is NOT ours to
+    // settle locally; never fall back to a persisted clone.
+    assert.equal(await h.manager.cancelTaskLocally('missing'), 'ambiguous');
 
     h.emit('delegation-created', { delegationId: 'dlg-ok', objective: 'ok' });
     const ok = await h.waitTask('dlg-ok');
@@ -1524,6 +1559,30 @@ test('cancelTaskLocally: terminal → terminal, ambiguous → ambiguous, unknown
     assert.equal(h.manager.getTask(amb.taskId).status, 'ambiguous');
     assert.equal(h.sent.length, ambSent);
     assert.equal(h.cancelRequests.length, 0);
+  } finally {
+    h.manager.dispose();
+  }
+});
+
+test('cancelTaskLocally (m-4): a record that exists only in the persisted store (not this instance) → ambiguous, no terminal frame, no session.delegation.cancel, stored record untouched', async () => {
+  const h = createDelegationHarness();
+  try {
+    const storedOnly = makeTask({
+      taskId: 'vt-old',
+      delegationId: 'dlg-old',
+      status: 'running',
+      objective: '上一轮进程留下的旧任务',
+    });
+    await h.tasks.upsert(storedOnly);
+    const sentBefore = h.sent.length;
+    assert.equal(await h.manager.cancelTaskLocally('vt-old', '用户改主意了'), 'ambiguous');
+    await delay(20);
+    assert.equal(h.sent.length, sentBefore, 'no terminal frame is produced for a foreign record');
+    assert.equal(finalFramesFor(h.sent, 'dlg-old').length, 0);
+    assert.equal(h.cancelRequests.length, 0, 'no session.delegation.cancel is sent');
+    assert.equal(h.manager.getTask('vt-old'), undefined, 'the persisted clone is never loaded into memory');
+    const stored = await h.tasks.get('vt-old');
+    assert.equal(stored.status, 'running', 'the persisted record is not cancelled locally');
   } finally {
     h.manager.dispose();
   }
@@ -1604,6 +1663,96 @@ test('amendQueuedTask appends 【用户补充】 to the queued objective, persis
   }
 });
 
+test('amendQueuedTask (m-6): queued objective is capped at 4000 code points — exactly-at-cap passes, over-cap is refused without mutation or task-updated, consecutive supplements stop at the cap', async () => {
+  const h = createDelegationHarness();
+  try {
+    const PREFIX = '\n\n【用户补充】';
+    assert.equal(QUEUED_AMEND_MAX_CODE_POINTS, 4000);
+    h.emit('delegation-created', { delegationId: 'dlg-a', objective: '先做 A' });
+    h.emit('delegation-created', { delegationId: 'dlg-b', objective: '再做 B' });
+    const a = await h.waitTask('dlg-a');
+    const b = await h.waitTask('dlg-b');
+    assert.ok(a && b);
+
+    // 1) Consecutive supplements on the queued task: 7 × (8 + 500) fit, the 8th exceeds.
+    for (let i = 0; i < 7; i += 1) {
+      assert.equal(h.manager.amendQueuedTask(b.taskId, '补'.repeat(500)), 'queued-amended', `amendment ${i + 1}`);
+    }
+    const acceptedObjective = h.manager.getTask(b.taskId).objective;
+    assert.equal(Array.from(acceptedObjective).length, 4 + 7 * (8 + 500));
+    await waitUntil(async () => (await h.tasks.get(b.taskId))?.objective === acceptedObjective, { timeoutMs: 1000 });
+
+    const updatesBeforeReject = [];
+    const listener = (task) => updatesBeforeReject.push(task.taskId);
+    h.manager.on('task-updated', listener);
+    assert.throws(
+      () => h.manager.amendQueuedTask(b.taskId, '补'.repeat(500)),
+      (error) => error instanceof Error && error.message === QUEUED_AMEND_LIMIT_MESSAGE,
+      'over-cap supplement is refused with the fixed text',
+    );
+    h.manager.off('task-updated', listener);
+    assert.equal(QUEUED_AMEND_LIMIT_MESSAGE, '补充说明过多，任务目标已达上限；请等任务开始后再补充，或改派新任务');
+    assert.equal(h.manager.getTask(b.taskId).objective, acceptedObjective, 'the rejected supplement does not mutate the objective');
+    assert.equal(h.manager.getTask(b.taskId).status, 'queued');
+    assert.deepEqual(updatesBeforeReject, [], 'a rejected supplement emits no task-updated');
+    await delay(20);
+    assert.equal((await h.tasks.get(b.taskId)).objective, acceptedObjective, 'the persisted objective is unchanged');
+
+    // 2) Exactly at the cap passes; one more refuses.
+    const message = '甲'.repeat(5);
+    const baseLength = 4000 - Array.from(PREFIX).length - 5;
+    assert.equal(baseLength > 0, true);
+    const exactBase = '基'.repeat(baseLength);
+    h.emit('delegation-created', { delegationId: 'dlg-c', objective: exactBase });
+    const c = await h.waitTask('dlg-c');
+    assert.ok(c);
+    // A finishes so C leaves the queue and C is promoted? No: keep A running; B and C
+    // are both queued behind A. C's objective is the exact-cap base.
+    assert.equal(h.manager.getTask(c.taskId).status, 'queued');
+    assert.equal(h.manager.amendQueuedTask(c.taskId, message), 'queued-amended');
+    assert.equal(Array.from(h.manager.getTask(c.taskId).objective).length, 4000);
+    assert.equal(h.manager.getTask(c.taskId).objective, `${exactBase}${PREFIX}${message}`);
+    assert.throws(
+      () => h.manager.amendQueuedTask(c.taskId, '乙'),
+      (error) => error instanceof Error && error.message === QUEUED_AMEND_LIMIT_MESSAGE,
+    );
+    assert.equal(Array.from(h.manager.getTask(c.taskId).objective).length, 4000, 'objective stays at the cap after refusal');
+    assert.equal(h.manager.getTask(a.taskId).status, 'running', 'the running task is untouched');
+  } finally {
+    h.manager.dispose();
+  }
+});
+
+test('steer path (running task) is not subject to the queued-objective 4000 code-point cap', async () => {
+  const dsh = createMockDsh(makeExecOptions());
+  const executor = makeExec(dsh);
+  try {
+    const longObjective = '目'.repeat(4500);
+    const task = dsh.newTask({ targetSessionId: 's1', targetTitle: '修复登录', objective: longObjective });
+    const rec = dsh.runRecorder();
+    let turn;
+    let requestId;
+    dsh.onPrompt(({ sessionId, requestId: rid }) => {
+      requestId = rid;
+      turn = dsh.startTurn(sessionId, { rpcId: rid });
+      dsh.userMessage(sessionId, { rpcId: rid, text: longObjective });
+    });
+    const promise = executor.run(task, rec.options);
+    await waitUntil(() => requestId !== undefined, { timeoutMs: 1000 });
+    const supplement = '补充'.repeat(200);
+    assert.equal(executor.steerTaskUpdate(requestId, supplement), 'steered');
+    assert.equal(dsh.steerCalls.length, 1);
+    assert.deepEqual(dsh.steerCalls[0].message.content, [{ type: 'text', text: `【用户补充】${supplement}` }]);
+    dsh.claimSteer('s1');
+    dsh.assistantMessage('s1', { turn, text: '已完成。' });
+    dsh.endTurn('s1', { turn, kind: 'completed' });
+    const res = await promise;
+    assert.equal(res.status, 'completed');
+  } finally {
+    executor.dispose();
+  }
+});
+
 test('waitForTerminal polls the tasks port until terminal; respects timeout and abort', async () => {
   const h = createDelegationHarness();
   try {
@@ -1619,6 +1768,52 @@ test('waitForTerminal polls the tasks port until terminal; respects timeout and 
     h.runs[0].deferred.resolve({ status: 'cancelled', uncertainty: 'cancel' });
     assert.equal(await waiting, true);
     assert.equal(await h.manager.waitForTerminal(w.taskId, 0), true);
+  } finally {
+    h.manager.dispose();
+  }
+});
+
+test('waitForTerminal (m-5): terminal live task needs no store read, task-updated wakes the waiter promptly, and fallback store polling stays at >=100ms intervals', async () => {
+  const h = createDelegationHarness();
+  try {
+    h.emit('delegation-created', { delegationId: 'dlg-w', objective: 'w' });
+    const w = await h.waitTask('dlg-w');
+    let gets = 0;
+    const originalGet = h.tasks.get.bind(h.tasks);
+    h.tasks.get = async (taskId) => {
+      gets += 1;
+      return originalGet(taskId);
+    };
+    // Terminal live record → true without any store read.
+    h.runs[0].deferred.resolve({ status: 'completed', result: 'done' });
+    await waitUntil(() => h.manager.getTask(w.taskId)?.status === 'completed', { timeoutMs: 1000 });
+    assert.equal(await h.manager.waitForTerminal(w.taskId, 1000), true);
+    assert.equal(gets, 0, 'the live terminal record is enough; the store is not read');
+
+    // A second task waits: no 20ms hot polling; the terminal event wakes it
+    // immediately instead of waiting out the 100ms fallback interval.
+    h.emit('delegation-created', { delegationId: 'dlg-w2', objective: 'w2' });
+    const w2 = await h.waitTask('dlg-w2');
+    const run2 = h.runs.find((run) => run.task.taskId === w2.taskId);
+    assert.ok(run2);
+    gets = 0;
+    const waiting = h.manager.waitForTerminal(w2.taskId, 3000);
+    await delay(150);
+    assert.ok(gets <= 2, `fallback store reads stay bounded (<=1 per 100ms), got ${gets}`);
+    const startedAt = Date.now();
+    run2.deferred.resolve({ status: 'completed', result: 'done2' });
+    assert.equal(await waiting, true);
+    assert.ok(Date.now() - startedAt < 150, 'the terminal task-updated event wakes the waiter immediately');
+
+    // Timeout still returns false for a non-terminal task; abort too.
+    h.emit('delegation-created', { delegationId: 'dlg-w3', objective: 'w3' });
+    const w3 = await h.waitTask('dlg-w3');
+    assert.equal(await h.manager.waitForTerminal(w3.taskId, 0), false);
+    const controller = new AbortController();
+    const abortedWait = h.manager.waitForTerminal(w3.taskId, 3000, controller.signal);
+    await delay(20);
+    controller.abort();
+    assert.equal(await abortedWait, false);
   } finally {
     h.manager.dispose();
   }
@@ -2152,5 +2347,45 @@ test('E2E update via concertante_voice_task_update: queued objective is amended 
     // Cancel of a completed task returns the fixed terminal text via the real wiring.
     const cancelDone = await dsh_task_cancel.execute({ taskId: queued.taskId }, toolCtx());
     assert.equal(cancelDone, `任务 ${queued.taskId} 已经完成，无需取消。`);
+  });
+});
+
+test('E2E update via concertante_voice_task_update (m-6): an over-cap queued supplement is refused with the fixed text and leaves the queued objective untouched', async (t) => {
+  await withManager(t, async ({ dsh, store, emitDelegation, toolCtx, taskByDelegation }) => {
+    dsh.onPrompt(({ sessionId, requestId }) => {
+      dsh.startTurn(sessionId, { rpcId: requestId });
+      dsh.userMessage(sessionId, { rpcId: requestId, text: 'voice task' });
+      // First task stays open so the second stays queued.
+    });
+    emitDelegation('delegation-created', { delegationId: 'dlg-first', objective: '第一个任务' });
+    await waitUntil(() => dsh.calls.prompt.length === 1, { timeoutMs: 2000 });
+    emitDelegation('delegation-created', { delegationId: 'dlg-queued', objective: '第二个任务' });
+    await waitUntil(async () => (await taskByDelegation('dlg-queued'))?.status === 'queued', { timeoutMs: 2000 });
+    const queued = await taskByDelegation('dlg-queued');
+    assert.ok(queued);
+    const big = '补'.repeat(500);
+    const baseLen = Array.from('第二个任务').length;
+    for (let i = 0; i < 7; i += 1) {
+      const out = await dsh_task_update.execute({ taskId: queued.taskId, message: big }, toolCtx());
+      assert.equal(out, `任务 ${queued.taskId} 还在排队，补充说明已并入任务目标，开始执行时生效。`, `amendment ${i + 1}`);
+    }
+    await waitUntil(async () => {
+      const stored = (await store.list()).find((record) => record.taskId === queued.taskId);
+      return stored?.objective !== undefined && Array.from(stored.objective).length === baseLen + 7 * (8 + 500);
+    }, { timeoutMs: 2000 });
+    const before = (await store.list()).find((record) => record.taskId === queued.taskId).objective;
+    assert.equal(Array.from(before).length, baseLen + 7 * (8 + 500));
+
+    const refused = await dsh_task_update.execute({ taskId: queued.taskId, message: big }, toolCtx());
+    assert.equal(refused, `补充说明发送失败：${QUEUED_AMEND_LIMIT_MESSAGE}`);
+    assert.equal(QUEUED_AMEND_LIMIT_MESSAGE, '补充说明过多，任务目标已达上限；请等任务开始后再补充，或改派新任务');
+    assert.equal(dsh.steerCalls.length, 0, 'the queued task is never steered');
+    await waitUntil(async () => {
+      const stored = (await store.list()).find((record) => record.taskId === queued.taskId);
+      return stored?.objective === before && stored?.status === 'queued';
+    }, { timeoutMs: 2000 });
+    const after = (await store.list()).find((record) => record.taskId === queued.taskId);
+    assert.equal(after.objective, before, 'objective unchanged after refusal');
+    assert.equal(after.status, 'queued', 'task stays queued');
   });
 });

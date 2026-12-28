@@ -456,7 +456,11 @@ function isTaskUpdateSuccessText(output: string): boolean {
 }
 
 /** `dsh_task_cancel` body; `execute` reports the outcome from its single exit. */
-async function executeTaskCancel(rawArgs: Record<string, unknown>, ctx: SessionToolContext): Promise<string> {
+async function executeTaskCancel(
+  rawArgs: Record<string, unknown>,
+  ctx: SessionToolContext,
+  onResolvedTaskId?: (taskId: string) => void,
+): Promise<string> {
     const args = asObject(rawArgs);
     const rawTaskId = args.taskId;
     if (typeof rawTaskId !== 'string' || rawTaskId.trim().length === 0) {
@@ -490,6 +494,11 @@ async function executeTaskCancel(rawArgs: Record<string, unknown>, ctx: SessionT
     // R2: every downstream call and text uses the resolved REAL taskId, even
     // when the caller passed a delegationId alias.
     const taskId = resolved.task.taskId;
+    try {
+      onResolvedTaskId?.(taskId);
+    } catch {
+      /* reporting the resolved id must never affect the tool result */
+    }
     const withNote = (text: string): string => withAliasNote(text, resolved);
 
     const terminalText = cancelTerminalText(taskId, resolved.task.status);
@@ -581,8 +590,11 @@ export const dsh_task_cancel: MossFunctionTool = {
     additionalProperties: false,
   },
   async execute(rawArgs, ctx) {
-    const output = await executeTaskCancel(rawArgs, ctx);
-    ctx.taskControlOutcome?.('cancel', isTaskCancelSuccessText(output));
+    let resolvedTaskId: string | undefined;
+    const output = await executeTaskCancel(rawArgs, ctx, (taskId) => {
+      resolvedTaskId = taskId;
+    });
+    ctx.taskControlOutcome?.('cancel', isTaskCancelSuccessText(output), resolvedTaskId);
     return output;
   },
 };
@@ -592,7 +604,11 @@ export const dsh_task_cancel: MossFunctionTool = {
 /* -------------------------------------------------------------------------- */
 
 /** `dsh_task_update` body; `execute` reports the outcome from its single exit. */
-async function executeTaskUpdate(rawArgs: Record<string, unknown>, ctx: SessionToolContext): Promise<string> {
+async function executeTaskUpdate(
+  rawArgs: Record<string, unknown>,
+  ctx: SessionToolContext,
+  onResolvedTaskId?: (taskId: string) => void,
+): Promise<string> {
     const args = asObject(rawArgs);
     const rawTaskId = args.taskId;
     if (typeof rawTaskId !== 'string' || rawTaskId.trim().length === 0) {
@@ -626,6 +642,11 @@ async function executeTaskUpdate(rawArgs: Record<string, unknown>, ctx: SessionT
     // R2: every downstream call and text uses the resolved REAL taskId.
     const task = resolved.task;
     const taskId = task.taskId;
+    try {
+      onResolvedTaskId?.(taskId);
+    } catch {
+      /* reporting the resolved id must never affect the tool result */
+    }
     const withNote = (text: string): string => withAliasNote(text, resolved);
 
     // m-1: ambiguous is not "ended" — say the supplement's fate is unknown.
@@ -686,8 +707,11 @@ export const dsh_task_update: MossFunctionTool = {
     additionalProperties: false,
   },
   async execute(rawArgs, ctx) {
-    const output = await executeTaskUpdate(rawArgs, ctx);
-    ctx.taskControlOutcome?.('update', isTaskUpdateSuccessText(output));
+    let resolvedTaskId: string | undefined;
+    const output = await executeTaskUpdate(rawArgs, ctx, (taskId) => {
+      resolvedTaskId = taskId;
+    });
+    ctx.taskControlOutcome?.('update', isTaskUpdateSuccessText(output), resolvedTaskId);
     return output;
   },
 };

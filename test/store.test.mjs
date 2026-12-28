@@ -19,6 +19,9 @@ const {
   validateSettings,
   normalizeSessionCreatePermission,
   SESSION_CREATE_PERMISSION_MODES,
+  normalizeLlmReviewSettings,
+  LLM_REVIEW_MODELS,
+  LLM_REVIEW_MODES,
   MAX_TASKS,
   MAX_OUTBOX_FRAMES,
   OUTBOX_TTL_MS,
@@ -582,6 +585,108 @@ test('settings.sessionCreatePermission: default auto, missing field defaults to 
     const other = new JsonStore({ dataDir: dir });
     try {
       assert.equal((await other.loadSettings()).sessionCreatePermission, mode);
+    } finally {
+      await other.dispose();
+    }
+  }
+});
+
+test('settings.llmReview: defaults, missing field, illegal values, partial objects merge with defaults and round-trip', async (t) => {
+  const dir = await makeTmp(t);
+  const store = makeStore(t, dir, { now: () => T });
+  const DEFAULTS = { model: 'moss', watchdog: 'off', prevoice: 'off' };
+
+  assert.deepEqual(DEFAULT_SETTINGS.llmReview, DEFAULTS);
+  assert.deepEqual([...LLM_REVIEW_MODELS], ['moss', 'dsh-auxiliary']);
+  assert.deepEqual([...LLM_REVIEW_MODES], ['off', 'shadow', 'on']);
+
+  // Non-objects and unknown values fall back to the full defaults.
+  for (const bad of [undefined, null, 42, true, [], '', 'bogus', 'MOSS']) {
+    assert.deepEqual(normalizeLlmReviewSettings(bad), DEFAULTS, `illegal value ${JSON.stringify(bad)}`);
+  }
+  assert.deepEqual(normalizeLlmReviewSettings({}), DEFAULTS);
+
+  // Partial objects merge field-by-field over the defaults.
+  assert.deepEqual(normalizeLlmReviewSettings({ model: 'dsh-auxiliary' }), {
+    model: 'dsh-auxiliary',
+    watchdog: 'off',
+    prevoice: 'off',
+  });
+  assert.deepEqual(normalizeLlmReviewSettings({ watchdog: 'shadow' }), {
+    model: 'moss',
+    watchdog: 'shadow',
+    prevoice: 'off',
+  });
+  assert.deepEqual(normalizeLlmReviewSettings({ prevoice: 'on' }), {
+    model: 'moss',
+    watchdog: 'off',
+    prevoice: 'on',
+  });
+  assert.deepEqual(
+    normalizeLlmReviewSettings({ model: 'bogus', watchdog: 'on', prevoice: 'bogus' }),
+    { model: 'moss', watchdog: 'on', prevoice: 'off' },
+  );
+  assert.deepEqual(normalizeLlmReviewSettings({ model: 42, watchdog: true, prevoice: [] }), DEFAULTS);
+
+  // Older settings files without the field take the defaults.
+  await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({ allowedSessionIds: ['s1'] }));
+  const merged = await store.loadSettings();
+  assert.deepEqual(merged.llmReview, DEFAULTS);
+  assert.deepEqual(await dirNames(dir), ['settings.json'], 'valid partial file is not quarantined');
+
+  // A partial stored object is merged with the defaults, not quarantined.
+  await fs.writeFile(
+    path.join(dir, 'settings.json'),
+    JSON.stringify({ ...structuredClone(DEFAULT_SETTINGS), llmReview: { watchdog: 'on' } }),
+  );
+  const partial = await store.loadSettings();
+  assert.deepEqual(partial.llmReview, { model: 'moss', watchdog: 'on', prevoice: 'off' });
+  assert.deepEqual(await dirNames(dir), ['settings.json']);
+
+  // Illegal stored values normalize instead of corrupting the file.
+  for (const illegal of ['bogus', null, 42, { model: 'x', watchdog: 'y', prevoice: 'z' }]) {
+    const illegalStored = { ...structuredClone(DEFAULT_SETTINGS), llmReview: illegal };
+    await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify(illegalStored));
+    const normalized = await store.loadSettings();
+    assert.deepEqual(normalized.llmReview, DEFAULTS, `stored ${JSON.stringify(illegal)}`);
+    assert.equal(await fileExists(path.join(dir, 'settings.json')), true);
+    assert.deepEqual(await dirNames(dir), ['settings.json'], 'illegal value is normalized, not quarantined');
+  }
+
+  // validateSettings normalizes in place (never throws for this field).
+  for (const bad of ['bogus', '', null, 42, true, [], {}]) {
+    const candidate = structuredClone(DEFAULT_SETTINGS);
+    candidate.llmReview = bad;
+    assert.doesNotThrow(() => validateSettings(candidate));
+    assert.deepEqual(candidate.llmReview, DEFAULTS);
+  }
+  const partialCandidate = structuredClone(DEFAULT_SETTINGS);
+  partialCandidate.llmReview = { model: 'dsh-auxiliary', watchdog: 'bogus' };
+  validateSettings(partialCandidate);
+  assert.deepEqual(partialCandidate.llmReview, { model: 'dsh-auxiliary', watchdog: 'off', prevoice: 'off' });
+
+  // saveSettings normalizes an illegal value and persists the defaults.
+  const savedIllegal = await store.saveSettings({ ...structuredClone(DEFAULT_SETTINGS), llmReview: 'whatever' });
+  assert.deepEqual(savedIllegal.llmReview, DEFAULTS);
+  assert.deepEqual((await store.loadSettings()).llmReview, DEFAULTS);
+  assert.deepEqual((await readRaw(dir, 'settings.json')).llmReview, DEFAULTS);
+
+  // Every combination round-trips through disk and a fresh store.
+  for (const llmReview of [
+    { model: 'moss', watchdog: 'off', prevoice: 'off' },
+    { model: 'moss', watchdog: 'shadow', prevoice: 'on' },
+    { model: 'dsh-auxiliary', watchdog: 'on', prevoice: 'shadow' },
+    { model: 'dsh-auxiliary', watchdog: 'off', prevoice: 'on' },
+  ]) {
+    const custom = structuredClone(DEFAULT_SETTINGS);
+    custom.llmReview = llmReview;
+    const saved = await store.saveSettings(custom);
+    assert.deepEqual(saved.llmReview, llmReview);
+    assert.deepEqual((await store.loadSettings()).llmReview, llmReview);
+    assert.deepEqual((await readRaw(dir, 'settings.json')).llmReview, llmReview);
+    const other = new JsonStore({ dataDir: dir });
+    try {
+      assert.deepEqual((await other.loadSettings()).llmReview, llmReview);
     } finally {
       await other.dispose();
     }

@@ -73,8 +73,8 @@ test('prevoice system prompt embeds rules, shapes, invariants, note and shots', 
   assert.ok(system.includes('dedup'));
   assert.ok(system.includes('summarize'));
   assert.ok(system.includes('pass'));
-  assert.ok(system.includes('1200'));
-  assert.ok(system.includes('700'));
+  assert.ok(system.includes('2000'));
+  assert.ok(system.includes('1800'));
   assert.ok(system.includes('budgetChars'));
   assert.match(system, /只输出一个 JSON 对象/);
   assert.match(system, /不要 Markdown/);
@@ -141,7 +141,7 @@ test('prevoice summarize example respects budget and only reuses input digits', 
   const summarize = shots.find((s) => s.output.decision === 'summarize');
   assert.ok(summarize, 'a summarize example must exist');
   const summary = summarize.output.text;
-  assert.ok(cpLength(summary) <= 700, 'summary must stay within 700 code points');
+  assert.ok(cpLength(summary) <= 1800, 'summary must stay within 1800 code points');
   const source = summarize.input.newText.text;
   const digitRuns = summary.match(/\d+/g) ?? [];
   assert.ok(digitRuns.length > 0, 'example should exercise digit preservation');
@@ -165,14 +165,14 @@ test('prevoice example texts do not fabricate empty/oversize summaries', () => {
   const pass = shots[2];
   assert.ok(pass.input.newText.text.includes('6 个文件'));
   assert.ok(!pass.input.taskHistory.some((h) => h.text === pass.input.newText.text));
-  // Only the summarize example should claim to exceed 1200 code points (via its note).
-  assert.match(PREVOICE_FEW_SHOTS, /真实输入超过 1200 码点/);
+  // Only the summarize example should claim to exceed 2000 code points (via its note).
+  assert.match(PREVOICE_FEW_SHOTS, /真实输入超过 2000 码点/);
 });
 
 test('prevoice code invariants state every hard invariant and raw fallback', () => {
   const text = PREVOICE_CODE_INVARIANTS;
   assert.match(text, /不得编造数字/);
-  assert.match(text, /每个数字串/);
+  assert.match(text, /每个[^。]*数字串/);
   assert.match(text, /非空/);
   assert.match(text, /budgetChars/);
   assert.match(text, /targetTitle/);
@@ -278,6 +278,13 @@ test('watchdog few shots: 5 examples with the expected remind pattern', () => {
   assert.match(shots[1].input.lastTurns[1].text, /设上提醒/);
   assert.equal(shots[1].input.actions.delegationsCreated.length, 0);
   assert.equal(shots[1].input.actions.toolCalls.length, 0);
+  // "我这就设上提醒" has no explicit dispatch verb/count: the loose-hit path must be shown as strict:false.
+  assert.equal(shots[1].input.candidate.strict, false);
+  // Other examples: explicit dispatch words/counts are strict, loose wording is not.
+  assert.equal(shots[0].input.candidate.strict, true);
+  assert.equal(shots[2].input.candidate.strict, false);
+  assert.equal(shots[3].input.candidate.strict, true);
+  assert.equal(shots[4].input.candidate.strict, true);
 });
 
 test('watchdog factLine examples are bounded and digit-safe', () => {
@@ -324,7 +331,7 @@ async function listSourceFiles(dir) {
   return files;
 }
 
-test('prompts.ts stays unreferenced by any src module (remove when wiring)', async () => {
+test('prompts.ts is imported only by the two wired consumers', async () => {
   const self = path.resolve(SRC, 'moss', 'prompts.ts');
   const hits = [];
   for (const file of await listSourceFiles(SRC)) {
@@ -333,8 +340,13 @@ test('prompts.ts stays unreferenced by any src module (remove when wiring)', asy
     const re = /(?:from\s+|import\s*\(\s*|export\s+\*\s+from\s+)['"]([^'"]*\/?prompts(?:\.js|\.ts)?)['"]/g;
     let match;
     while ((match = re.exec(text)) !== null) {
-      hits.push(`${path.relative(SRC, file)} -> ${match[1]}`);
+      hits.push(path.relative(SRC, file).split(path.sep).join('/'));
     }
   }
-  assert.deepEqual(hits, [], 'src/moss/prompts.ts must not be imported/exported until the wiring change');
+  hits.sort();
+  assert.deepEqual(
+    hits,
+    ['manager.ts', 'moss/prevoice.ts'],
+    'only the watchdog review (manager.ts) and the pre-voice filter (moss/prevoice.ts) may import src/moss/prompts.ts',
+  );
 });

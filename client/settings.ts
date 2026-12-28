@@ -91,6 +91,7 @@ import type {
   DirectToolCatalogEntry,
   DirectToolsSettings,
   GatewayCandidates,
+  LlmReviewSettings,
   PluginSettings,
   ProfileLimits,
   SessionCreatePermissionMode,
@@ -534,6 +535,117 @@ function SessionPermissionCard({ api, store, t, reload, settings }: CardProps & 
       'div',
       { className: 'mlg-row' },
       h(Button, { variant: 'primary', busy, onClick: () => void save() }, t('settings.sessionPermission.save')),
+    ),
+    h(Feedback, { message }),
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* LLM review                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** Absent / illegal `settings.llmReview` fields read as the Host defaults. */
+function readLlmReviewSettings(settings: SettingsView | null): LlmReviewSettings {
+  const raw = settings?.settings.llmReview;
+  return {
+    model: raw?.model === 'dsh-auxiliary' ? 'dsh-auxiliary' : 'moss',
+    watchdog: raw?.watchdog === 'shadow' || raw?.watchdog === 'on' ? raw.watchdog : 'off',
+    prevoice: raw?.prevoice === 'shadow' || raw?.prevoice === 'on' ? raw.prevoice : 'off',
+  };
+}
+
+function LlmReviewCard({ api, store, t, reload, settings }: CardProps & { settings: SettingsView | null }): ReactElement {
+  const [draft, setDraft] = React.useState<LlmReviewSettings>(() => readLlmReviewSettings(settings));
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState<Message | null>(null);
+  const initialized = React.useRef(settings !== null);
+
+  React.useEffect(() => {
+    if (initialized.current || settings === null) return;
+    initialized.current = true;
+    setDraft(readLlmReviewSettings(settings));
+  }, [settings]);
+
+  const setField = (field: keyof LlmReviewSettings, value: string): void => {
+    setDraft((previous) => {
+      if (field === 'model') {
+        return { ...previous, model: value === 'dsh-auxiliary' ? 'dsh-auxiliary' : 'moss' };
+      }
+      const mode = value === 'shadow' || value === 'on' ? value : 'off';
+      return field === 'watchdog' ? { ...previous, watchdog: mode } : { ...previous, prevoice: mode };
+    });
+  };
+
+  const save = async (): Promise<void> => {
+    setBusy(true);
+    setMessage(null);
+    const result = await store.run('settings.set', () => api.setSettings({ llmReview: draft }));
+    await reload('settings');
+    setBusy(false);
+    setMessage(
+      result.ok
+        ? { tone: 'success', text: t('settings.llmReview.saved') }
+        : { tone: 'danger', text: t('settings.saveFailed', { message: result.message }) },
+    );
+  };
+
+  const modeOptions = (): ReactElement[] => [
+    h('option', { key: 'off', value: 'off' }, t('settings.llmReview.mode.off')),
+    h('option', { key: 'shadow', value: 'shadow' }, t('settings.llmReview.mode.shadow')),
+    h('option', { key: 'on', value: 'on' }, t('settings.llmReview.mode.on')),
+  ];
+
+  return h(
+    Card,
+    { title: t('settings.llmReview.title'), description: t('settings.llmReview.desc') },
+    h(
+      Field,
+      { label: t('settings.llmReview.model'), htmlFor: 'mlg-llm-review-model' },
+      h(
+        Select,
+        {
+          id: 'mlg-llm-review-model',
+          value: draft.model,
+          ariaLabel: t('settings.llmReview.model'),
+          onChange: (next: string) => setField('model', next),
+        },
+        h('option', { value: 'moss' }, t('settings.llmReview.option.moss')),
+        h('option', { value: 'dsh-auxiliary' }, t('settings.llmReview.option.dshAuxiliary')),
+      ),
+    ),
+    h(
+      Field,
+      { label: t('settings.llmReview.watchdog'), htmlFor: 'mlg-llm-review-watchdog' },
+      h(
+        Select,
+        {
+          id: 'mlg-llm-review-watchdog',
+          value: draft.watchdog,
+          ariaLabel: t('settings.llmReview.watchdog'),
+          onChange: (next: string) => setField('watchdog', next),
+        },
+        ...modeOptions(),
+      ),
+    ),
+    h(
+      Field,
+      { label: t('settings.llmReview.prevoice'), htmlFor: 'mlg-llm-review-prevoice' },
+      h(
+        Select,
+        {
+          id: 'mlg-llm-review-prevoice',
+          value: draft.prevoice,
+          ariaLabel: t('settings.llmReview.prevoice'),
+          onChange: (next: string) => setField('prevoice', next),
+        },
+        ...modeOptions(),
+      ),
+    ),
+    h('div', { className: 'mlg-small mlg-secondary' }, t('settings.llmReview.shadowHint')),
+    h(
+      'div',
+      { className: 'mlg-row' },
+      h(Button, { variant: 'primary', busy, onClick: () => void save() }, t('settings.llmReview.save')),
     ),
     h(Feedback, { message }),
   );
@@ -3044,6 +3156,7 @@ export function createSettingsSection({ api, store, t }: SettingsDeps): (props: 
       h(CredentialRequestsCard, { ...shared }),
       h(WhitelistCard, { ...shared, sessions: data.sessions }),
       h(SessionPermissionCard, { ...shared, settings: data.settings }),
+      h(LlmReviewCard, { ...shared, settings: data.settings }),
       h(MossCredentialCard, { ...shared, credentials: data.credentials }),
       h(UserCredentialsCard, { ...shared, credentials: data.credentials }),
       h(TokensCard, { ...shared, tokens: data.tokens }),

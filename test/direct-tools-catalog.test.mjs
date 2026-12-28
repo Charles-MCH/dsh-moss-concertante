@@ -26,7 +26,6 @@ const {
 const {
   BUILTIN_EXCLUSION_RULES,
   KNOWN_DSH_BUILTIN_TOOLS,
-  NEW_DSH_BUILTIN_REASON,
   evaluateBuiltinPolicy,
 } = await import('../src/direct-tools/builtin-policy.ts');
 const { normalizeDirectToolSettings } = await import('../src/direct-tools/settings.ts');
@@ -401,23 +400,25 @@ test('builtin policy: known DSH 0.4.0-alpha.1 read-only tools are not excluded',
   assert.ok(KNOWN_DSH_BUILTIN_TOOLS.includes('cua'));
 });
 
-test('builtin policy: unknown new DSH built-in is excluded by default with the fixed review reason; plugin/MCP names are not', () => {
+test('builtin policy: names outside the known DSH list are grouped as other/prefix-guessed and selectable; plugin/MCP names are unaffected; no automatic review gate remains', () => {
   const catalog = buildDirectToolCatalog(
     [
-      entry('future_bundled_tool', { sourceKind: 'dsh', sourceName: 'dsh', description: 'Something new.' }),
-      entry('future_bundled_tool', { sourceKind: 'plugin', sourceName: 'third-party', description: 'Same name, plugin source.' }),
+      // Mirrors agent.ts definitionToListerEntry: unknown names get sourceKind
+      // 'unknown' with the name prefix as the display group.
+      entry('future_bundled_tool', { sourceKind: 'unknown', sourceName: 'future', description: 'Something new.' }),
       entry('vendor_future_tool', { sourceKind: 'plugin', sourceName: 'third-party', description: 'Something new.' }),
       entry('mcp__srv__future_tool', { description: 'Something new.' }),
-    ].filter((item, index, list) => list.findIndex((other) => other.name === item.name) === index),
+      entry('write', { description: 'Write a file.' }),
+    ],
     offSettings(),
     1000,
   );
   const map = byName(catalog);
 
-  assert.equal(map.future_bundled_tool.sourceKind, 'dsh');
-  assert.equal(map.future_bundled_tool.builtinExcluded, true);
-  assert.equal(map.future_bundled_tool.builtinExcludedReason, NEW_DSH_BUILTIN_REASON);
-  assert.equal(map.future_bundled_tool.builtinExcludedReason, 'DSH 新增内置工具，需评审');
+  assert.equal(map.future_bundled_tool.sourceKind, 'unknown');
+  assert.equal(map.future_bundled_tool.sourceName, 'future');
+  assert.equal(map.future_bundled_tool.builtinExcluded, false);
+  assert.equal('builtinExcludedReason' in map.future_bundled_tool, false);
 
   assert.equal(map.vendor_future_tool.sourceKind, 'plugin');
   assert.equal(map.vendor_future_tool.builtinExcluded, false);
@@ -427,15 +428,29 @@ test('builtin policy: unknown new DSH built-in is excluded by default with the f
   assert.equal(map.mcp__srv__future_tool.sourceName, 'srv');
   assert.equal(map.mcp__srv__future_tool.builtinExcluded, false);
 
-  // Selecting an unknown new DSH built-in must NOT enable it.
+  // The static category rules still exclude dangerous names from every source kind.
+  assert.equal(map.write.builtinExcluded, true);
+
+  // Selecting a name outside the known DSH list enables it: the user decides.
   const selected = buildDirectToolCatalog(
-    [entry('future_bundled_tool', { sourceKind: 'dsh', sourceName: 'dsh' })],
+    [entry('future_bundled_tool', { sourceKind: 'unknown', sourceName: 'future' })],
     onSettings(['future_bundled_tool']),
     1000,
   );
-  assert.equal(selected.entries[0].builtinExcluded, true);
-  assert.equal(selected.entries[0].enabled, false);
-  assert.equal(selected.enabledCount, 0);
+  assert.equal(selected.entries[0].sourceKind, 'unknown');
+  assert.equal(selected.entries[0].sourceName, 'future');
+  assert.equal(selected.entries[0].builtinExcluded, false);
+  assert.equal(selected.entries[0].enabled, true);
+  assert.equal(selected.enabledCount, 1);
+
+  // evaluateBuiltinPolicy no longer depends on the source kind for an unknown name.
+  for (const kind of ['dsh', 'plugin', 'mcp', 'unknown']) {
+    assert.deepEqual(
+      evaluateBuiltinPolicy('future_bundled_tool', kind),
+      { builtinExcluded: false },
+      `unknown name (${kind}) has no automatic review gate`,
+    );
+  }
 });
 
 /* -------------------------------------------------------------------------- */

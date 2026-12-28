@@ -1736,7 +1736,7 @@ class FakeConnection extends EventEmitter {
 
 const REMINDER_FILTER = (text) => text === REMINDER;
 
-async function withManager(fn) {
+async function withManager(fn, overrides = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'moss-watchdog-dispatch-'));
   const dsh = createMockDsh({
     allowed: ['s1'],
@@ -1758,7 +1758,13 @@ async function withManager(fn) {
     playbackCompletedGraceMs: 60_000,
     disposeDrainMs: 800,
     // Keep the real default 10s/30s/120s/15s out of the test loop only.
-    dispatchWatchdog: { graceMs: 60, cooldownMs: 150, recentTaskWindowMs: 2_000, delegationLookbackMs: 400 },
+    dispatchWatchdog: {
+      graceMs: 60,
+      cooldownMs: 150,
+      recentTaskWindowMs: 2_000,
+      delegationLookbackMs: 400,
+      ...(overrides.dispatchWatchdog ?? {}),
+    },
   });
   try {
     await manager.ensureReady();
@@ -1796,8 +1802,35 @@ function delegationCreated(conn, id) {
   });
 }
 
+/**
+ * Create a REAL task inside this manager instance: the frame (watchdog
+ * evidence) plus the connection event the delegation layer listens to. Needs
+ * a selected target, otherwise the delegation is failed immediately.
+ */
+function realDelegation(conn, id) {
+  delegationCreated(conn, id);
+  conn.emit('delegation-created', {
+    event_id: `evt_${id}`,
+    delegation: { id, target: 'client', type: 'delegation' },
+    purpose: 'task',
+    objective: 'mock objective',
+  });
+}
+
 function reminderCount(conn) {
   return conn.commentary.filter(REMINDER_FILTER).length;
+}
+
+/** Task id the manager created in memory (and persisted) for one delegation. */
+async function taskIdFor(store, delegationId) {
+  let taskId;
+  await waitUntil(async () => {
+    const task = (await store.list()).find((entry) => entry.delegationId === delegationId);
+    if (task === undefined) return false;
+    taskId = task.taskId;
+    return true;
+  }, { timeoutMs: 3000, intervalMs: 5 });
+  return taskId;
 }
 
 test('integration: promise with no delegation -> the existing unbound commentary path receives the factual reminder (Outbox untouched); a prior read-only query tool call does not suppress it', async () => {
@@ -1895,32 +1928,36 @@ test('integration: task-control calls count only on success - a failed update st
   });
   // Successful cancel of a queued task: ok:true counts as one backend action
   // and resolves an explicit N=1 promise (no reminder).
-  await withManager(async ({ conn, store }) => {
-    const now = Date.now();
-    await store.upsert({
-      taskId: 'vt-watchdog-cancel-1',
-      delegationId: 'dlg_watchdog_cancel_1',
-      targetSessionId: 's1',
-      targetTitle: '测试会话',
-      objective: 'mock objective',
-      status: 'queued',
-      createdAt: now,
-      updatedAt: now,
-      progress: [],
-    });
+  // The task must live in this manager instance (a real delegation-created
+  // frame): `cancelTaskLocally` reports `ambiguous` for records that exist
+  // only in the persisted store. The look-back is 0 so the delegation created
+  // just before the promise does not count as "already dispatched".
+  await withManager(async ({ manager, conn, store }) => {
+    await manager.setCurrentTarget('s1');
+    realDelegation(conn, 'dlg_watchdog_cancel_1');
+    const taskId = await taskIdFor(store, 'dlg_watchdog_cancel_1');
     finalAssistant(conn, '我马上派给后端去取消它。', 'run_watchdog_cancel_ok');
     await delay(5);
     conn.emit('function-call', {
       callId: 'call_cancel_ok_1',
       name: 'concertante_voice_task_cancel',
-      arguments: JSON.stringify({ taskId: 'vt-watchdog-cancel-1' }),
+      arguments: JSON.stringify({ taskId }),
       responseId: 'run_watchdog_cancel_ok',
     });
     await waitUntil(() => conn.submitted.length >= 1, { timeoutMs: 3000, intervalMs: 5 });
-    assert.match(conn.submitted[0].output, /^已取消/);
+    // Wait until the task really reaches its terminal state in the store, so
+    // the output assertion below proves a confirmed cancellation (not merely
+    // "cancel requested / not yet confirmed").
+    await waitUntil(async () => {
+      const task = (await store.list()).find((entry) => entry.taskId === taskId);
+      return task?.status === 'cancelled';
+    }, { timeoutMs: 3000, intervalMs: 5 });
+    const output = conn.submitted[0].output;
+    assert.match(output, /^已取消/, output);
+    assert.doesNotMatch(output, /尚未确认/, output);
     await delay(250);
     assert.equal(reminderCount(conn), 0, 'a successful cancel fulfills the explicit promise');
-  });
+  }, { dispatchWatchdog: { delegationLookbackMs: 0 } });
 });
 
 /** Deliver one finalized USER transcript turn through the normal inbound frame path. */
@@ -1960,32 +1997,29 @@ test('integration: finalized user supplement with active-task evidence arms and 
 });
 
 test('integration: user supplement is resolved by a successful cancel, but a failed update or a tasks-list query does not resolve it', async () => {
-  // Successful cancel on a queued task -> resolved, no supplement reminder.
-  await withManager(async ({ conn, store }) => {
-    const now = Date.now();
-    await store.upsert({
-      taskId: 'vt-watchdog-supp-cancel-1',
-      delegationId: 'dlg_watchdog_supp_cancel_1',
-      targetSessionId: 's1',
-      targetTitle: '测试会话',
-      objective: 'mock objective',
-      status: 'queued',
-      createdAt: now,
-      updatedAt: now,
-      progress: [],
-    });
-    delegationCreated(conn, 'dlg_watchdog_supp_cancel_2');
+  // Successful cancel of a task this instance really owns -> resolved, no
+  // supplement reminder.
+  await withManager(async ({ manager, conn, store }) => {
+    await manager.setCurrentTarget('s1');
+    realDelegation(conn, 'dlg_watchdog_supp_cancel_2');
+    const taskId = await taskIdFor(store, 'dlg_watchdog_supp_cancel_2');
     await delay(5);
     finalUser(conn, '让他顺便关注一下航班', 'u-supp-cancel');
     await delay(5);
     conn.emit('function-call', {
       callId: 'call_supp_cancel_1',
       name: 'concertante_voice_task_cancel',
-      arguments: JSON.stringify({ taskId: 'vt-watchdog-supp-cancel-1' }),
+      arguments: JSON.stringify({ taskId }),
       responseId: 'run_supp_cancel',
     });
     await waitUntil(() => conn.submitted.length >= 1, { timeoutMs: 3000, intervalMs: 5 });
-    assert.match(conn.submitted[0].output, /^已取消/);
+    await waitUntil(async () => {
+      const task = (await store.list()).find((entry) => entry.taskId === taskId);
+      return task?.status === 'cancelled';
+    }, { timeoutMs: 3000, intervalMs: 5 });
+    const output = conn.submitted[0].output;
+    assert.match(output, /^已取消/, output);
+    assert.doesNotMatch(output, /尚未确认/, output);
     await delay(250);
     assert.equal(conn.commentary.filter(SUPPLEMENT_FILTER).length, 0, 'a successful cancel resolves the supplement');
   });
@@ -2024,4 +2058,38 @@ test('integration: user supplement is resolved by a successful cancel, but a fai
     await delay(200);
     assert.equal(conn.commentary.filter(SUPPLEMENT_FILTER).length, 1, 'a tasks query never resolves a supplement');
   });
+});
+
+test('state machine: instance-level looseVerbsEnabled overrides the module switch (true on / false off / undefined follows module)', () => {
+  const sentence = '好的，我这就设上提醒。';
+  assert.equal(WATCHDOG_LOOSE_VERBS_ENABLED, false, 'module loose-verbs switch defaults to off');
+
+  // Module off + instance true: the loose hit arms and reminds.
+  {
+    const { watchdog, clock, reminders } = createHarness({ looseVerbsEnabled: true });
+    const decision = watchdog.noteAssistantFinal(sentence, 0);
+    assert.equal(decision?.armed, true);
+    clock.advanceTo(10_000);
+    assert.equal(reminders.length, 1);
+  }
+  // Module off + instance omitted: follows the module switch (strict only).
+  {
+    const { watchdog, clock, reminders } = createHarness();
+    assert.equal(watchdog.noteAssistantFinal(sentence, 0), undefined);
+    clock.advanceTo(10_000);
+    assert.equal(reminders.length, 0);
+  }
+  // Module on + instance false: loose screening stays off for this instance.
+  setWatchdogLooseVerbsEnabled(true);
+  try {
+    const disabled = createHarness({ looseVerbsEnabled: false });
+    assert.equal(disabled.watchdog.noteAssistantFinal(sentence, 0), undefined);
+    disabled.clock.advanceTo(10_000);
+    assert.equal(disabled.reminders.length, 0);
+    // Module on + instance omitted: follows the module switch (loose hit arms).
+    const inherited = createHarness();
+    assert.equal(inherited.watchdog.noteAssistantFinal(sentence, 0)?.armed, true);
+  } finally {
+    setWatchdogLooseVerbsEnabled(false);
+  }
 });

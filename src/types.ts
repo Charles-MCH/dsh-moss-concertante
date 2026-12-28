@@ -123,6 +123,23 @@ export interface PluginSettings {
    * `'default'` never touches the permission port.
    */
   sessionCreatePermission: SessionCreatePermissionMode;
+  /**
+   * LLM review settings shared by the two review features (dispatch watchdog
+   * review and pre-voice dedup/summary filtering). This only stores the
+   * owner's choice; the features are wired in later.
+   */
+  llmReview: LlmReviewSettings;
+}
+
+/** Review model backend for `settings.llmReview.model`. */
+export type LlmReviewModel = 'moss' | 'dsh-auxiliary';
+/** Per-feature switch for `settings.llmReview.watchdog` / `.prevoice`. */
+export type LlmReviewMode = 'off' | 'shadow' | 'on';
+/** See {@link PluginSettings.llmReview}. */
+export interface LlmReviewSettings {
+  model: LlmReviewModel;
+  watchdog: LlmReviewMode;
+  prevoice: LlmReviewMode;
 }
 
 /** See {@link PluginSettings.sessionCreatePermission}. */
@@ -206,6 +223,7 @@ export const DEFAULT_SETTINGS: PluginSettings = deepFreeze({
   credentials: {},
   directTools: DEFAULT_DIRECT_TOOL_SETTINGS,
   sessionCreatePermission: 'auto',
+  llmReview: { model: 'moss', watchdog: 'off', prevoice: 'off' },
 });
 
 /** MOSS protocol constants. */

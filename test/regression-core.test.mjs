@@ -2877,7 +2877,7 @@ test('P2 manager routing: Timeline receipts append the dedupe hint, stay silent 
         lastSpokenAt = undefined;
         assert.equal(manager.reportTimelineProgress('[Timeline] 任务「检查日志」状态：active→done'), true);
         let call = calls.at(-1);
-        assert.deepEqual(call.options, { spoken: true, priority: false }, 'no recent spoken progress -> automatic receipt is spoken, never priority');
+        assert.deepEqual(call.options, { spoken: true, priority: false, bypassPreVoice: true }, 'no recent spoken progress -> automatic receipt is spoken, never priority');
         assert.equal(call.text, `[Timeline] 任务「检查日志」状态：active→done${TIMELINE_RECEIPT_DEDUPE_HINT}`);
         assert.equal(task.progress.at(-1).source, 'timeline', 'the source attribution stays timeline');
         assert.equal(task.progress.at(-1).text, call.text);
@@ -2886,7 +2886,7 @@ test('P2 manager routing: Timeline receipts append the dedupe hint, stay silent 
         lastSpokenAt = clock - (AUTO_RECEIPT_SPOKEN_GAP_MS - 1);
         assert.equal(manager.reportTimelineProgress('[Timeline] 任务「检查日志」状态：pending→active'), true);
         call = calls.at(-1);
-        assert.deepEqual(call.options, { spoken: false, priority: false }, 'recent spoken progress -> automatic receipt stays silent');
+        assert.deepEqual(call.options, { spoken: false, priority: false, bypassPreVoice: true }, 'recent spoken progress -> automatic receipt stays silent');
         assert.ok(call.text.endsWith(TIMELINE_RECEIPT_DEDUPE_HINT));
         assert.match(call.text, /pending→active/);
         assert.equal(task.progress.at(-1).source, 'timeline');
@@ -2896,7 +2896,7 @@ test('P2 manager routing: Timeline receipts append the dedupe hint, stay silent 
         lastSpokenAt = clock - AUTO_RECEIPT_SPOKEN_GAP_MS;
         assert.equal(manager.reportTimelineProgress('[Timeline] 新增任务「运行回归测试」（pending）'), true);
         call = calls.at(-1);
-        assert.deepEqual(call.options, { spoken: true, priority: false });
+        assert.deepEqual(call.options, { spoken: true, priority: false, bypassPreVoice: true });
         assert.ok(call.text.endsWith(TIMELINE_RECEIPT_DEDUPE_HINT));
         assert.equal(task.progress.at(-1).source, 'timeline');
 
@@ -2905,7 +2905,7 @@ test('P2 manager routing: Timeline receipts append the dedupe hint, stay silent 
         lastSpokenAt = clock - 1;
         assert.equal(manager.reportTimelineProgress('[Timeline] 任务「运行回归测试」状态：pending→active'), true);
         call = calls.at(-1);
-        assert.deepEqual(call.options, { spoken: false, priority: false });
+        assert.deepEqual(call.options, { spoken: false, priority: false, bypassPreVoice: true });
         assert.ok(call.text.endsWith(TIMELINE_RECEIPT_DEDUPE_HINT));
         assert.equal(task.progress.at(-1).source, 'timeline');
 
@@ -2919,7 +2919,7 @@ test('P2 manager routing: Timeline receipts append the dedupe hint, stay silent 
         const longReceipt = `[Timeline] ${'长'.repeat(2500)}`;
         assert.equal(manager.reportTimelineProgress(longReceipt), true);
         call = calls.at(-1);
-        assert.deepEqual(call.options, { spoken: true, priority: false });
+        assert.deepEqual(call.options, { spoken: true, priority: false, bypassPreVoice: true });
         assert.ok(call.text.startsWith('[Timeline] 长'));
         assert.ok(call.text.endsWith(TIMELINE_RECEIPT_DEDUPE_HINT), 'the dedupe hint survives clamping');
         assert.ok(Array.from(call.text).length <= 2000, `receipt stays within the append budget, got ${Array.from(call.text).length}`);

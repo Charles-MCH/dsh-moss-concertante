@@ -196,10 +196,13 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
 
   // MOSS direct tools: expose the manager's own dedicated-Agent catalog to the
   // read-only `directTools.catalog` RPC endpoint.
-  const manager: GlobalVoiceManager = new GlobalVoiceManager({
+  // `managerOptions` is the exact object the manager keeps as `this.options`;
+  // the auxiliary-review slot is attached to it later (async lazy import).
+  const managerOptions: GlobalVoiceManagerOptions = {
     ...options,
     directToolsCatalog: () => manager.directToolsCatalog(),
-  });
+  };
+  const manager: GlobalVoiceManager = new GlobalVoiceManager(managerOptions);
 
   // Read-only voice activity (contract v1): in-process Cordis service facade
   // and the owner-only SSE transport. Both are strictly read-only and own no
@@ -231,6 +234,36 @@ export function apply(ctx: any, config?: unknown): GlobalVoiceManager {
   // bind failure degrades to desktop-only instead of breaking plugin load.
   let gateway: RemoteGateway | null = null;
   let disposed = false;
+  // Optional DSH auxiliary-model task slot for the `dsh-auxiliary` review
+  // model. `@deepseek-ai/dsh-auxiliary-model` is an optional peer and is NOT
+  // in the static `inject` list, so its import/resolution happens lazily here:
+  // a missing package or service only degrades the review-model capability
+  // (the watchdog/pre-voice paths keep their rule fallback) and never blocks
+  // plugin load. The variable specifier keeps tsc from resolving the package.
+  void (async () => {
+    try {
+      const spec = '@deepseek-ai/dsh-auxiliary-model';
+      const mod: any = await import(spec);
+      if (disposed) return;
+      const bindSlot = mod?.default?.bindSlot;
+      if (typeof bindSlot !== 'function') {
+        ctx.logger?.debug?.(`[${PLUGIN_NAME}] @deepseek-ai/dsh-auxiliary-model bindSlot is unavailable; the DSH auxiliary review model is disabled`);
+        return;
+      }
+      const slot = bindSlot(ctx, {
+        id: 'moss-voice-review',
+        defaultModel: 'auxiliary',
+        defaultEffort: 'inherit',
+        label: { zh: 'MOSS 语音审核', en: 'MOSS voice review' },
+        notice: 'history',
+      });
+      if (slot !== null && slot !== undefined && typeof slot.resolve === 'function') {
+        managerOptions.auxiliaryReviewSlot = slot;
+      }
+    } catch (error) {
+      ctx.logger?.debug?.(`[${PLUGIN_NAME}] @deepseek-ai/dsh-auxiliary-model is unavailable; the DSH auxiliary review model is disabled`, error);
+    }
+  })();
   const startGateway = async (): Promise<void> => {
     let candidate: RemoteGateway | null = null;
     try {

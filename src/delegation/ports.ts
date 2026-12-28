@@ -226,6 +226,13 @@ export interface ProgressOptions {
   noticeKey?: string;
   /** Semantic category of an interactive notice (host routing/dedupe hint). */
   noticeKind?: ProgressNoticeKind;
+  /**
+   * Hard bypass of the pre-voice filter for callers whose contract is
+   * synchronous (the Host's Timeline receipt: it relabels the recorded
+   * progress entry and the Timeline tracker checks `=== true` right away).
+   * Such a report keeps the synchronous boolean return path. Default false.
+   */
+  bypassPreVoice?: boolean;
 }
 
 /**
@@ -233,10 +240,16 @@ export interface ProgressOptions {
  *
  * Returns `true` when a frame was accepted (persisted; sent unless the MOSS
  * session was lost), `false` when dropped (empty text, duplicate text for
- * this task, task already terminal/cancelled/disposed). Never throws and
+ * this task, task already terminal/cancelled/disposed). With the pre-voice
+ * filter active (on/shadow) the filtered path may return a Promise resolving
+ * to that boolean; callers that need the outcome must await a thenable
+ * (off and unfiltered paths keep the synchronous boolean). Never throws and
  * never blocks; callers may ignore the return value.
  */
-export type ReportProgress = (text: string, options?: ProgressOptions) => boolean;
+export type ReportProgress = (
+  text: string,
+  options?: ProgressOptions,
+) => boolean | void | Promise<boolean | void>;
 
 export interface ExecutorRunContext {
   /**
@@ -264,6 +277,44 @@ export interface ExecutorRunContext {
 
 export interface ExecutorPort {
   run(task: TaskRecord, context: ExecutorRunContext): MaybePromise<ExecutorOutcome>;
+}
+
+// ---------------------------------------------------------------------------
+// Pre-voice filter port (LLM dedup/summarize before a frame is spoken)
+// ---------------------------------------------------------------------------
+
+/**
+ * One outbound delegation-layer frame offered to the pre-voice filter BEFORE
+ * the 2000-code-point clamp and BEFORE it is written to the Outbox. Approval
+ * and question notices, the one-time "任务已创建" receipt and any standalone
+ * (no delegationId) commentary never become a PreVoiceFrame.
+ */
+export interface PreVoiceFrame {
+  kind: 'final' | 'progress' | 'waiting';
+  status: string;
+  delegationId: string;
+  content: string;
+  targetTitle?: string;
+  targetSessionId?: string;
+}
+
+export type PreVoiceDecision =
+  | { action: 'pass' }
+  | { action: 'drop'; reasonCode: string }
+  | { action: 'rewrite'; content: string; summarized: true }
+  | { action: 'shadow'; would: 'drop' | 'rewrite'; reasonCode: string };
+
+export interface PreVoiceFilterPort {
+  decide(frame: PreVoiceFrame): Promise<PreVoiceDecision>;
+  /** Record what was actually sent, so later decisions can see this task's spoken history. */
+  record(frame: PreVoiceFrame, sentText: string): void;
+  /**
+   * Synchronous enable probe. `true` only for the `on` / `shadow` modes; a
+   * missing probe (or a throwing getMode) counts as disabled. When this is
+   * not strictly `true` the delegation layer keeps the original synchronous
+   * boolean progress path (no Promise is ever created).
+   */
+  enabled?: () => boolean;
 }
 
 // ---------------------------------------------------------------------------

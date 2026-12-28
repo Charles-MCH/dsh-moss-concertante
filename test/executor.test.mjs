@@ -1593,6 +1593,44 @@ test('concertante_backend_report_progress returns accepted:false when the delega
   assert.match(prompt, /concertante_backend_report_progress/);
 });
 
+test('concertante_backend_report_progress awaits a thenable reporter and still requires strict true', async () => {
+  const dsh = createMockDsh(basicOptions());
+  const executor = makeExecutor(dsh);
+  const agent = dsh.agent('s1');
+  const invokeResults = [];
+  const seen = [];
+  dsh.onPrompt(async ({ sessionId, requestId }) => {
+    const turn = dsh.startTurn(sessionId, { rpcId: requestId });
+    invokeResults.push(await dsh.tools.invoke(agent, VOICE_PROGRESS_TOOL_NAME, { text: '异步接受' }));
+    invokeResults.push(await dsh.tools.invoke(agent, VOICE_PROGRESS_TOOL_NAME, { text: '异步拒绝' }));
+    invokeResults.push(await dsh.tools.invoke(agent, VOICE_PROGRESS_TOOL_NAME, { text: '异步抛错' }));
+    dsh.userMessage(sessionId, { rpcId: requestId });
+    dsh.assistantMessage(sessionId, { turn, text: '完成' });
+    dsh.endTurn(sessionId, { turn });
+  });
+  const task = dsh.newTask({ targetSessionId: 's1', targetTitle: '修复登录', objective: '任务' });
+  const rec = dsh.runRecorder();
+  rec.options.reportProgress = (text, options) => {
+    seen.push({ text, options });
+    return Promise.resolve().then(() => {
+      if (text.endsWith('异步接受')) return true;
+      if (text.endsWith('异步拒绝')) return false;
+      throw new Error('async reporter boom');
+    });
+  };
+  const res = await executor.run(task, rec.options);
+  assert.equal(res.status, 'completed');
+  assert.deepEqual(invokeResults[0], { ok: true, value: { accepted: true } });
+  assert.equal(invokeResults[1].ok, true);
+  assert.equal(invokeResults[1].value.accepted, false);
+  assert.match(invokeResults[1].value.reason, /未被接受/);
+  assert.equal(invokeResults[2].ok, true);
+  assert.equal(invokeResults[2].value.accepted, false);
+  assert.match(invokeResults[2].value.reason, /async reporter boom/);
+  assert.equal(seen.length, 3);
+  assert.equal(seen[0].options.spoken, true);
+});
+
 test('progress tool disposal removes registration, inclusion and guard; executors without tool ports still run', async () => {
   const dsh = createMockDsh(basicOptions());
   const executor = makeExecutor(dsh);

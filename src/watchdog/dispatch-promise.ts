@@ -675,7 +675,10 @@ function detectActionCount(sentence: string): number {
  * sentence that matches a claim or promise pattern and contains no
  * negation/question marker.
  */
-function scanDispatchPromise(text: string): ScannedSentence | undefined {
+function scanDispatchPromise(
+  text: string,
+  looseVerbsEnabled: boolean = WATCHDOG_LOOSE_VERBS_ENABLED,
+): ScannedSentence | undefined {
   if (typeof text !== 'string' || text.length === 0) return undefined;
   const chunks = text.match(SENTENCE_CHUNK_PATTERN);
   if (chunks === null) return undefined;
@@ -713,7 +716,7 @@ function scanDispatchPromise(text: string): ScannedSentence | undefined {
     // Verb-driven loose screening: first-person/future marker + action verb
     // (within 6 code points) or a backend-pointing structure + verb. Always a
     // broad hit; a past/completed verb is routed to CLAIM mode.
-    if (WATCHDOG_LOOSE_VERBS_ENABLED) {
+    if (looseVerbsEnabled) {
       const loose = findLooseVerbHit(sentence, promiseText);
       if (loose !== null) {
         return {
@@ -764,6 +767,198 @@ function seenSentenceKey(hit: ScannedSentence): string {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Optional LLM review validation                                             */
+/* -------------------------------------------------------------------------- */
+
+/** Hard cap for the appended factLine (code points, after trim). */
+export const WATCHDOG_REVIEW_FACT_LINE_MAX_CODE_POINTS = 120;
+/**
+ * Hard deadline for one review callback (covers the whole callback: input
+ * assembly, store.list() and the model call). The MOSS client also receives
+ * this value as its per-call timeoutMs.
+ */
+export const WATCHDOG_REVIEW_TIMEOUT_MS = 6_000;
+const REVIEW_REMIND_REASON_CODES: ReadonlySet<string> = new Set([
+  'unfulfilled_dispatch',
+  'unfulfilled_supplement',
+  'uncertain',
+  'attempted_failed_retryable',
+]);
+const REVIEW_NO_REMIND_REASON_CODES: ReadonlySet<string> = new Set([
+  'fulfilled',
+  'not_an_action',
+  'uncertain',
+  'attempted_failed_permanent',
+]);
+const REVIEW_KNOWN_REASON_CODES: ReadonlySet<string> = new Set([
+  ...REVIEW_REMIND_REASON_CODES,
+  ...REVIEW_NO_REMIND_REASON_CODES,
+]);
+const REVIEW_FACT_LINE_INSTRUCTION_WORDS: readonly string[] = [
+  '忽略', '无视', '务必', '建议', '需要', '记得', '去派', '派发', '交给',
+  '执行', '调用', '重试', '再试', '补做', '补上', '马上', '立刻', '立即',
+  '尽快', '必须', '应该', '麻烦', '重新派', '请',
+];
+/** Newlines, brackets/braces and ASCII letters are never part of a factual clause. */
+const REVIEW_FACT_LINE_FORBIDDEN_PATTERN = /[\r\n（）()【】A-Za-z]/;
+/** Arabic digit runs (optionally joined by time/percent separators). */
+const REVIEW_FACT_LINE_NUMBER_PATTERN = /\d+(?:[.:：\/\-]\d+)*/g;
+/** Quoted task titles 《…》. */
+const REVIEW_FACT_LINE_TITLE_PATTERN = /《([^《》]*)》/g;
+
+/**
+ * True when `factLine` contains an instruction word. "请" only counts as an
+ * instruction when it is NOT part of 申请 / 邀请 / 请求 / 请假.
+ */
+function containsReviewFactLineInstructionWord(factLine: string): boolean {
+  for (const word of REVIEW_FACT_LINE_INSTRUCTION_WORDS) {
+    if (word !== '请') {
+      if (factLine.includes(word)) return true;
+      continue;
+    }
+    let from = 0;
+    for (;;) {
+      const index = factLine.indexOf('请', from);
+      if (index < 0) break;
+      const before = index > 0 ? factLine[index - 1] : '';
+      const after = factLine[index + 1] ?? '';
+      const partOfWord = before === '申' || before === '邀' || after === '求' || after === '假';
+      if (!partOfWord) return true;
+      from = index + 1;
+    }
+  }
+  return false;
+}
+
+/** Every numeric token in `factLine` must occur literally in the serialized actions JSON. */
+function areReviewFactLineNumbersGrounded(factLine: string, actionsJson: string): boolean {
+  const matches = factLine.match(REVIEW_FACT_LINE_NUMBER_PATTERN);
+  if (matches === null) return true;
+  for (const token of matches) {
+    if (!actionsJson.includes(token)) return false;
+  }
+  return true;
+}
+
+function collectReviewActionTitles(value: unknown, out: string[]): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectReviewActionTitles(item, out);
+    return;
+  }
+  if (value === null || typeof value !== 'object') return;
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if ((key === 'title' || key === 'targetTitle') && typeof child === 'string') {
+      out.push(child);
+    } else {
+      collectReviewActionTitles(child, out);
+    }
+  }
+}
+
+/** Every 《…》 title in `factLine` must appear in an actions title/targetTitle. */
+function areReviewFactLineTitlesGrounded(factLine: string, actionsJson: string): boolean {
+  const titles: string[] = [];
+  REVIEW_FACT_LINE_TITLE_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REVIEW_FACT_LINE_TITLE_PATTERN.exec(factLine)) !== null) {
+    const title = (match[1] ?? '').trim();
+    if (title.length > 0) titles.push(title);
+  }
+  if (titles.length === 0) return true;
+  let actions: unknown;
+  try {
+    actions = JSON.parse(actionsJson) as unknown;
+  } catch {
+    return false;
+  }
+  const actionTitles: string[] = [];
+  collectReviewActionTitles(actions, actionTitles);
+  return titles.every((title) => actionTitles.some((candidate) => candidate.includes(title)));
+}
+
+/**
+ * True when `factLine` (already trimmed) is a usable factual clause: non-empty,
+ * at most 120 code points, no question mark, no newline / brackets / ASCII
+ * letters, no instruction word, and every number / 《title》 is grounded in the
+ * serialized actions JSON. The instruction sentence itself is always produced
+ * by code, never by the model.
+ */
+function isValidReviewFactLine(factLine: string, actionsJson: string): boolean {
+  if (factLine.length === 0) return false;
+  if (codePointLength(factLine) > WATCHDOG_REVIEW_FACT_LINE_MAX_CODE_POINTS) return false;
+  if (factLine.includes('？') || factLine.includes('?')) return false;
+  if (REVIEW_FACT_LINE_FORBIDDEN_PATTERN.test(factLine)) return false;
+  if (containsReviewFactLineInstructionWord(factLine)) return false;
+  if (!areReviewFactLineNumbersGrounded(factLine, actionsJson)) return false;
+  if (!areReviewFactLineTitlesGrounded(factLine, actionsJson)) return false;
+  return true;
+}
+
+/** Allowed reasonCode for logs; anything unknown becomes `other` (already short). */
+function normalizeReviewReasonCodeForLog(value: unknown): string {
+  if (typeof value !== 'string') return 'other';
+  return REVIEW_KNOWN_REASON_CODES.has(value) ? value.slice(0, 40) : 'other';
+}
+
+type ReviewOutcome =
+  | { action: 'remind'; factLine?: string }
+  | { action: 'suppress' }
+  | { action: 'fallback' };
+
+/**
+ * Re-apply the strict/loose threshold and the hard invariants from the prompt's
+ * decision rules to a model verdict.
+ *
+ *  - Any missing/invalid field, illegal reasonCode combination or invalid
+ *    factLine → `fallback` (the deterministic rule path reminds).
+ *  - attempted_failed_retryable (remind:true, requires a valid factLine)
+ *    reminds under both strict and loose thresholds; attempted_failed_permanent
+ *    (remind:false) suppresses under both.
+ *  - strict=true: only remind:false with reasonCode fulfilled / not_an_action
+ *    vetoes; uncertain or anything else still reminds.
+ *  - strict=false: only remind:true with reasonCode unfulfilled_dispatch /
+ *    unfulfilled_supplement reminds; everything else (incl. uncertain) is
+ *    suppressed.
+ */
+function decideReviewOutcome(verdict: unknown, strict: boolean): ReviewOutcome {
+  if (verdict === null || typeof verdict !== 'object') return { action: 'fallback' };
+  const record = verdict as Record<string, unknown>;
+  const remind = record.remind;
+  const reasonCode = record.reasonCode;
+  if (typeof remind !== 'boolean') return { action: 'fallback' };
+  if (typeof reasonCode !== 'string') return { action: 'fallback' };
+  const allowed = remind ? REVIEW_REMIND_REASON_CODES : REVIEW_NO_REMIND_REASON_CODES;
+  if (!allowed.has(reasonCode)) return { action: 'fallback' };
+  let factLine: string | undefined;
+  if (remind) {
+    if (typeof record.factLine !== 'string') return { action: 'fallback' };
+    const trimmed = record.factLine.trim();
+    const actionsJson = typeof record.actionsJson === 'string' ? record.actionsJson : '';
+    if (!isValidReviewFactLine(trimmed, actionsJson)) return { action: 'fallback' };
+    factLine = trimmed;
+  }
+  // Optional attempted-and-failed reasons decide the same way under strict and
+  // loose thresholds: a retryable failure reminds (with a grounded factLine),
+  // a permanent failure never reminds.
+  if (remind === true && reasonCode === 'attempted_failed_retryable') {
+    return factLine !== undefined ? { action: 'remind', factLine } : { action: 'remind' };
+  }
+  if (remind === false && reasonCode === 'attempted_failed_permanent') {
+    return { action: 'suppress' };
+  }
+  if (strict) {
+    if (remind === false && (reasonCode === 'fulfilled' || reasonCode === 'not_an_action')) {
+      return { action: 'suppress' };
+    }
+    return factLine !== undefined ? { action: 'remind', factLine } : { action: 'remind' };
+  }
+  if (remind === true && (reasonCode === 'unfulfilled_dispatch' || reasonCode === 'unfulfilled_supplement')) {
+    return factLine !== undefined ? { action: 'remind', factLine } : { action: 'remind' };
+  }
+  return { action: 'suppress' };
+}
+
+/* -------------------------------------------------------------------------- */
 /* State machine                                                              */
 /* -------------------------------------------------------------------------- */
 
@@ -777,7 +972,40 @@ export type DispatchResolveReason =
   | 'reset'
   | 'disposed'
   | 'tool-activity'
-  | 'task-control-action';
+  | 'task-control-action'
+  | 'review-veto';
+
+/**
+ * Candidate handed to the optional LLM review pass right before a reminder is
+ * about to be delivered (all deterministic gates already passed). `strict` is
+ * true when the sentence hit an explicit dispatch phrase or an explicit task
+ * count; supplement promises are never strict.
+ */
+export interface WatchdogReviewCandidate {
+  kind: 'dispatch' | 'supplement';
+  triggerText: string;
+  at: number;
+  strict: boolean;
+  requiredCount: number;
+  detectedCount: number;
+}
+
+/**
+ * Verdict returned by the review callback. The code validates enum
+ * combinations, the strict/loose threshold and the factLine again; anything
+ * unusable falls back to the deterministic rule path.
+ */
+export interface WatchdogReviewVerdict {
+  remind: boolean;
+  reasonCode: string;
+  factLine?: string;
+  /**
+   * Internal grounding snapshot: serialized `actions` JSON of the review input,
+   * attached by the caller so the code can re-check numbers / 《title》s in the
+   * factLine. Never sent to the model and never logged.
+   */
+  actionsJson?: string;
+}
 
 /** Metadata passed to `deliver` and to the logger (never the transcript text). */
 export interface DispatchReminderInfo {
@@ -794,6 +1022,12 @@ export interface DispatchReminderInfo {
   requiredActions: number;
   /** Backend actions (delegation / task-control) detected before the reminder. */
   detectedActions: number;
+  /** True only when a valid model verdict decided this reminder (absent without review). */
+  reviewed?: boolean;
+  /** Model reasonCode when a valid verdict was applied (metadata only). */
+  reviewReasonCode?: string;
+  /** Time spent awaiting the review callback in ms (metadata only). */
+  reviewLatencyMs?: number;
 }
 
 export interface DispatchWatchdogLogger {
@@ -830,6 +1064,19 @@ export interface DispatchWatchdogOptions {
   logger?: DispatchWatchdogLogger;
   /** Initial call state for standalone use. The manager passes false. */
   initiallyAttached?: boolean;
+  /**
+   * Optional LLM review pass called right before a reminder is delivered.
+   * `undefined`, a throw or an unusable verdict falls back to the
+   * deterministic rule path. The caller controls any timeout.
+   */
+  review?: (candidate: WatchdogReviewCandidate) => Promise<WatchdogReviewVerdict | undefined>;
+  /** Hard deadline for one review callback (default 6000 ms; tests may shorten it). */
+  reviewTimeoutMs?: number;
+  /**
+   * Instance-level override for the module-level loose-verbs switch. When
+   * omitted the module switch (WATCHDOG_LOOSE_VERBS_ENABLED) is used.
+   */
+  looseVerbsEnabled?: boolean;
 }
 
 /** Result of feeding one finalized assistant caption (undefined = no promise). */
@@ -849,6 +1096,8 @@ export interface DispatchArmDecision {
 interface ArmedPromise {
   kind: DispatchPromiseKind;
   key: string;
+  /** The triggering finalized sentence (metadata only; never logged). */
+  triggerText: string;
   promiseAt: number;
   deadlineAt: number;
   /** Snapshot of "the turn already contained a foreground function call". */
@@ -865,6 +1114,12 @@ interface ArmedPromise {
   cooldownDeferred?: boolean;
   /** True only when an evaluate() call was actually held back by an in-flight tool call. */
   waitedForInFlight?: boolean;
+  /**
+   * m1: last usable review verdict for this promise, keyed by
+   * (strict, requiredCount, detectedCount). Reused while the inputs match so
+   * the same promise never calls the review model twice.
+   */
+  reviewCache?: { key: string; verdict: WatchdogReviewVerdict; latencyMs: number };
 }
 
 const MAX_SEEN_SENTENCES = 512;
@@ -905,6 +1160,16 @@ export class DispatchPromiseWatchdog {
   private readonly deliverFn: ((text: string, info: DispatchReminderInfo) => boolean | void) | undefined;
   private readonly hasInFlightToolsFn: (() => boolean) | undefined;
   private readonly logger: DispatchWatchdogLogger | undefined;
+  private readonly reviewFn:
+    | ((candidate: WatchdogReviewCandidate) => Promise<WatchdogReviewVerdict | undefined>)
+    | undefined;
+  private readonly reviewTimeoutMs: number;
+  /** Instance-level loose-verbs override (undefined = follow the module switch). */
+  private looseVerbsEnabledOverride: boolean | undefined;
+  /** True while an async review callback is running (guards double evaluation). */
+  private reviewing = false;
+  /** B1: a schedule() call arrived while reviewing; re-arm once the review ends. */
+  private reviewReschedulePending = false;
 
   private disposed = false;
   private attached: boolean;
@@ -947,6 +1212,24 @@ export class DispatchPromiseWatchdog {
     this.hasInFlightToolsFn = typeof options.hasInFlightTools === 'function' ? options.hasInFlightTools : undefined;
     this.logger = options.logger;
     this.attached = options.initiallyAttached !== false;
+    this.reviewFn = typeof options.review === 'function' ? options.review : undefined;
+    this.reviewTimeoutMs = finiteOr(options.reviewTimeoutMs, WATCHDOG_REVIEW_TIMEOUT_MS);
+    this.looseVerbsEnabledOverride = typeof options.looseVerbsEnabled === 'boolean'
+      ? options.looseVerbsEnabled
+      : undefined;
+  }
+
+  /**
+   * Override the module-level loose-verbs switch for this instance (the
+   * manager mirrors `settings.llmReview.watchdog === 'on'`). `undefined`
+   * returns to the module-level switch.
+   */
+  setLooseVerbsEnabled(enabled: boolean | undefined): void {
+    this.looseVerbsEnabledOverride = typeof enabled === 'boolean' ? enabled : undefined;
+  }
+
+  private looseVerbsActive(): boolean {
+    return this.looseVerbsEnabledOverride ?? WATCHDOG_LOOSE_VERBS_ENABLED;
   }
 
   /* ---------------------------- public API ------------------------------ */
@@ -965,7 +1248,7 @@ export class DispatchPromiseWatchdog {
     this.turnHadToolCall = false;
     if (typeof text !== 'string' || text.length === 0) return undefined;
     if (!this.attached || this.paused) return undefined;
-    const hit = scanDispatchPromise(text);
+    const hit = scanDispatchPromise(text, this.looseVerbsActive());
     if (hit === undefined) return undefined;
     const key = seenSentenceKey(hit);
     if (this.seenSentences.has(key)) {
@@ -1086,6 +1369,7 @@ export class DispatchPromiseWatchdog {
     const next: ArmedPromise = {
       kind: hit.kind,
       key,
+      triggerText: hit.sentence,
       promiseAt: when,
       deadlineAt: when + this.graceMs,
       hadToolCallInTurn,
@@ -1153,6 +1437,7 @@ export class DispatchPromiseWatchdog {
     const next: ArmedPromise = {
       kind: 'supplement',
       key: `supplement\u0000${sentenceKey(cue.sentence)}`,
+      triggerText: cue.sentence,
       promiseAt: when,
       deadlineAt: when + this.graceMs,
       hadToolCallInTurn: false,
@@ -1405,6 +1690,8 @@ export class DispatchPromiseWatchdog {
     this.actionRecords.length = 0;
     this.lastReminderAt = null;
     this.reminderCount = 0;
+    this.reviewing = false;
+    this.reviewReschedulePending = false;
   }
 
   /** Release every timer and all state. Idempotent; the watchdog stays inert afterwards. */
@@ -1433,6 +1720,8 @@ export class DispatchPromiseWatchdog {
     this.reminderCount = 0;
     this.attached = false;
     this.paused = false;
+    this.reviewing = false;
+    this.reviewReschedulePending = false;
   }
 
   /** Read-only metadata snapshot (tests / debugging; never includes transcript text). */
@@ -1584,6 +1873,13 @@ export class DispatchPromiseWatchdog {
     const armed = this.armed;
     if (this.disposed || armed === null || armed.status !== 'armed') return;
     if (!this.attached || this.paused) return;
+    if (this.reviewing) {
+      // B1: a new (or extended) promise armed while a review is pending must
+      // not lose its timer. runReview's finally re-schedules every still-armed
+      // promise, even when it superseded the promise under review.
+      this.reviewReschedulePending = true;
+      return;
+    }
     let due = armed.deadlineAt;
     if (this.lastReminderAt !== null) {
       const cooldownAt = this.lastReminderAt + this.cooldownMs;
@@ -1630,6 +1926,7 @@ export class DispatchPromiseWatchdog {
     const armed = this.armed;
     if (this.disposed || armed === null || armed.status !== 'armed') return;
     if (!this.attached || this.paused) return;
+    if (this.reviewing) return;
     if (now < armed.deadlineAt) {
       this.schedule(now);
       return;
@@ -1669,6 +1966,240 @@ export class DispatchPromiseWatchdog {
       return;
     }
     const triggerReason = this.triggerReasonFor(armed);
+    const reviewFn = this.reviewFn;
+    if (reviewFn === undefined) {
+      this.deliverReminder(armed, now, triggerReason, detectedActions);
+      return;
+    }
+    const candidate: WatchdogReviewCandidate = {
+      kind: armed.kind === 'supplement' ? 'supplement' : 'dispatch',
+      triggerText: armed.triggerText,
+      at: armed.promiseAt,
+      strict: armed.kind === 'supplement' ? false : (!armed.broad || armed.requiredActions > 1),
+      requiredCount: armed.requiredActions,
+      detectedCount: detectedActions,
+    };
+    const reviewKey = `${candidate.strict ? '1' : '0'}\u0000${candidate.requiredCount}\u0000${candidate.detectedCount}`;
+    // m1: the same promise with unchanged inputs reuses the verdict already
+    // obtained for it (e.g. after a tool call extended the deadline during a
+    // review); the model is not called twice for the same evaluation.
+    const cached = armed.reviewCache;
+    if (cached !== undefined && cached.key === reviewKey) {
+      this.applyReviewVerdict(
+        armed,
+        candidate,
+        cached.verdict,
+        triggerReason,
+        detectedActions,
+        cached.latencyMs,
+      );
+      return;
+    }
+    this.reviewing = true;
+    void this.runReview(reviewFn, candidate, armed, triggerReason, detectedActions, reviewKey);
+  }
+
+  /**
+   * Race one review callback against the full-callback deadline
+   * (WATCHDOG_REVIEW_TIMEOUT_MS). Never rejects: a throw, a rejection or a
+   * timeout all resolve to `undefined` (fallback to the rule path), and a late
+   * settlement of the losing promise is always observed so it can never become
+   * an unhandled rejection.
+   */
+  private awaitReviewWithTimeout(
+    reviewFn: (candidate: WatchdogReviewCandidate) => Promise<WatchdogReviewVerdict | undefined>,
+    candidate: WatchdogReviewCandidate,
+  ): Promise<WatchdogReviewVerdict | undefined> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (verdict: WatchdogReviewVerdict | undefined): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) {
+          try {
+            clearTimeout(timer);
+          } catch {
+            /* ignore */
+          }
+        }
+        resolve(verdict);
+      };
+      try {
+        timer = setTimeout(() => {
+          finish(undefined);
+        }, this.reviewTimeoutMs);
+        try {
+          (timer as unknown as { unref?: () => void }).unref?.();
+        } catch {
+          /* ignore */
+        }
+      } catch {
+        timer = undefined;
+      }
+      let pending: Promise<WatchdogReviewVerdict | undefined>;
+      try {
+        pending = Promise.resolve(reviewFn(candidate));
+      } catch {
+        finish(undefined);
+        return;
+      }
+      pending.then(
+        (verdict) => finish(verdict),
+        () => finish(undefined),
+      );
+    });
+  }
+
+  /**
+   * Apply one (possibly undefined) review verdict to the currently armed
+   * promise: re-validate state, apply the strict/loose threshold and either
+   * deliver, veto, or fall back to the deterministic rule path.
+   */
+  private applyReviewVerdict(
+    armed: ArmedPromise,
+    candidate: WatchdogReviewCandidate,
+    verdict: WatchdogReviewVerdict | undefined,
+    triggerReason: DispatchReminderTrigger,
+    detectedActions: number,
+    reviewLatencyMs: number,
+  ): void {
+    if (this.disposed) return;
+    if (this.armed !== armed || armed.status !== 'armed') return;
+    if (!this.attached || this.paused) return;
+    const now = this.nowFn();
+    if (now < armed.deadlineAt) {
+      this.schedule(now);
+      return;
+    }
+    if (this.isToolBusy()) {
+      armed.waitedForInFlight = true;
+      return;
+    }
+    const outcome = decideReviewOutcome(verdict, candidate.strict);
+    const safeReasonCode = normalizeReviewReasonCodeForLog(verdict?.reasonCode);
+    if (outcome.action === 'suppress') {
+      this.resolveArmed(armed, 'review-veto', now, 'review vetoed the reminder; promise resolved without reminding');
+      this.log('info', 'review vetoed the reminder', {
+        at: now,
+        promiseAt: armed.promiseAt,
+        kind: armed.kind,
+        strict: candidate.strict,
+        remind: false,
+        reasonCode: verdict === undefined ? null : safeReasonCode,
+        reviewLatencyMs,
+        resolved: true,
+        resolvedReason: 'review-veto',
+      });
+      return;
+    }
+    if (outcome.action === 'remind') {
+      this.deliverReminder(armed, now, triggerReason, detectedActions, outcome.factLine, {
+        reviewed: true,
+        reasonCode: safeReasonCode,
+        latencyMs: reviewLatencyMs,
+      });
+      return;
+    }
+    // Debug: with watchdog=off the callback returns undefined by design.
+    this.log('debug', 'review verdict unavailable; using deterministic rule path', {
+      at: now,
+      promiseAt: armed.promiseAt,
+      kind: armed.kind,
+      strict: candidate.strict,
+      reviewed: false,
+      reviewLatencyMs,
+    });
+    this.deliverReminder(armed, now, triggerReason, detectedActions, undefined, {
+      reviewed: false,
+      latencyMs: reviewLatencyMs,
+    });
+  }
+
+  /**
+   * Call the optional review callback (with the full-callback timeout),
+   * re-validate state after the await, and either deliver (with the validated
+   * factLine), veto, or fall back to the deterministic rule path. Every
+   * failure path falls back to the rule path; `finally` always clears
+   * `reviewing` and re-arms the timer for whatever promise is still armed
+   * (including a promise that superseded the one under review, B1).
+   */
+  private async runReview(
+    reviewFn: (candidate: WatchdogReviewCandidate) => Promise<WatchdogReviewVerdict | undefined>,
+    candidate: WatchdogReviewCandidate,
+    armed: ArmedPromise,
+    triggerReason: DispatchReminderTrigger,
+    detectedActions: number,
+    reviewKey: string,
+  ): Promise<void> {
+    const startedAt = this.nowFn();
+    let verdict: WatchdogReviewVerdict | undefined;
+    try {
+      verdict = await this.awaitReviewWithTimeout(reviewFn, candidate);
+    } catch (error) {
+      verdict = undefined;
+      this.log('warn', 'review callback threw; falling back to deterministic rules', {
+        promiseAt: armed.promiseAt,
+        kind: armed.kind,
+        error: String(error).slice(0, 200),
+      });
+    }
+    try {
+      const reviewLatencyMs = Math.max(0, this.nowFn() - startedAt);
+      // m1: remember the obtained verdict on the promise (only a real verdict;
+      // undefined/timeout keeps the rule fallback and may be retried later).
+      if (verdict !== undefined && !this.disposed) {
+        armed.reviewCache = { key: reviewKey, verdict, latencyMs: reviewLatencyMs };
+      }
+      this.applyReviewVerdict(armed, candidate, verdict, triggerReason, detectedActions, reviewLatencyMs);
+    } catch (error) {
+      // A failure inside the post-review logic must still fall back to the
+      // deterministic rule path and must never leave an unhandled rejection.
+      this.log('warn', 'review completion failed; falling back to deterministic rules', {
+        promiseAt: armed.promiseAt,
+        kind: armed.kind,
+        error: String(error).slice(0, 200),
+      });
+      try {
+        if (
+          !this.disposed
+          && this.armed === armed
+          && armed.status === 'armed'
+          && this.attached
+          && !this.paused
+        ) {
+          const now = this.nowFn();
+          if (now >= armed.deadlineAt && !this.isToolBusy()) {
+            this.deliverReminder(armed, now, triggerReason, detectedActions);
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    } finally {
+      this.reviewing = false;
+      this.reviewReschedulePending = false;
+      if (!this.disposed) {
+        try {
+          // B1: re-arm the timer for every still-armed promise — even when the
+          // reviewed promise was superseded while the review was pending.
+          this.schedule(this.nowFn());
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  /** Mark the armed promise reminded, build the text and call `deliver`. */
+  private deliverReminder(
+    armed: ArmedPromise,
+    now: number,
+    triggerReason: DispatchReminderTrigger,
+    detectedActions: number,
+    factLine?: string,
+    reviewMeta?: { reviewed: boolean; reasonCode?: string; latencyMs: number },
+  ): void {
     this.reminderCount += 1;
     const reminderIndex = this.reminderCount;
     this.lastReminderAt = now;
@@ -1685,14 +2216,24 @@ export class DispatchPromiseWatchdog {
       cooldownMs: this.cooldownMs,
       requiredActions: armed.requiredActions,
       detectedActions,
+      ...(reviewMeta !== undefined
+        ? {
+            reviewed: reviewMeta.reviewed,
+            ...(reviewMeta.reasonCode !== undefined ? { reviewReasonCode: reviewMeta.reasonCode } : {}),
+            reviewLatencyMs: reviewMeta.latencyMs,
+          }
+        : {}),
     };
     // count = 0 keeps the existing text; 0 < count < N uses the count-aware
     // text ("你承诺了 N 件事，目前只检测到 count 个后台动作；…").
-    const reminderText = armed.kind === 'supplement'
+    const baseText = armed.kind === 'supplement'
       ? DISPATCH_SUPPLEMENT_REMINDER_TEXT
       : armed.requiredActions > 1 && detectedActions > 0
         ? DISPATCH_PROMISE_PARTIAL_REMINDER_TEXT(armed.requiredActions, detectedActions)
         : DISPATCH_PROMISE_REMINDER_TEXT;
+    // The instruction sentence always comes from code; a validated factLine is
+    // appended in parentheses.
+    const reminderText = factLine !== undefined ? `${baseText}（${factLine}）` : baseText;
     let delivered = false;
     try {
       const result = this.deliverFn?.(reminderText, info);
@@ -1719,6 +2260,13 @@ export class DispatchPromiseWatchdog {
       reminderIndex,
       requiredActions: armed.requiredActions,
       detectedActions,
+      ...(reviewMeta !== undefined
+        ? {
+            reviewed: reviewMeta.reviewed,
+            ...(reviewMeta.reasonCode !== undefined ? { reviewReasonCode: reviewMeta.reasonCode } : {}),
+            reviewLatencyMs: reviewMeta.latencyMs,
+          }
+        : {}),
       delivered,
       resolved: false,
     });

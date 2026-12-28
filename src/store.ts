@@ -106,6 +106,10 @@ export const SCENARIO_PRESETS = Object.freeze(['normal', 'eager', 'cautious'] as
 export const WAKE_POLICIES = Object.freeze(['speech', 'none'] as const);
 /** Selectable modes for `sessionCreatePermission` (default `'auto'`). */
 export const SESSION_CREATE_PERMISSION_MODES = Object.freeze(['auto', 'workspace-write', 'default'] as const);
+/** Selectable review model backends for `settings.llmReview.model` (default `'moss'`). */
+export const LLM_REVIEW_MODELS = Object.freeze(['moss', 'dsh-auxiliary'] as const);
+/** Selectable per-feature switches for `settings.llmReview.watchdog` / `.prevoice` (default `'off'`). */
+export const LLM_REVIEW_MODES = Object.freeze(['off', 'shadow', 'on'] as const);
 
 const TASK_STATUSES: readonly TaskStatus[] = [
   'queued',
@@ -578,6 +582,31 @@ export function normalizeSessionCreatePermission(
     : 'auto';
 }
 
+/**
+ * Normalize `llmReview`: any non-object becomes the full default block; a
+ * partial object is merged field-by-field over the defaults and every unknown
+ * / illegal field value falls back to its default (`model: 'moss'`,
+ * `watchdog: 'off'`, `prevoice: 'off'`). This field never rejects a settings
+ * document.
+ */
+export function normalizeLlmReviewSettings(value: unknown): PluginSettings['llmReview'] {
+  const source: UnknownRecord = isRecord(value) ? value : {};
+  return {
+    model:
+      typeof source.model === 'string' && (LLM_REVIEW_MODELS as readonly string[]).includes(source.model)
+        ? (source.model as PluginSettings['llmReview']['model'])
+        : 'moss',
+    watchdog:
+      typeof source.watchdog === 'string' && (LLM_REVIEW_MODES as readonly string[]).includes(source.watchdog)
+        ? (source.watchdog as PluginSettings['llmReview']['watchdog'])
+        : 'off',
+    prevoice:
+      typeof source.prevoice === 'string' && (LLM_REVIEW_MODES as readonly string[]).includes(source.prevoice)
+        ? (source.prevoice as PluginSettings['llmReview']['prevoice'])
+        : 'off',
+  };
+}
+
 function checkNumberRange(value: unknown, field: string, min: number, max: number): void {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
     settingsError(`${field} must be a finite number in ${min}..${max}`);
@@ -715,6 +744,11 @@ export function validateSettings(settings: unknown): void {
   // rejecting the whole document (older files without the field get 'auto').
   settings.sessionCreatePermission = normalizeSessionCreatePermission(settings.sessionCreatePermission);
 
+  // Unknown / illegal values (and non-objects) normalize to the safe defaults
+  // instead of rejecting the whole document; partial objects are filled in
+  // field-by-field.
+  settings.llmReview = normalizeLlmReviewSettings(settings.llmReview);
+
   const credentials = settings.credentials;
   if (!isRecord(credentials)) settingsError('credentials must be an object');
   for (const [key, entry] of Object.entries(credentials)) {
@@ -806,6 +840,10 @@ function normalizeStoredSettings(raw: unknown): PluginSettings {
       raw.sessionCreatePermission === undefined
         ? defaults.sessionCreatePermission
         : (raw.sessionCreatePermission as PluginSettings['sessionCreatePermission']),
+    llmReview:
+      raw.llmReview === undefined
+        ? defaults.llmReview
+        : normalizeLlmReviewSettings(raw.llmReview),
   };
   validateSettings(merged);
   return merged;

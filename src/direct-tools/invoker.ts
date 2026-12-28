@@ -402,7 +402,7 @@ export class DirectToolsInvoker {
             };
           }
           usedAgent = agent;
-          const tools = readService(this.ctx, 'tools');
+          const tools = readService(this.ctx, 'tools', this.logger);
           if (!tools || typeof tools.execute !== 'function') {
             return {
               status: 'agent-unavailable',
@@ -414,7 +414,7 @@ export class DirectToolsInvoker {
           if (typeof tools.get === 'function' && tools.get(entry.name, agent) === undefined) {
             return { status: 'stale', text: DIRECT_TOOLS_STALE_TEXT, mossName: reportedMoss, realName: reportedReal };
           }
-          const agents = readService(this.ctx, 'agents');
+          const agents = readService(this.ctx, 'agents', this.logger);
           const toolName = entry.name;
           const toolArguments = JSON.stringify(parsed.value);
           const executeTask = async (maintenance?: AbortSignal): Promise<any> => {
