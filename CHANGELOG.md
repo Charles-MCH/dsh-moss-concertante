@@ -1,5 +1,35 @@
 # 更新记录
 
+## v0.0.3 — 2026-12-29
+
+### 新增与变更
+
+- **只读语音状态流 v1**：新增进程内 Cordis 服务 `mossConcertanteVoice`、仅限 owner 的 `GET /api/moss-concertante/events` 与需设备令牌鉴权的网关 `GET /events`（SSE）；15 秒心跳、每连接有界队列 64（溢出补最新快照）、设备令牌周期重验与吊销即关；不改变通话、音频与既有端点。
+- **语音直供工具**：设置页新增「语音直供工具」卡片，可勾选 DSH 自带、插件与 MCP 的工具供 MOSS 直接调用（总开关默认关闭）；常见写入、执行与审批类工具被内置排除表硬性排除，其余按风险提示、可自行勾选；专用 Agent 懒创建，独立执行器按 Agent 串行、带总超时与参数政策、先脱敏后截断、诊断仅记元数据；MOSS 的 128 个工具上限中 8 个为语音控制工具，直供最多 120 个；带内置排除、已评审清单与「新出现」标记。
+- **通知入口 `concertante_backend_announce`**：白名单会话可调用该 DSH 工具让 MOSS 口播；带就绪闸门、脱敏、截断、限流、按会话去重、独立队列持久化（rename 对 EPERM/EACCES/EBUSY 有界重试）、通话中即时口播或补播，以及损坏隔离与毒记录逐出。
+- **前台任务取消/更新工具**：新增 `concertante_voice_task_cancel`（取消即时生效；最多等待 3 秒确认到 `cancelled` 才返回“已取消”，超时或未确认时返回“正在停止”；3 秒内若任务以 completed/failed 收尾则返回对应终态文案）与 `concertante_voice_task_update`（补充说明经专用来源类型送入正在进行的那一轮，没有开着的轮则拒绝，排队中的任务并入目标）；工具统一为 `concertante_` 前缀（前台 8 个 `concertante_voice_*`、后台 4 个 `concertante_backend_*`）。
+- **派发承诺看门狗**：助手说完“要派/已派”后 10 秒内没有委派动作时，经不绑定委派的口播通道推一条提示；只认权威 `final`，过去式/疑问句不误判，同一承诺只提醒一次、两次至少间隔 30 秒、无每通电话上限。新增用户字幕“补充”维度与默认关闭的动词粗筛；过去式/完成体归 claim，宽泛承诺需同句带后端意图；本轮此前已有工具调用、或承诺后出现工具调用则视为已处理，件数只认任务单位。
+- **LLM 审核**：看门狗复核与播报前过滤均为 off/shadow/on（默认 off），可选 MOSS 文本模型或 DSH 辅助模型（默认 moss）；看门狗复核限制为 6000 ms / 1536 tokens、每通 12 次、连续 3 次失败熔断并带 verdict 缓存，模型只给 `remind` / `reasonCode` / `factLine`，提示词、审核输入与模型原文不进对话、不被播报；通过校验的 `factLine` 随提醒播报，摘要经接地校验后用于播报；播报前过滤超过 2000 码点才允许摘要到 ≤1800 码点并由代码追加指路句，去重须代码确认，数字/字符/书名号接地，`final` 永不 drop；DSH 辅助模型经可选 peer 与 `moss-voice-review` 槽位懒加载、云同意 fail closed；任何失败回退确定性规则路径。
+- **MOSS 文本模型预检**：新增只读端点 `mossLlm.preflight` / `mossLlm.status` 与设置页“文本模型连接测试”按钮；启动时不发自动请求，不改变语音链路行为。
+- **语音新建会话权限**：新增 `sessionCreatePermission` 设置（`auto` / `workspace-write` / `default`，默认 `auto`）；仅在白名单写入成功且写后中止检查通过后，对刚创建的那个会话调用 `permissionPresets.setPreset`，失败/中止路径不碰权限。
+- **任务取消/更新的标识解析与注入守卫**：接受 `delegationId` 别名并解析为真实 `taskId`（多条时非墓碑优先、`updatedAt` 最新、并列不猜，白名单外 fail-closed）；未找到、终态或 ambiguous 时回传最多 3 条可见活动任务的真实 `taskId`（整段 ≤600 码点）；steer 前做实时校验、steer 后复查，取消已请求或收尾中直接拒绝；补充说明在路由前先脱敏，失败或为空则拒发。
+- **工作区 v3 适配与显示名**：Workspace 目录改经 `workspaceRegistry.environments.mainDirectory` 读取，v3 记录归属只看 `sessionIds`；仅带非空 path 的旧形状保留 cwd 相等回退，并双形状兼容旧记录；显示名回退链统一清洗、永不为空；派生工作区只含可见会话拥有的工作区。
+- **播报内容级去重**：按 `delegationId` + `final|progress` + 规范化文本，任务生命周期内只播一次（内存、24 小时不活跃 TTL、4096 LRU）；按 `eventId` 区分重试/重放与被抑制帧，豁免“任务已创建”回执、提问、审批与无绑定播报；审批通知不合并。
+- **长回执指路**：最终回执超过 2000 码点时尾部改为指路提示（完整结果在目标会话里），`task.result` 保留全文。
+- **撤回未认领的补充说明**：执行器记录已 steer 的消息 id；取消时、任务任何终态收尾时及新任务 prompt 之前，用 `updateQueue` 按 id 定向移除，只撤回本插件自己的补充，删不掉或无法证明已清则 fail closed（`ambiguous` + 门禁）；mock 的 `sessions.cancel` 改为 `keepInbox` 语义。
+- **待答问题与拒绝反馈**：问题/审批播报末尾追加问题 id，任务视图（`pendingInteractions`）暴露待答问题与选项；语音代答填错 id / requestId / 选项值时，拒绝反馈列出可用问题 id 与选项并限制长度；审批请求 id 同样暴露；任务视图与拒绝反馈新增输出预算，超大 payload 不再撑爆工具输出；列表模式只给同会话最新 active 任务挂待答信息。
+
+### 修复
+
+- **勾选直供工具导致设置页空白**：行内 `onChange` 在 `setDraft` updater 中延迟读取 `event.currentTarget.checked`，React 事件结束后为 null 导致渲染抛错；改为回调内同步取值并抽成纯工厂 `createToolToggleHandler`；交互应答卡的自定义回答输入框同类问题改为 `createCustomAnswerHandler`。
+- **直供工具列表与来源分组**：直供工具列表按分组折叠（默认折叠、组头显示“组名 · 已勾选 N / 共 M”、展开后超 10 行再截断、顶部“展开全部 / 全部折叠”）；专用 Agent 的服务访问改为 `readService`（`ctx.get` 优先 + try/catch 属性回退），不把 `agentPresets` 加入 `inject` 硬依赖，旧 DSH 上降级为“目录未就绪”；未知来源工具按名称第一个 `_` 前的段（≥2 字符）分组，并标注“按名称前缀推测”。
+- **设置页排版与文案**：「语音新建会话的权限」与「LLM 审核」两张卡片移到设置页最底部；`llmReview` 文案去掉“武装/影子”等术语，“影子模式”改为“试运行”，并补测试守卫防止术语回流。
+
+### 文档与安装
+
+- **预构建分支安装**：README 新增从 `prebuilt` 分支直接安装的方式（`https://github.com/Charles-MCH/dsh-moss-concertante.git#prebuilt`），该分支只含运行时文件与文档、无需克隆后本地构建，更新时重新添加同一地址即可；main 仍只含源码，`prebuilt` 由 `node scripts/release-prebuilt.mjs` 从 main 生成、请勿手改。保留从源码构建的步骤。
+- **文档同步**：新增/更新 [`docs/direct-tools.md`](./docs/direct-tools.md)、[`docs/voice-status.md`](./docs/voice-status.md)、[`docs/voice-status-interfaces.md`](./docs/voice-status-interfaces.md)，并同步 `docs/architecture.md`、`docs/DETAIL.md`、`docs/client-protocol.md` 与中英文案；README 补充 LLM 审核、语音直供工具与只读语音状态流说明，修正 Windows 探针依赖说明与“同一局域网”表述。
+
 ## v0.0.2 — 2026-12-25
 
 ### 修复

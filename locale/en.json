@@ -419,7 +419,7 @@
   "settings.summarizer.save": "Save summarizer settings",
   "settings.summarizer.saved": "Summarizer settings saved",
   "settings.directTools.title": "Voice direct tools",
-  "settings.directTools.desc": "Checked read-only, lightweight tools can be called directly by the MOSS voice front end; unchecked tools are never exposed to MOSS. Writes, slow queries and approval-gated operations still go through background session delegation.",
+  "settings.directTools.desc": "Checked tools can be called directly by the MOSS voice front end; unchecked tools are never exposed to MOSS. Common write, execution and approval tools are excluded by the built-in list; other tools can still be checked even when they carry a risk hint, and calls that need approval fail and prompt to use background session delegation.",
   "settings.directTools.enable": "Enable voice direct tools",
   "settings.directTools.enableHint": "Master switch, off by default; while off no direct tools are sent to MOSS and the options below are dimmed.",
   "settings.directTools.disabledNotice": "No direct tools are exposed to MOSS",

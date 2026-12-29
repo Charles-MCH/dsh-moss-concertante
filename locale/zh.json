@@ -419,7 +419,7 @@
   "settings.summarizer.save": "保存摘要器设置",
   "settings.summarizer.saved": "摘要器设置已保存",
   "settings.directTools.title": "语音直供工具",
-  "settings.directTools.desc": "勾选的只读、轻量工具可直接由 MOSS 语音前台调用；未勾选的工具不会暴露给 MOSS。写入、慢查询与需要审批的操作仍走后台会话委派。",
+  "settings.directTools.desc": "勾选的工具可直接由 MOSS 语音前台调用；未勾选的工具不会暴露给 MOSS。常见写入、执行与审批类工具已被内置排除；其余带风险提示的工具仍可自行勾选，需要审批的调用会失败并提示改走后台会话委派。",
   "settings.directTools.enable": "启用语音直供工具",
   "settings.directTools.enableHint": "总开关，默认关闭；关闭时不会向 MOSS 下发任何直供工具，下方选项置灰。",
   "settings.directTools.disabledNotice": "未向 MOSS 开放任何直供工具",
