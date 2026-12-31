@@ -1,0 +1,6 @@
+- insert:
+    - id: moss-concertante
+      name: 'dsh-moss-concertante'
+      config: {}
+    - id: auxiliary-model-moss-voice-review
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
