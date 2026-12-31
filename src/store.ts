@@ -106,6 +106,8 @@ export const SCENARIO_PRESETS = Object.freeze(['normal', 'eager', 'cautious'] as
 export const WAKE_POLICIES = Object.freeze(['speech', 'none'] as const);
 /** Selectable modes for `sessionCreatePermission` (default `'auto'`). */
 export const SESSION_CREATE_PERMISSION_MODES = Object.freeze(['auto', 'workspace-write', 'default'] as const);
+/** Selectable values for `sessionCreatePreset` (default `'standard'`). */
+export const SESSION_CREATE_PRESETS = Object.freeze(['standard', 'default'] as const);
 /** Selectable review model backends for `settings.llmReview.model` (default `'moss'`). */
 export const LLM_REVIEW_MODELS = Object.freeze(['moss', 'dsh-auxiliary'] as const);
 /** Selectable per-feature switches for `settings.llmReview.watchdog` / `.prevoice` (default `'off'`). */
@@ -583,6 +585,19 @@ export function normalizeSessionCreatePermission(
 }
 
 /**
+ * Normalize `sessionCreatePreset`: only the two documented values are
+ * accepted; any missing / illegal value becomes the default `'standard'` (this
+ * field never rejects a settings document).
+ */
+export function normalizeSessionCreatePreset(
+  value: unknown,
+): PluginSettings['sessionCreatePreset'] {
+  return typeof value === 'string' && (SESSION_CREATE_PRESETS as readonly string[]).includes(value)
+    ? (value as PluginSettings['sessionCreatePreset'])
+    : 'standard';
+}
+
+/**
  * Normalize `llmReview`: any non-object becomes the full default block; a
  * partial object is merged field-by-field over the defaults and every unknown
  * / illegal field value falls back to its default (`model: 'moss'`,
@@ -744,6 +759,10 @@ export function validateSettings(settings: unknown): void {
   // rejecting the whole document (older files without the field get 'auto').
   settings.sessionCreatePermission = normalizeSessionCreatePermission(settings.sessionCreatePermission);
 
+  // Unknown / illegal values normalize to the default 'standard' instead of
+  // rejecting the whole document (older files without the field get 'standard').
+  settings.sessionCreatePreset = normalizeSessionCreatePreset(settings.sessionCreatePreset);
+
   // Unknown / illegal values (and non-objects) normalize to the safe defaults
   // instead of rejecting the whole document; partial objects are filled in
   // field-by-field.
@@ -840,6 +859,10 @@ function normalizeStoredSettings(raw: unknown): PluginSettings {
       raw.sessionCreatePermission === undefined
         ? defaults.sessionCreatePermission
         : (raw.sessionCreatePermission as PluginSettings['sessionCreatePermission']),
+    sessionCreatePreset:
+      raw.sessionCreatePreset === undefined
+        ? defaults.sessionCreatePreset
+        : (raw.sessionCreatePreset as PluginSettings['sessionCreatePreset']),
     llmReview:
       raw.llmReview === undefined
         ? defaults.llmReview

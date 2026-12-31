@@ -86,6 +86,7 @@ export class MockToolRegistry {
     this.guards = [];
     this.scopedGuards = new WeakMap();
     this.mounted = new WeakSet();
+    this.mountedMode = new WeakMap();
     this.mountedCleanup = new WeakMap();
     this.agentEventLogs = new WeakMap();
     this.executeCalls = [];
@@ -170,8 +171,9 @@ export class MockToolRegistry {
   }
 
   /** agentPresets.mount(): make the preset's tools visible to this exact Agent. */
-  mountAgent(agent) {
+  mountAgent(agent, mode = 'native') {
     this.mounted.add(agent);
+    this.mountedMode.set(agent, mode === 'ptc' ? 'ptc' : 'native');
     if (this.mountedCleanup.has(agent)) return;
     this.mountedCleanup.set(agent, () => {
       this.mounted.delete(agent);
@@ -180,13 +182,26 @@ export class MockToolRegistry {
 
   unmountAgent(agent) {
     this.mounted.delete(agent);
+    this.mountedMode.delete(agent);
     const cleanup = this.mountedCleanup.get(agent);
     if (typeof cleanup === 'function') cleanup();
     this.mountedCleanup.delete(agent);
   }
 
+  /** Synthetic root tool of a PTC-less mock PTC preset. */
+  runCodeDefinition() {
+    return {
+      name: 'run_code',
+      description: 'Programmatic tool calling entry point.',
+      parameters: { type: 'object', properties: {}, additionalProperties: true },
+    };
+  }
+
   visibleNames(agent) {
-    if (agent && this.mounted.has(agent)) return [...this.definitions.keys()];
+    if (agent && this.mounted.has(agent)) {
+      if (this.mountedMode.get(agent) === 'ptc') return ['run_code'];
+      return [...this.definitions.keys()];
+    }
     if (!this.included) return [];
     const names = this.added.get(agent);
     if (!names) return [];
@@ -200,6 +215,9 @@ export class MockToolRegistry {
   /** DSH ctx.tools.get(name, agent): exact-Agent visibility truth. */
   get(name, agent) {
     if (agent !== undefined && !this.isVisible(agent, name)) return undefined;
+    if (agent !== undefined && name === 'run_code' && this.mountedMode.get(agent) === 'ptc') {
+      return this.definitions.get('run_code') ?? this.runCodeDefinition();
+    }
     return this.definitions.get(name);
   }
 
@@ -207,6 +225,11 @@ export class MockToolRegistry {
   getAll(agent) {
     // Unscoped ctx.tools.getAll() (no Agent) lists the global registry.
     if (agent === undefined) return [...this.definitions.values()];
+    // A PTC-mounted Agent sees only the `run_code` root; every other tool is a
+    // binding (not a root definition, `get` returns undefined).
+    if (this.mounted.has(agent) && this.mountedMode.get(agent) === 'ptc') {
+      return [this.definitions.get('run_code') ?? this.runCodeDefinition()];
+    }
     return this.visibleNames(agent)
       .map((name) => this.definitions.get(name))
       .filter((definition) => definition !== undefined);
@@ -1277,6 +1300,15 @@ export function createMockDsh(options = {}) {
     setCurrentTarget(id) {
       currentTarget = id ?? null;
     },
+    // Optional: only present when the test configures the preset setting, so
+    // every other test keeps the legacy "no agentPreset" create request.
+    ...(options.sessionCreatePreset !== undefined
+      ? { getSessionCreatePreset: () => options.sessionCreatePreset }
+      : {}),
+    // Optional preset pre-create probe (manager capability in production).
+    ...(options.canCreateWithStandardPreset !== undefined
+      ? { canCreateWithStandardPreset: () => options.canCreateWithStandardPreset }
+      : {}),
     _allowed: allowed,
     _currentTarget() {
       return currentTarget;
@@ -1332,14 +1364,65 @@ export function createMockDsh(options = {}) {
   const tools = new MockToolRegistry();
 
   // --- agent presets (default preset + per-Agent tool mount) ---------------
+  // `options.agentPresets` selects one of these modes (default = existing
+  // behaviour, so tests written before PTC keep passing):
+  //   undefined/'legacy' : resolve() (no id) -> { id:'default' }, an explicit
+  //                        id round-trips ({ id: id }), mount exposes every
+  //                        registered tool natively.
+  //   'ptc'              : resolve() -> 'ptc', resolve('standard') -> 'standard',
+  //                        but mount exposes only `run_code` as root; every
+  //                        other tool is a binding (get -> undefined, execute ->
+  //                        UNKNOWN_TOOL).
+  //   'standard'         : resolve() (no id) -> 'ptc' (default is PTC), but
+  //                        resolve('standard') -> 'standard' and its mount is
+  //                        native (all tools visible).
+  //   'not-found'        : resolve('standard') and mount('standard') throw
+  //                        agent-preset/not-found; default resolves to 'ptc'.
+  //   'broken'           : resolve('standard') -> { id:'standard', broken };
+  //                        mount('standard') throws agent-preset/invalid.
+  const agentPresetsMode = options.agentPresets ?? 'legacy';
+  const presetError = (code, message) => makeError(message, code, 'RemoteError');
   const agentPresets = {
     async resolve(id) {
       presetResolveCalls.push(id);
-      return { id: typeof id === 'string' && id.length > 0 ? id : 'default' };
+      const requested = typeof id === 'string' && id.length > 0 ? id : undefined;
+      if (agentPresetsMode === 'legacy') return { id: requested ?? 'default' };
+      if (agentPresetsMode === 'ptc' || agentPresetsMode === 'standard') {
+        return { id: requested ?? 'ptc' };
+      }
+      if (agentPresetsMode === 'not-found') {
+        if (requested === 'standard') throw presetError('agent-preset/not-found', 'Unknown agent preset: standard');
+        return { id: requested ?? 'ptc' };
+      }
+      if (agentPresetsMode === 'broken') {
+        if (requested === 'standard') return { id: 'standard', broken: 'agent preset activation failed' };
+        return { id: requested ?? 'ptc' };
+      }
+      throw new Error(`unknown mock agentPresets mode: ${String(agentPresetsMode)}`);
     },
     async mount(agentCtx, id) {
       presetMountCalls.push({ agent: agentCtx?.agent, id });
-      if (agentCtx?.agent) tools.mountAgent(agentCtx.agent);
+      const requested = typeof id === 'string' && id.length > 0 ? id : undefined;
+      if (agentPresetsMode === 'legacy') {
+        if (agentCtx?.agent) tools.mountAgent(agentCtx.agent, 'native');
+        return;
+      }
+      if (agentPresetsMode === 'standard') {
+        if (agentCtx?.agent) tools.mountAgent(agentCtx.agent, requested === 'standard' ? 'native' : 'ptc');
+        return;
+      }
+      if (agentPresetsMode === 'not-found') {
+        if (requested === 'standard') throw presetError('agent-preset/not-found', 'Unknown agent preset: standard');
+        if (agentCtx?.agent) tools.mountAgent(agentCtx.agent, 'ptc');
+        return;
+      }
+      if (agentPresetsMode === 'broken') {
+        if (requested === 'standard') throw presetError('agent-preset/invalid', 'Agent preset is broken');
+        if (agentCtx?.agent) tools.mountAgent(agentCtx.agent, 'ptc');
+        return;
+      }
+      // 'ptc': even a resolved `standard` mounts the PTC root.
+      if (agentCtx?.agent) tools.mountAgent(agentCtx.agent, 'ptc');
     },
   };
 

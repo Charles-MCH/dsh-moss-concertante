@@ -45,6 +45,24 @@ export const DIRECT_TOOL_NAME_MAX_CODE_POINTS = 256;
 export const DIRECT_TOOL_DESCRIPTION_MAX_CHARS = 160;
 /** An expanded group previews at most this many rows before "show all". */
 export const DIRECT_TOOL_GROUP_ROW_LIMIT = 10;
+/** Host text for "no native session mode": localized through i18n by the card. */
+export const DIRECT_TOOL_NO_NATIVE_PRESET_REASON = '直供不可用：当前 profile 没有可用的原生会话模式（standard）';
+
+/**
+ * Resolve a Host-provided unavailable reason for display. The known
+ * `no-native-preset` reason is localized through `t`; every other reason is
+ * passed through verbatim (Host/plugin text, existing contract).
+ */
+export function directToolUnavailableReason(
+  reason: string | undefined,
+  t?: Translate,
+): string | null {
+  if (typeof reason !== 'string' || reason.length === 0) return null;
+  if (t !== undefined && reason === DIRECT_TOOL_NO_NATIVE_PRESET_REASON) {
+    return t('settings.directTools.unavailable.noNativePreset');
+  }
+  return reason;
+}
 
 export const DIRECT_TOOLS_DEFAULT_SETTINGS: DirectToolsSettings = {
   enabled: false,
@@ -579,6 +597,8 @@ export interface DirectToolBadgeContext {
   checked?: boolean;
   /** Whether the master switch is currently on in the draft. */
   masterEnabled?: boolean;
+  /** Optional translator for known Host unavailable reasons. */
+  translate?: Translate;
 }
 
 function joinReasons(reasons: readonly string[]): string | null {
@@ -616,13 +636,19 @@ export function directToolBadges(
     });
   }
   if (!entry.available) {
-    badges.push({ kind: 'unavailable', labelKey: 'settings.directTools.badge.unavailable', detail: entry.unavailableReason ?? null });
+    badges.push({
+      kind: 'unavailable',
+      labelKey: 'settings.directTools.badge.unavailable',
+      detail: directToolUnavailableReason(entry.unavailableReason, context.translate),
+    });
   }
   if (entry.builtinExcluded) {
     badges.push({ kind: 'builtinExcluded', labelKey: 'settings.directTools.badge.builtinExcluded', detail: entry.builtinExcludedReason ?? null });
   }
   if (context.masterEnabled === true && context.checked === true && entry.enabled === false) {
-    const reason = entry.unavailableReason ?? entry.builtinExcludedReason ?? null;
+    const reason = directToolUnavailableReason(entry.unavailableReason, context.translate)
+      ?? entry.builtinExcludedReason
+      ?? null;
     badges.push(reason === null
       ? {
         kind: 'notEffective',

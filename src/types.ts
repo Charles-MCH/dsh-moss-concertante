@@ -124,6 +124,15 @@ export interface PluginSettings {
    */
   sessionCreatePermission: SessionCreatePermissionMode;
   /**
+   * Agent preset requested for the ONE session created by
+   * `concertante_voice_session_create`: `'standard'` explicitly requests the
+   * native/traditional preset (`agentPreset: 'standard'`, where tools such as
+   * background progress reporting can be called directly); `'default'` passes
+   * no preset so DSH's configured default session mode applies (which may be
+   * PTC). Default `'standard'`.
+   */
+  sessionCreatePreset: SessionCreatePreset;
+  /**
    * LLM review settings shared by the two review features (dispatch watchdog
    * review and pre-voice dedup/summary filtering). This only stores the
    * owner's choice; the features are wired in later.
@@ -144,6 +153,8 @@ export interface LlmReviewSettings {
 
 /** See {@link PluginSettings.sessionCreatePermission}. */
 export type SessionCreatePermissionMode = 'auto' | 'workspace-write' | 'default';
+/** See {@link PluginSettings.sessionCreatePreset}. */
+export type SessionCreatePreset = 'standard' | 'default';
 
 /** Client<->Host control plane over ctx.connection.rpc channel '/moss-concertante'. */
 export type ControlEndpoint =
@@ -223,6 +234,7 @@ export const DEFAULT_SETTINGS: PluginSettings = deepFreeze({
   credentials: {},
   directTools: DEFAULT_DIRECT_TOOL_SETTINGS,
   sessionCreatePermission: 'auto',
+  sessionCreatePreset: 'standard',
   llmReview: { model: 'moss', watchdog: 'off', prevoice: 'off' },
 });
 

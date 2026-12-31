@@ -19,6 +19,8 @@ const {
   validateSettings,
   normalizeSessionCreatePermission,
   SESSION_CREATE_PERMISSION_MODES,
+  normalizeSessionCreatePreset,
+  SESSION_CREATE_PRESETS,
   normalizeLlmReviewSettings,
   LLM_REVIEW_MODELS,
   LLM_REVIEW_MODES,
@@ -585,6 +587,68 @@ test('settings.sessionCreatePermission: default auto, missing field defaults to 
     const other = new JsonStore({ dataDir: dir });
     try {
       assert.equal((await other.loadSettings()).sessionCreatePermission, mode);
+    } finally {
+      await other.dispose();
+    }
+  }
+});
+
+test('settings.sessionCreatePreset: default standard, missing field defaults to standard, illegal values normalize to standard, both values round-trip and merge partially', async (t) => {
+  const dir = await makeTmp(t);
+  const store = makeStore(t, dir, { now: () => T });
+
+  assert.equal(DEFAULT_SETTINGS.sessionCreatePreset, 'standard');
+  assert.deepEqual([...SESSION_CREATE_PRESETS], ['standard', 'default']);
+  assert.equal(normalizeSessionCreatePreset('standard'), 'standard');
+  assert.equal(normalizeSessionCreatePreset('default'), 'default');
+  for (const bad of [undefined, null, 42, true, {}, [], '', 'bogus', 'STANDARD', ' standard ']) {
+    assert.equal(normalizeSessionCreatePreset(bad), 'standard', `illegal value ${JSON.stringify(bad)}`);
+  }
+
+  // Older settings files without the field take the default 'standard'.
+  await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({ allowedSessionIds: ['s1'] }));
+  const merged = await store.loadSettings();
+  assert.equal(merged.sessionCreatePreset, 'standard');
+  assert.deepEqual(await dirNames(dir), ['settings.json'], 'valid partial file is not quarantined');
+
+  // An illegal stored value normalizes to 'standard' instead of corrupting the file.
+  const illegalStored = { ...structuredClone(DEFAULT_SETTINGS), sessionCreatePreset: 'bogus' };
+  await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify(illegalStored));
+  const normalized = await store.loadSettings();
+  assert.equal(normalized.sessionCreatePreset, 'standard');
+  assert.equal(await fileExists(path.join(dir, 'settings.json')), true);
+  assert.deepEqual(await dirNames(dir), ['settings.json'], 'illegal value is normalized, not quarantined');
+
+  // validateSettings normalizes in place (never throws for this field).
+  for (const bad of ['bogus', '', 'STANDARD', null, 42, true, {}, []]) {
+    const candidate = structuredClone(DEFAULT_SETTINGS);
+    candidate.sessionCreatePreset = bad;
+    assert.doesNotThrow(() => validateSettings(candidate));
+    assert.equal(candidate.sessionCreatePreset, 'standard');
+  }
+
+  // saveSettings normalizes an illegal value and persists 'standard'.
+  const savedIllegal = await store.saveSettings({ ...structuredClone(DEFAULT_SETTINGS), sessionCreatePreset: 'whatever' });
+  assert.equal(savedIllegal.sessionCreatePreset, 'standard');
+  assert.equal((await store.loadSettings()).sessionCreatePreset, 'standard');
+  assert.equal((await readRaw(dir, 'settings.json')).sessionCreatePreset, 'standard');
+
+  // A partial settings update (missing field) keeps the stored non-default value.
+  await store.saveSettings({ ...structuredClone(DEFAULT_SETTINGS), sessionCreatePreset: 'default' });
+  const mergedPartial = await store.loadSettings();
+  assert.equal(mergedPartial.sessionCreatePreset, 'default');
+
+  // Both documented values round-trip through disk and a fresh store.
+  for (const preset of ['standard', 'default']) {
+    const custom = structuredClone(DEFAULT_SETTINGS);
+    custom.sessionCreatePreset = preset;
+    const saved = await store.saveSettings(custom);
+    assert.equal(saved.sessionCreatePreset, preset);
+    assert.equal((await store.loadSettings()).sessionCreatePreset, preset);
+    assert.equal((await readRaw(dir, 'settings.json')).sessionCreatePreset, preset);
+    const other = new JsonStore({ dataDir: dir });
+    try {
+      assert.equal((await other.loadSettings()).sessionCreatePreset, preset);
     } finally {
       await other.dispose();
     }

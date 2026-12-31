@@ -79,8 +79,8 @@ test('session permission copy exists in both dictionaries with matching placehol
   // Auto review meaning: no file sandbox, per-call model review + full permissions, extra tokens, experimental.
   const autoHint = zh['settings.sessionPermission.autoHint'];
   assert.ok(autoHint.includes('不使用文件沙箱'));
-  assert.ok(autoHint.includes('逐次审查'));
-  assert.ok(autoHint.includes('完全权限'));
+  assert.ok(autoHint.includes('按整个响应审查'));
+  assert.ok(autoHint.includes('整个响应都不执行') && autoHint.includes('仅审查失败时才询问用户') && autoHint.includes('工作区内修改'));
   assert.ok(autoHint.includes('token'));
   assert.ok(autoHint.includes('实验性'));
   assert.equal(en['settings.sessionPermission.option.auto'], 'Auto review');

@@ -55,6 +55,7 @@ import {
   directToolBadges,
   directToolCounts,
   directToolGroupTitle,
+  directToolUnavailableReason,
   directToolLimitExceeded,
   groupDirectTools,
   isDirectToolsCatalogUnsupportedCode,
@@ -95,6 +96,7 @@ import type {
   PluginSettings,
   ProfileLimits,
   SessionCreatePermissionMode,
+  SessionCreatePreset,
   SessionsView,
   SettingsView,
   SettingsUpdateResult,
@@ -484,16 +486,28 @@ function WhitelistCard({ api, store, t, reload, sessions }: CardProps & { sessio
 
 function SessionPermissionCard({ api, store, t, reload, settings }: CardProps & { settings: SettingsView | null }): ReactElement {
   const stored: SessionCreatePermissionMode = settings?.settings.sessionCreatePermission ?? 'auto';
+  const storedPreset: SessionCreatePreset = settings?.settings.sessionCreatePreset === 'default' ? 'default' : 'standard';
   const [mode, setMode] = React.useState<SessionCreatePermissionMode>(stored);
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState<Message | null>(null);
   const initialized = React.useRef(settings !== null);
+  const [preset, setPreset] = React.useState<SessionCreatePreset>(storedPreset);
+  const [presetBusy, setPresetBusy] = React.useState(false);
+  const [presetMessage, setPresetMessage] = React.useState<Message | null>(null);
+  const presetInitialized = React.useRef(settings !== null);
 
   React.useEffect(() => {
     if (initialized.current || settings === null) return;
     initialized.current = true;
     const next = settings.settings.sessionCreatePermission;
     if (next === 'auto' || next === 'workspace-write' || next === 'default') setMode(next);
+  }, [settings]);
+
+  React.useEffect(() => {
+    if (presetInitialized.current || settings === null) return;
+    presetInitialized.current = true;
+    const next = settings.settings.sessionCreatePreset;
+    if (next === 'standard' || next === 'default') setPreset(next);
   }, [settings]);
 
   const save = async (): Promise<void> => {
@@ -505,6 +519,19 @@ function SessionPermissionCard({ api, store, t, reload, settings }: CardProps & 
     setMessage(
       result.ok
         ? { tone: 'success', text: t('settings.sessionPermission.saved') }
+        : { tone: 'danger', text: t('settings.saveFailed', { message: result.message }) },
+    );
+  };
+
+  const savePreset = async (): Promise<void> => {
+    setPresetBusy(true);
+    setPresetMessage(null);
+    const result = await store.run('settings.set', () => api.setSettings({ sessionCreatePreset: preset }));
+    await reload('settings');
+    setPresetBusy(false);
+    setPresetMessage(
+      result.ok
+        ? { tone: 'success', text: t('settings.sessionCreatePreset.saved') }
         : { tone: 'danger', text: t('settings.saveFailed', { message: result.message }) },
     );
   };
@@ -537,6 +564,32 @@ function SessionPermissionCard({ api, store, t, reload, settings }: CardProps & 
       h(Button, { variant: 'primary', busy, onClick: () => void save() }, t('settings.sessionPermission.save')),
     ),
     h(Feedback, { message }),
+    h('div', { className: 'mlg-small mlg-secondary' }, t('settings.sessionCreatePreset.title')),
+    h(
+      Field,
+      { label: t('settings.sessionCreatePreset.label'), htmlFor: 'mlg-session-create-preset' },
+      h(
+        Select,
+        {
+          id: 'mlg-session-create-preset',
+          value: preset,
+          ariaLabel: t('settings.sessionCreatePreset.label'),
+          onChange: (next: string) => {
+            if (next === 'standard' || next === 'default') setPreset(next);
+          },
+        },
+        h('option', { value: 'standard' }, t('settings.sessionCreatePreset.option.standard')),
+        h('option', { value: 'default' }, t('settings.sessionCreatePreset.option.default')),
+      ),
+    ),
+    h('div', { className: 'mlg-small mlg-secondary' }, t('settings.sessionCreatePreset.desc')),
+    h('div', { className: 'mlg-small mlg-secondary' }, t('settings.sessionCreatePreset.hint')),
+    h(
+      'div',
+      { className: 'mlg-row' },
+      h(Button, { variant: 'primary', busy: presetBusy, onClick: () => void savePreset() }, t('settings.sessionCreatePreset.save')),
+    ),
+    h(Feedback, { message: presetMessage }),
   );
 }
 
@@ -2154,7 +2207,7 @@ function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { sett
                         const checked = draft.tools.includes(entry.name);
                         const toggleable = isDirectToolToggleable(entry, checked);
                         const rowDisabled = !toggleable || !editable;
-                        const badges = directToolBadges(entry, { checked, masterEnabled: draft.enabled });
+                        const badges = directToolBadges(entry, { checked, masterEnabled: draft.enabled, translate: t });
                         const displayName = entry.renamed ? entry.mossName : entry.name;
                         const description = truncateDirectToolDescription(entry.description, DIRECT_TOOL_DESCRIPTION_MAX_CHARS);
                         const details = badges
@@ -2173,7 +2226,11 @@ function DirectToolsCard({ api, store, t, reload, settings }: CardProps & { sett
                             className: 'mlg-check-row mlg-direct-row',
                             'data-tool': entry.name,
                             'data-disabled': rowDisabled ? 'true' : 'false',
-                            title: toggleable ? undefined : (entry.builtinExcluded ? entry.builtinExcludedReason : entry.unavailableReason),
+                            title: toggleable
+                              ? undefined
+                              : (entry.builtinExcluded
+                                ? entry.builtinExcludedReason
+                                : (directToolUnavailableReason(entry.unavailableReason, t) ?? undefined)),
                           },
                           h('input', {
                             type: 'checkbox',

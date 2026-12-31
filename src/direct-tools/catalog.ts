@@ -63,6 +63,8 @@ export const DIRECT_TOOL_MISSING_REASON = '工具当前不可见，可能已卸�
 export const DIRECT_TOOL_UNAVAILABLE_REASON = '工具当前不可用';
 /** Default listerError when the RPC has no injected provider yet. */
 export const DIRECT_TOOL_NO_PROVIDER_REASON = '工具清单提供者尚未接入（directTools.catalog）';
+/** Reason shown on every direct-tool row when no native session mode is available. */
+export const DIRECT_TOOL_NO_NATIVE_PRESET_REASON = '直供不可用：当前 profile 没有可用的原生会话模式（standard）';
 
 function sha256Hex(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
@@ -341,6 +343,15 @@ function resolveSource(
 /* Catalog builder                                                            */
 /* -------------------------------------------------------------------------- */
 
+/** Optional overrides for one catalog build. */
+export interface DirectToolCatalogBuildOptions {
+  /**
+   * When set to a non-empty string, EVERY row becomes `available:false` with
+   * this reason (used when the dedicated Agent cannot mount a native preset).
+   */
+  readonly unavailableReason?: string;
+}
+
 interface Seed {
   readonly name: string;
   readonly description: string;
@@ -372,8 +383,12 @@ export function buildDirectToolCatalog(
   listerEntries: readonly DirectToolListerEntry[],
   settings: DirectToolSettings,
   now: number,
+  options: DirectToolCatalogBuildOptions = {},
 ): DirectToolCatalog {
   const normalized = normalizeDirectToolSettings(settings);
+  const forcedUnavailable = typeof options.unavailableReason === 'string' && options.unavailableReason.trim().length > 0
+    ? options.unavailableReason
+    : undefined;
   const selectedIndex = new Map<string, number>();
   normalized.tools.forEach((name, index) => {
     if (!selectedIndex.has(name)) selectedIndex.set(name, index);
@@ -389,7 +404,7 @@ export function buildDirectToolCatalog(
     const name = typeof record.name === 'string' ? record.name : '';
     if (name.length === 0 || seen.has(name)) continue;
     seen.add(name);
-    const available = record.available !== false;
+    const available = forcedUnavailable === undefined && record.available !== false;
     const givenReason = typeof record.unavailableReason === 'string' && record.unavailableReason.trim().length > 0
       ? record.unavailableReason
       : undefined;
@@ -401,7 +416,9 @@ export function buildDirectToolCatalog(
       sourceKindRaw: record.sourceKind,
       sourceNameRaw: record.sourceName,
       available,
-      unavailableReason: available ? undefined : (givenReason ?? DIRECT_TOOL_UNAVAILABLE_REASON),
+      unavailableReason: available
+        ? undefined
+        : (forcedUnavailable ?? givenReason ?? DIRECT_TOOL_UNAVAILABLE_REASON),
       ghost: false,
     });
   }
@@ -417,7 +434,7 @@ export function buildDirectToolCatalog(
       sourceKindRaw: 'unknown',
       sourceNameRaw: '',
       available: false,
-      unavailableReason: DIRECT_TOOL_MISSING_REASON,
+      unavailableReason: forcedUnavailable ?? DIRECT_TOOL_MISSING_REASON,
       ghost: true,
     });
   }

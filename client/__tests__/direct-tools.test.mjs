@@ -22,6 +22,7 @@ import {
   DIRECT_TOOL_GROUP_ROW_LIMIT,
   DIRECT_TOOL_MOSS_LIMIT,
   DIRECT_TOOL_NAME_MAX_CODE_POINTS,
+  DIRECT_TOOL_NO_NATIVE_PRESET_REASON,
   DIRECT_TOOLS_MAX_CATALOG_ENTRIES,
   DIRECT_TOOLS_DEFAULT_SETTINGS,
   DIRECT_TOOLS_MAX_REVIEWED,
@@ -33,6 +34,7 @@ import {
   directToolGroupKey,
   directToolGroupTitle,
   directToolLimitExceeded,
+  directToolUnavailableReason,
   groupDirectTools,
   isDirectToolBulkSelectable,
   isDirectToolGroupExpanded,
@@ -894,4 +896,33 @@ test('direct tools copy exists in both dictionaries with matching placeholders',
   assert.ok(zh['settings.directTools.maxOutputHint'].includes('码点'));
   assert.ok(zh['settings.directTools.hideDedicatedAgentHint'].includes('不是权限边界'));
   assert.ok(en['settings.directTools.hideDedicatedAgentHint'].includes('not a permission boundary'));
+});
+
+test('no-native-preset unavailable reason is localized through the new locale key; other reasons pass through', () => {
+  const translate = (key) => (key === 'settings.directTools.unavailable.noNativePreset' ? '本地化原因' : key);
+  assert.equal(directToolUnavailableReason(DIRECT_TOOL_NO_NATIVE_PRESET_REASON, translate), '本地化原因');
+  assert.equal(directToolUnavailableReason(DIRECT_TOOL_NO_NATIVE_PRESET_REASON), DIRECT_TOOL_NO_NATIVE_PRESET_REASON);
+  assert.equal(directToolUnavailableReason('custom reason', translate), 'custom reason');
+  assert.equal(directToolUnavailableReason(undefined, translate), null);
+  const entry = {
+    name: 'd_demo',
+    mossName: 'd_demo',
+    renamed: false,
+    sourceKind: 'plugin',
+    sourceName: 'p',
+    description: '',
+    riskHint: 'read',
+    riskReasons: [],
+    heavy: false,
+    heavyReasons: [],
+    builtinExcluded: false,
+    available: false,
+    unavailableReason: DIRECT_TOOL_NO_NATIVE_PRESET_REASON,
+    enabled: false,
+    newTool: false,
+    descHash: '',
+  };
+  const badges = directToolBadges(entry, { checked: true, masterEnabled: true, translate });
+  assert.equal(badges.find((badge) => badge.kind === 'unavailable').detail, '本地化原因');
+  assert.equal(badges.find((badge) => badge.kind === 'notEffective').detail, '本地化原因');
 });

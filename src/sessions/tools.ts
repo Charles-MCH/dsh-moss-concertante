@@ -8,7 +8,7 @@
  * `execute` always resolves to the function_call_output string and reports
  * failures as clear Chinese text instead of throwing.
  */
-import type { SessionCreatePermissionMode, TaskRecord } from '../types.js';
+import type { SessionCreatePermissionMode, SessionCreatePreset, TaskRecord } from '../types.js';
 import type {
   AskUserQuestionItem,
   MossFunctionTool,
@@ -364,6 +364,102 @@ export async function applySessionCreatePermission(
   return '权限模式：沿用会话默认（工作区内修改未能显式设置）。';
 }
 
+/** Default session preset setting: `'standard'` (pass `agentPreset: 'standard'`). */
+export const SESSION_CREATE_PRESET: SessionCreatePreset = 'standard';
+/**
+ * Legacy fallback when the settings port has no preset getter (or reading it
+ * throws): pass no `agentPreset`, keeping the pre-setting behaviour.
+ */
+export const SESSION_CREATE_PRESET_LEGACY: SessionCreatePreset = 'default';
+
+/** Normalize a raw preset value; missing/illegal values become the default `'standard'`. */
+function normalizeSessionCreatePreset(value: unknown): SessionCreatePreset {
+  return value === 'default' ? 'default' : SESSION_CREATE_PRESET;
+}
+
+/**
+ * Read the owner's preset setting from `ctx.settings`.
+ *
+ * - getter missing (older Host/SettingsPort) or the read throws: keep the
+ *   legacy behaviour (no `agentPreset`);
+ * - illegal value: normalize to the setting default `'standard'`.
+ */
+export function readSessionCreatePreset(
+  ctx: Partial<Pick<SessionToolContext, 'settings'>>,
+): SessionCreatePreset {
+  try {
+    const settings = ctx.settings;
+    const getter = settings?.getSessionCreatePreset;
+    if (typeof getter !== 'function') return SESSION_CREATE_PRESET_LEGACY;
+    return normalizeSessionCreatePreset(getter.call(settings));
+  } catch {
+    return SESSION_CREATE_PRESET_LEGACY;
+  }
+}
+
+/**
+ * Narrow text patterns for DSH's own preset errors:
+ *  - `Unknown agent preset: <id>` (agent-preset/not-found)
+ *  - `No default agent preset is configured…` (agent-preset/no-default)
+ *  - `agent-preset/...` echoed in a wrapped message
+ *  - `agent preset <…> invalid|broken|not found|unavailable` (invalid wording)
+ * A bare "preset" is deliberately NOT matched: DSH wraps ordinary setup
+ * failures as `gateway/internal` with the original text in `message`, so a
+ * message such as "failed to load preset-independent plugin" is not a preset
+ * failure and must not trigger a second create.
+ */
+const PRESET_ERROR_MESSAGE_RE =
+  /(?:unknown agent preset:|no default agent preset is configured|agent-preset\/|agent[-_]?preset|agent preset[^.\n]{0,40}(?:invalid|broken|not found|unavailable))/i;
+
+/**
+ * True only when a `sessions.create` failure means the requested Agent preset
+ * is unavailable (so retrying without `agentPreset` is warranted). Any other
+ * failure (workspace problems, another plugin's setup error, transport, …)
+ * must surface the original error without creating a second session.
+ */
+export function isPresetUnavailableError(error: unknown): boolean {
+  if (error === null || error === undefined) return false;
+  let code = '';
+  let name = '';
+  let message = '';
+  try {
+    if (typeof error === 'object') {
+      const record = error as { code?: unknown; name?: unknown; message?: unknown };
+      code = typeof record.code === 'string' ? record.code : '';
+      name = typeof record.name === 'string' ? record.name : '';
+      message = typeof record.message === 'string' ? record.message : '';
+    } else if (typeof error === 'string') {
+      message = error;
+    }
+  } catch {
+    return false;
+  }
+  // DSH's RemoteError codes (`agent-preset/not-found|invalid|no-default|…`)
+  // survive the create wrapper; code is the authoritative signal.
+  if (code.startsWith('agent-preset/')) return true;
+  if (/agent[-_]?preset/i.test(name)) return true;
+  return PRESET_ERROR_MESSAGE_RE.test(message);
+}
+
+/**
+ * Optional pre-create probe through `ctx.settings.canCreateWithStandardPreset`.
+ * Returns `true` (healthy standard preset), `false` (not-found / broken), or
+ * `undefined` when the capability is absent/throwing (unknown).
+ */
+export async function probeStandardPreset(
+  ctx: Partial<Pick<SessionToolContext, 'settings'>>,
+): Promise<boolean | undefined> {
+  try {
+    const settings = ctx.settings;
+    const probe = settings?.canCreateWithStandardPreset;
+    if (typeof probe !== 'function') return undefined;
+    const value = await probe.call(settings);
+    return typeof value === 'boolean' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function describeDerivedWorkspaces(derived: readonly { id: string; base: string }[]): string {
   return derived.map((ws) => `${ws.base}（workspaceId=${ws.id}）`).join('、');
 }
@@ -437,14 +533,58 @@ export const dsh_session_create: MossFunctionTool = {
       const createdNotAdded = (sessionId: string, reason: string): string =>
         `会话已创建（sessionId=${sessionId}，工作区=${workspaceBase || chosenId}），但${reason}，未自动加入白名单。请在插件设置中确认后再手动添加该会话。`;
       if (ctx.signal?.aborted) return OPERATION_ABORTED_MESSAGE;
-      let created: { sessionId?: unknown };
-      try {
-        // Only `{ workspaceId }` is passed: never cwd, never a default/global workspace.
-        // Real rc.4 `create(request)` takes no AbortSignal.
-        created = await ctx.sessions.create({ workspaceId: chosenId });
-      } catch (error) {
-        if (isAbortLike(error, ctx.signal)) return OPERATION_ABORTED_MESSAGE;
-        return `新建会话失败（工作区 ${workspaceBase || chosenId}）：${describeError(error)}`;
+      const requestsStandard = readSessionCreatePreset(ctx) === 'standard';
+      // Probe BEFORE creating: a broken preset fails in `presets.mount` after
+      // the session was minted, which would leave an orphan session behind.
+      const standardAvailable = requestsStandard ? await probeStandardPreset(ctx) : undefined;
+      if (ctx.signal?.aborted) return OPERATION_ABORTED_MESSAGE;
+      let created: { sessionId?: unknown; agentPreset?: unknown };
+      let presetNote = '';
+      if (requestsStandard && standardAvailable !== false) {
+        try {
+          // Explicitly request the native/traditional session mode so tools
+          // such as background progress reporting stay directly callable.
+          // Never pass cwd/title; real rc.4 `create(request)` takes no AbortSignal.
+          created = await ctx.sessions.create({ workspaceId: chosenId, agentPreset: 'standard' });
+        } catch (error) {
+          if (isAbortLike(error, ctx.signal)) return OPERATION_ABORTED_MESSAGE;
+          if (!isPresetUnavailableError(error)) {
+            // Not a preset failure: keep the original error, never mint again.
+            return `新建会话失败（工作区 ${workspaceBase || chosenId}）：${describeError(error)}`;
+          }
+          // `standard` can be undeclared / not-found / broken on a profile:
+          // retry once WITHOUT agentPreset (DSH default session mode).
+          // Known boundary: when the optional probe returned true/unknown but
+          // this create still fails in the preset mount stage, the session was
+          // already minted in DSH, so this retry can leave a blank orphan
+          // session behind. The probe covers the normal broken-preset case;
+          // the orphan only appears in this narrow race window.
+          try {
+            created = await ctx.sessions.create({ workspaceId: chosenId });
+            presetNote = '会话模式：standard 不可用，已回退到 DSH 默认会话模式。';
+          } catch (fallbackError) {
+            if (isAbortLike(fallbackError, ctx.signal)) return OPERATION_ABORTED_MESSAGE;
+            return `新建会话失败（工作区 ${workspaceBase || chosenId}）：${describeError(fallbackError)}`;
+          }
+        }
+      } else {
+        try {
+          // Only `{ workspaceId }` is passed: never cwd, never a default/global workspace.
+          // Real rc.4 `create(request)` takes no AbortSignal.
+          created = await ctx.sessions.create({ workspaceId: chosenId });
+          if (requestsStandard) {
+            presetNote = '会话模式：standard 不可用，已使用 DSH 默认会话模式。';
+          }
+        } catch (error) {
+          if (isAbortLike(error, ctx.signal)) return OPERATION_ABORTED_MESSAGE;
+          return `新建会话失败（工作区 ${workspaceBase || chosenId}）：${describeError(error)}`;
+        }
+      }
+      // Verification: DSH returns the preset the session actually ran. When
+      // standard was requested but another preset was used, say so.
+      const actualPreset = typeof created?.agentPreset === 'string' ? created.agentPreset : undefined;
+      if (requestsStandard && actualPreset !== undefined && actualPreset.length > 0 && actualPreset !== 'standard') {
+        presetNote += `会话模式：实际使用的是 ${actualPreset}（不是请求的 standard）。`;
       }
       const sessionId = created?.sessionId;
       if (typeof sessionId !== 'string' || sessionId.length === 0) {
@@ -494,7 +634,7 @@ export const dsh_session_create: MossFunctionTool = {
       const titleNote = titleHint
         ? `标题提示“${titleHint}”仅作参考：该新会话为空白会话，DSH 通常会在首轮对话后生成实际标题。`
         : '';
-      return `已新建会话并自动加入白名单：sessionId=${sessionId}，工作区=${workspaceBase || chosenId}。可立即调用 concertante_voice_session_select 选择它（选会话不会自动派发任务）。${titleNote}${permissionNote}`;
+      return `已新建会话并自动加入白名单：sessionId=${sessionId}，工作区=${workspaceBase || chosenId}。可立即调用 concertante_voice_session_select 选择它（选会话不会自动派发任务）。${presetNote}${titleNote}${permissionNote}`;
     } catch (error) {
       if (isAbortLike(error, ctx.signal)) return OPERATION_ABORTED_MESSAGE;
       return `新建会话失败：${describeError(error)}`;

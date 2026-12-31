@@ -22,7 +22,13 @@ const {
   DIRECT_TOOL_OVER_LIMIT_REASON,
   DIRECT_TOOL_MISSING_REASON,
   DIRECT_TOOL_UNAVAILABLE_REASON,
+  DIRECT_TOOL_NO_NATIVE_PRESET_REASON,
 } = await import('../src/direct-tools/catalog.ts');
+const {
+  DirectToolsAgent,
+  DIRECT_TOOLS_AGENT_PRESET,
+  DIRECT_TOOLS_NO_NATIVE_PRESET_CODE,
+} = await import('../src/direct-tools/agent.ts');
 const {
   BUILTIN_EXCLUSION_RULES,
   KNOWN_DSH_BUILTIN_TOOLS,
@@ -35,7 +41,7 @@ const {
   MOSS_CONTROL_TOOL_NAMES,
   MOSS_RESERVED_TOOL_NAMES,
 } = await import('../src/direct-tools/types.ts');
-const { DEFAULT_SETTINGS, MOSS_LIMITS } = await import('../src/types.ts');
+const { DEFAULT_PROFILE, DEFAULT_SETTINGS, MOSS_LIMITS } = await import('../src/types.ts');
 const { JsonStore, validateSettings } = await import('../src/store.ts');
 const { ControlPlane } = await import('../src/rpc.ts');
 const { GlobalVoiceManager } = await import('../src/manager.ts');
@@ -85,14 +91,15 @@ async function withTempDir(fn) {
 }
 
 /** Minimal structural fake Cordis ctx for a real GlobalVoiceManager. */
-function createFakeHost(dsh) {
+function createFakeHost(dsh, logger = { debug() {}, info() {}, warn() {}, error() {} }) {
   return {
     sessionController: dsh.sessions,
     workspaceRegistry: dsh.workspaceRegistry,
     sessionQuery: dsh.titles,
     tools: dsh.tools,
     agents: dsh.agents,
-    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    agentPresets: dsh.agentPresets,
+    logger,
     on() {
       return () => {};
     },
@@ -1319,4 +1326,290 @@ test('builtin policy: MOSS plugin own-tool prefix concertante_* excludes all fou
   assert.equal(row.builtinExcluded, false);
   assert.equal(row.enabled, true);
   assert.equal(isDirectToolSendable(row), true);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Native `standard` preset for direct tools (PTC default compatibility)      */
+/* -------------------------------------------------------------------------- */
+
+function registerMockTool(dsh, name) {
+  dsh.tools.register({
+    name,
+    description: 'Demo direct tool.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    async execute() {
+      return `${name}-ok`;
+    },
+  });
+}
+
+function makeRecordingLogger() {
+  const logs = { debug: [], info: [], warn: [], error: [] };
+  const logger = {
+    debug: (...args) => logs.debug.push(args),
+    info: (...args) => logs.info.push(args),
+    warn: (...args) => logs.warn.push(args),
+    error: (...args) => logs.error.push(args),
+  };
+  return { logger, logs };
+}
+
+test('catalog no-native-preset override: every row becomes unavailable with the explicit reason and nothing is sendable', () => {
+  const catalog = buildDirectToolCatalog(
+    [
+      entry('read', { sourceKind: 'dsh', sourceName: 'dsh' }),
+      entry('demo_read', { sourceKind: 'plugin', sourceName: 'demo' }),
+    ],
+    onSettings(['read', 'demo_read', 'ghost_tool']),
+    9000,
+    { unavailableReason: DIRECT_TOOL_NO_NATIVE_PRESET_REASON },
+  );
+  assert.equal(catalog.listerReady, true);
+  assert.equal(catalog.entries.length, 3);
+  for (const item of catalog.entries) {
+    assert.equal(item.available, false, item.name);
+    assert.equal(item.unavailableReason, DIRECT_TOOL_NO_NATIVE_PRESET_REASON, item.name);
+    assert.equal(item.enabled, item.name === 'ghost_tool', 'ghost rows keep the settings-UI enabled flag');
+  }
+  assert.equal(catalog.enabledCount, 1, 'only the selected ghost row keeps enabled:true');
+  assert.deepEqual(selectEnabledDirectTools(catalog), []);
+});
+
+test('mock agentPresets ptc mode: resolve() returns ptc, mount exposes only run_code as root, other tools are bindings (get undefined, execute UNKNOWN_TOOL)', async (t) => {
+  const dsh = createMockDsh({ allowed: [], sessions: [], agentPresets: 'ptc' });
+  registerMockTool(dsh, 'demo_read');
+  assert.deepEqual(await dsh.agentPresets.resolve(), { id: 'ptc' });
+  assert.deepEqual(await dsh.agentPresets.resolve('standard'), { id: 'standard' });
+  const handle = await dsh.agents.create({
+    sessionId: 'probe-ptc',
+    meta: {},
+    setup: async (agentCtx) => {
+      await dsh.agentPresets.mount(agentCtx, 'standard');
+    },
+  });
+  t.after(async () => {
+    try {
+      await handle.dispose?.();
+    } catch {
+      /* ignore */
+    }
+  });
+  assert.deepEqual(dsh.tools.getAll(handle.agent).map((definition) => definition.name), ['run_code']);
+  assert.equal(dsh.tools.get('demo_read', handle.agent), undefined);
+  assert.equal(dsh.tools.get('run_code', handle.agent)?.name, 'run_code');
+  const res = await dsh.tools.execute({
+    calls: [{ id: 'call-1', name: 'demo_read', arguments: '{}' }],
+    agent: handle.agent,
+  });
+  assert.equal(res.results[0].result.isError, true);
+  assert.equal(res.results[0].result.error.info.code, 'UNKNOWN_TOOL');
+});
+
+test('direct-tools agent explicitly resolves standard: standard mounts natively; ptc root, not-found, and broken mark it unavailable with code no-native-preset and a machine-code-only warn log', async (t) => {
+  // Explicit standard: resolve('standard') -> native, all tools visible.
+  {
+    const dir = await fs.mkdtemp(path.join(tmpdir(), 'moss-direct-preset-standard-'));
+    t.after(async () => {
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+    const dsh = createMockDsh({ allowed: [], sessions: [], agentPresets: 'standard' });
+    registerMockTool(dsh, 'demo_read');
+    const { logger, logs } = makeRecordingLogger();
+    const host = createFakeHost(dsh, logger);
+    const agent = new DirectToolsAgent({ ctx: host, dataDir: dir, getSettings: () => onSettings(['demo_read']), logger });
+    t.after(async () => {
+      try {
+        await agent.dispose();
+      } catch {
+        /* ignore */
+      }
+    });
+    const status = await agent.ensure();
+    assert.equal(status.ready, true, JSON.stringify(status));
+    assert.equal(dsh.presetResolveCalls.includes(DIRECT_TOOLS_AGENT_PRESET), true, 'explicit standard preset requested');
+    assert.equal(dsh.presetMountCalls.at(-1).id, 'standard');
+    const record = dsh.createdAgents.at(-1);
+    assert.equal(record.options.meta.agentPreset, 'standard');
+    assert.equal(dsh.tools.get('demo_read', record.agent)?.name, 'demo_read', 'native root exposes the tool');
+    const visible = await agent.listVisible();
+    assert.deepEqual(visible.map((item) => item.name), ['demo_read']);
+    assert.equal(logs.warn.length, 0);
+  }
+
+  for (const mode of ['ptc', 'not-found', 'broken']) {
+    const dir = await fs.mkdtemp(path.join(tmpdir(), `moss-direct-preset-${mode}-`));
+    t.after(async () => {
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+    const dsh = createMockDsh({ allowed: [], sessions: [], agentPresets: mode });
+    registerMockTool(dsh, 'demo_read');
+    const { logger, logs } = makeRecordingLogger();
+    const host = createFakeHost(dsh, logger);
+    const agent = new DirectToolsAgent({ ctx: host, dataDir: dir, getSettings: () => onSettings(['demo_read']), logger });
+    t.after(async () => {
+      try {
+        await agent.dispose();
+      } catch {
+        /* ignore */
+      }
+    });
+    const status = await agent.ensure();
+    assert.equal(status.ready, false, mode);
+    assert.equal(status.code, DIRECT_TOOLS_NO_NATIVE_PRESET_CODE, mode);
+    assert.equal(status.error, DIRECT_TOOL_NO_NATIVE_PRESET_REASON, mode);
+    assert.equal(agent.isReady(), false, mode);
+    assert.equal(agent.getAgent(), undefined, mode);
+    assert.equal(dsh.presetResolveCalls.includes(DIRECT_TOOLS_AGENT_PRESET), true, `${mode}: explicitly asks for standard`);
+    const warn = logs.warn.find((args) => args[1]?.code === DIRECT_TOOLS_NO_NATIVE_PRESET_CODE);
+    assert.ok(warn, `${mode}: warn log with the machine code exists`);
+    assert.equal(warn[0], 'dsh-moss-concertante: direct tools unavailable');
+    assert.equal(JSON.stringify(warn).includes('demo_read'), false, `${mode}: warn log contains no tool names`);
+    assert.equal(JSON.stringify(warn).includes('Unknown agent preset'), false, `${mode}: warn log contains no raw error text`);
+    if (mode === 'ptc') {
+      assert.equal(dsh.presetMountCalls.length >= 1, true, `${mode}: mount was attempted`);
+      assert.equal(dsh.presetMountCalls.at(-1).id, 'standard');
+    } else {
+      assert.equal(dsh.presetMountCalls.length, 0, `${mode}: fails before mounting`);
+    }
+  }
+});
+
+test('manager canCreateWithStandardPreset probes agentPresets.resolve(standard) optionally: true for a healthy standard, false for not-found/broken, undefined without the service', async (t) => {
+  for (const [mode, expected] of [['standard', true], ['not-found', false], ['broken', false]]) {
+    const dir = await fs.mkdtemp(path.join(tmpdir(), `moss-direct-probe-${mode}-`));
+    t.after(async () => {
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+    const dsh = createMockDsh({ allowed: [], sessions: [], agentPresets: mode });
+    const ctx = createFakeHost(dsh);
+    const manager = new GlobalVoiceManager({ ctx, store: new JsonStore({ dataDir: dir }), logger: ctx.logger });
+    t.after(async () => {
+      try {
+        await manager.dispose();
+      } catch {
+        /* ignore */
+      }
+    });
+    await manager.ensureReady();
+    assert.equal(await manager.canCreateWithStandardPreset(), expected, mode);
+  }
+
+  const dir = await fs.mkdtemp(path.join(tmpdir(), 'moss-direct-probe-missing-'));
+  t.after(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const dsh = createMockDsh({ allowed: [], sessions: [] });
+  const ctx = createFakeHost(dsh);
+  delete ctx.agentPresets;
+  const manager = new GlobalVoiceManager({ ctx, store: new JsonStore({ dataDir: dir }), logger: ctx.logger });
+  t.after(async () => {
+    try {
+      await manager.dispose();
+    } catch {
+      /* ignore */
+    }
+  });
+  await manager.ensureReady();
+  assert.equal(await manager.canCreateWithStandardPreset(), undefined);
+});
+
+test('direct-tools agent warns once per instance for repeated no-native-preset failures and warns again after recovery then another failure', async (t) => {
+  const dir = await fs.mkdtemp(path.join(tmpdir(), 'moss-direct-warn-once-'));
+  t.after(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const dsh = createMockDsh({ allowed: [], sessions: [], agentPresets: 'not-found' });
+  registerMockTool(dsh, 'demo_read');
+  const { logger, logs } = makeRecordingLogger();
+  const host = createFakeHost(dsh, logger);
+  const agent = new DirectToolsAgent({ ctx: host, dataDir: dir, getSettings: () => onSettings(['demo_read']), logger });
+  t.after(async () => {
+    try {
+      await agent.dispose();
+    } catch {
+      /* ignore */
+    }
+  });
+  const warnCount = () => logs.warn.filter((args) => args[1]?.code === DIRECT_TOOLS_NO_NATIVE_PRESET_CODE).length;
+
+  const first = await agent.ensure();
+  const second = await agent.ensure();
+  assert.equal(first.ready, false);
+  assert.equal(second.ready, false);
+  assert.equal(first.code, DIRECT_TOOLS_NO_NATIVE_PRESET_CODE);
+  assert.equal(second.code, DIRECT_TOOLS_NO_NATIVE_PRESET_CODE);
+  assert.equal(dsh.presetResolveCalls.length, 2, 'each ensure re-resolves so recovery stays automatic');
+  assert.equal(warnCount(), 1, 'repeated ensures warn only once per instance');
+
+  // Recovery: standard becomes available → ready resets the warn latch.
+  dsh.agentPresets.resolve = async (id) => ({ id: typeof id === 'string' && id.length > 0 ? id : 'ptc' });
+  dsh.agentPresets.mount = async (agentCtx) => {
+    if (agentCtx?.agent) dsh.tools.mountAgent(agentCtx.agent, 'native');
+  };
+  const recovered = await agent.ensure();
+  assert.equal(recovered.ready, true, JSON.stringify(recovered));
+
+  // Fail again on the same instance: the warn fires again.
+  agent.poisonIfCurrent(agent.getAgent());
+  dsh.agentPresets.resolve = async () => {
+    const error = new Error('Unknown agent preset: standard');
+    error.code = 'agent-preset/not-found';
+    throw error;
+  };
+  const failedAgain = await agent.ensure();
+  assert.equal(failedAgain.ready, false);
+  assert.equal(failedAgain.code, DIRECT_TOOLS_NO_NATIVE_PRESET_CODE);
+  assert.equal(warnCount(), 2, 'warn fires again after recovery');
+});
+
+test('manager direct tools: explicit standard offers the selected tool; ptc-root and not-found leave every catalog row with the new reason, warn, and offer no direct tools', async (t) => {
+  for (const mode of ['standard', 'ptc', 'not-found']) {
+    const dir = await fs.mkdtemp(path.join(tmpdir(), `moss-direct-manager-${mode}-`));
+    t.after(async () => {
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+    const dsh = createMockDsh({ allowed: [], sessions: [], agentPresets: mode });
+    registerMockTool(dsh, 'demo_read');
+    const { logger, logs } = makeRecordingLogger();
+    const host = createFakeHost(dsh, logger);
+    const manager = new GlobalVoiceManager({ ctx: host, store: new JsonStore({ dataDir: dir }), logger });
+    t.after(async () => {
+      try {
+        await manager.dispose();
+      } catch {
+        /* ignore */
+      }
+    });
+    await manager.ensureReady();
+    await manager.updateSettings({
+      directTools: { enabled: true, tools: ['demo_read'], hideDedicatedAgent: true, timeoutMs: 1000, maxOutputCodePoints: 800 },
+    });
+    const catalog = await manager.directToolsCatalog();
+    assert.equal(catalog.listerReady, true, mode);
+    const demo = catalog.entries.find((item) => item.name === 'demo_read');
+    assert.ok(demo, `${mode}: selected tool has a catalog row`);
+    await manager.prepareDirectTools();
+    const offered = manager.buildConfigureOptions(DEFAULT_PROFILE).tools.map((tool) => tool.name);
+    if (mode === 'standard') {
+      assert.equal(demo.available, true, mode);
+      assert.equal(demo.enabled, true, mode);
+      assert.equal(catalog.enabledCount, 1, mode);
+      assert.equal(offered.includes('demo_read'), true, `${mode}: selected tool is offered to MOSS`);
+      assert.equal(logs.warn.some((args) => args[1]?.code === DIRECT_TOOLS_NO_NATIVE_PRESET_CODE), false, mode);
+    } else {
+      assert.equal(demo.available, false, mode);
+      assert.equal(demo.enabled, false, mode);
+      assert.equal(catalog.enabledCount, 0, mode);
+      for (const item of catalog.entries) {
+        assert.equal(item.available, false, `${mode}: ${item.name} unavailable`);
+        assert.equal(item.unavailableReason, DIRECT_TOOL_NO_NATIVE_PRESET_REASON, `${mode}: ${item.name} reason`);
+      }
+      assert.equal(offered.includes('demo_read'), false, `${mode}: no direct tool offered to MOSS`);
+      assert.equal(
+        logs.warn.some((args) => args[1]?.code === DIRECT_TOOLS_NO_NATIVE_PRESET_CODE),
+        true,
+        `${mode}: warn log emitted`,
+      );
+    }
+  }
 });

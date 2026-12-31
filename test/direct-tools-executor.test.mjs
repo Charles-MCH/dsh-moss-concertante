@@ -289,7 +289,7 @@ async function setupInvoker(t, options = {}) {
 /* Dedicated Agent lifecycle + guard                                           */
 /* -------------------------------------------------------------------------- */
 
-test('direct-tools agent: lazy create in empty workspace, default preset, frozen-real-name guard allows/denies incl. own-scope + active loaders, normal dispose order (handle then guard), hide rebuild', async (t) => {
+test('direct-tools agent: lazy create in empty workspace, standard preset, frozen-real-name guard allows/denies incl. own-scope + active loaders, normal dispose order (handle then guard), hide rebuild', async (t) => {
   const dir = await makeTempDir(t);
   const dsh = createMockDsh({ allowed: [], sessions: [] });
   let readCalls = 0;
@@ -317,11 +317,11 @@ test('direct-tools agent: lazy create in empty workspace, default preset, frozen
   assert.equal(firstRecord.sessionId, first.sessionId);
   assert.equal(firstRecord.options.sessionId, first.sessionId);
   assert.equal(firstRecord.options.meta.cwd, path.join(dir, 'direct-tools-workspace'));
-  assert.equal(firstRecord.options.meta.agentPreset, 'default');
+  assert.equal(firstRecord.options.meta.agentPreset, 'standard');
   assert.equal(firstRecord.options.meta.origin, 'subagent');
   assert.equal(dsh.presetResolveCalls.length, 1);
   assert.equal(dsh.presetMountCalls.length, 1);
-  assert.equal(dsh.presetMountCalls[0].id, 'default');
+  assert.equal(dsh.presetMountCalls[0].id, 'standard');
   assert.equal(dsh.presetMountCalls[0].agent, firstRecord.agent);
 
   const workspace = path.join(dir, 'direct-tools-workspace');

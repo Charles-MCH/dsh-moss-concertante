@@ -45,9 +45,9 @@
 | --- | --- |
 | 创建 | **懒创建**：不随插件加载而建；仅当总开关**开启**时（读取工具目录，或通话开始 / 重连准备下发）才创建。总开关关闭时读取目录改用无作用域的 `ctx.tools.getAll()` 构建，**不创建 Agent、不加载 MCP** |
 | 工作目录 | 固定为空目录 `<dataDir>/direct-tools-workspace`（默认 `~/.dsh/moss-concertante/direct-tools-workspace`），不指向你的项目；插件只建目录，不往里写文件 |
-| preset | 使用 DSH 的**默认 Agent preset**，不另造专用 preset |
+| preset | 显式挂载 DSH 的原生 `standard` preset（传统模式）：**不跟随默认会话模式**，也不另造专用 preset。`standard` 不可用（not-found / broken / mount 失败 / 挂载后根工具只有 `run_code`）时直供整体不可用（`no-native-preset`），**不回落默认 PTC** |
 | 隐藏 | 默认以 `origin: subagent` 标记创建，从侧栏隐藏；可在卡片关掉。切换该开关后，下一次需要时重建专用会话（会话 id 形如 `moss-direct-tools-<uuid>`，旧会话被释放） |
-| 失败时 | 创建 / 读取目录失败或超时：设置页显示目录未就绪，本次通话**不下发任何直供工具**；不影响通话本身 |
+| 失败时 | 创建 / 读取目录失败或超时：设置页显示目录未就绪，本次通话**不下发任何直供工具**；不影响通话本身。`no-native-preset` 时目录仍返回全量工具，但每条标为不可用并显示原因，offer 为空；只记一条只含机器码的 warn |
 
 - 可选服务查找失败不抛出：只记调试日志（服务名、阶段 `get`/`property`、错误类型与截到 200 码点的短消息，不含凭据值）；专用 Agent 因此无法就绪时，目录未就绪原因末尾附加 `（read-failed）`，设置页与调用拒绝原因可见。
 
@@ -153,7 +153,7 @@
 单测使用模拟的 DSH 宿主与模拟 MOSS；以下各点尚未在真实 DSH + 真实 MOSS 通话上确认：
 
 - `guard` 在真实作用域链上的效果（包括外部调用经 `ctx.tools.execute` / `runMaintenance` 时是否每次都经过该 guard），以及冻结真实名集合 / 仅在内部调用期间放行的 loader 名在真实调用路径上的命中。
-- 默认 preset 实际解析出的工具根（专用 Agent 到底能看到哪些工具）。
+- 显式 `standard` preset 实际解析出的工具根（专用 Agent 到底能看到哪些工具），以及真实 profile 下 `standard` 是否可用（不可用时应显示 `no-native-preset` 原因）。
 - on-demand MCP loader 的真实参数形状。
 - 真实 DSH `runMaintenance` 的每 Agent 互斥行为（忙时同步 `already has active work`）、串行 FIFO 队列、总超时覆盖排队与目录获取；不响应中止信号的真实工具在宽限期后是否确实触发中毒替换，旧 `handle.dispose()` 在真实环境是否会被 2 秒上限放弃，以及 `agent/disposed` 事件在外部销毁 / 插件重载时的触发与下一次 `ensure()` 重建。
 - 需要审批的工具在专用 Agent 上的真实失败形状（当前按错误名 / 错误码前缀 / 文案正则识别）。
@@ -242,4 +242,4 @@
 
 - **单测（本机实跑，Node v26.13.1）**：`npx tsc -p tsconfig.json --noEmit` 与 `npx tsc -p tsconfig.client.json --noEmit` 均 0 错；`node --test --test-concurrency=4 test/*.test.mjs` → **786 通过 / 0 失败**（连续 6 次全量并发中 4 次全绿，另 2 次唯一失败是既有 `test/arbitration-mute.test.mjs` 计时 flake，单跑通过）；`node --test client/__tests__/` → **113 通过 / 0 失败**；`node --test test/diagnostics-parity.test.mjs` → 4/4。覆盖设置默认与钳制、目录 / 别名 / 排除 / 上限 / 已评审与新出现、专用 Agent 生命周期与 guard、执行器参数 / 超时 / 审批 / 文本投影 / 先脱敏后截断 / 串行与中毒恢复 / 取消、manager 下发与端到端路由、announce 全管线 / 就绪闸门 / 补播 / 持久化 / 诊断、卡片纯逻辑与文案。
 - **独立只读审查（两轮）**：Host 直供层；通知入口 + 客户端 + 文档与跨边界契约。均无 Critical。已按报告修复：真实 `runMaintenance` 互斥下的串行与卡死恢复、先脱敏后截断、冻结别名映射、总开关关闭零副作用、目录获取纳入总超时与外部销毁感知、启动就绪闸门、已口播后落盘失败重试、读队列失败不覆盖、已勾选行可取消、新出现标记与已评审清单、目录加载态与超时、计数与徽标文案等。
-- **尚未在真实环境验证**：见 §5.1 的 7 项（真实 DSH 作用域链、默认 preset 工具根、on-demand loader 参数、审批失败形状、专用会话隐藏与残留、别名后的真实 `session.update`、打断取消效果）。本轮没有在真实 MOSS 通话或真机 DSH 上操作。
+- **尚未在真实环境验证**：见 §5.1 的 7 项（真实 DSH 作用域链、`standard` preset 工具根、on-demand loader 参数、审批失败形状、专用会话隐藏与残留、别名后的真实 `session.update`、打断取消效果）。本轮没有在真实 MOSS 通话或真机 DSH 上操作。

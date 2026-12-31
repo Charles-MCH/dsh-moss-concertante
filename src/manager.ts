@@ -34,11 +34,13 @@ import type {
   PluginSettings,
   ProgressEntry,
   SessionCreatePermissionMode,
+  SessionCreatePreset,
   TaskRecord,
   TaskStatus,
   VoiceProfile,
 } from './types.js';
 import {
+  DIRECT_TOOLS_NO_NATIVE_PRESET_CODE,
   DirectToolsAgent,
   definitionsToListerEntries,
   isMcpLoaderToolName,
@@ -46,6 +48,7 @@ import {
 import { DirectToolsInvoker } from './direct-tools/invoker.js';
 import type { DirectToolInvocationDiagnostic } from './direct-tools/invoker.js';
 import {
+  DIRECT_TOOL_NO_NATIVE_PRESET_REASON,
   buildDirectToolCatalog,
   notReadyDirectToolCatalog,
   selectEnabledDirectTools,
@@ -3399,6 +3402,49 @@ export class GlobalVoiceManager implements SettingsPort {
   }
 
   /**
+   * SettingsPort: agent preset requested for sessions created by
+   * `concertante_voice_session_create`, read from the current settings. Any
+   * illegal/absent value falls back to the default `'standard'`.
+   */
+  getSessionCreatePreset(): SessionCreatePreset {
+    const value = this.settings.sessionCreatePreset;
+    return value === 'default' ? 'default' : 'standard';
+  }
+
+  /**
+   * Optional SettingsPort capability: probe whether the native `standard`
+   * preset is currently usable before the voice create tool requests it.
+   * `agentPresets` is read optionally via `ctx.get` (never a static inject).
+   * Returns `false` for not-found / broken / invalid, `true` for a healthy
+   * `standard`, and `undefined` when the service is unavailable (unknown).
+   */
+  async canCreateWithStandardPreset(): Promise<boolean | undefined> {
+    let presets: any;
+    try {
+      const host = this.ctx as { get?: (name: string) => unknown; agentPresets?: unknown };
+      if (typeof host.get === 'function') {
+        try {
+          presets = host.get('agentPresets');
+        } catch {
+          presets = undefined;
+        }
+      }
+      if (presets === undefined || presets === null) presets = host.agentPresets;
+    } catch {
+      presets = undefined;
+    }
+    if (!presets || typeof presets.resolve !== 'function') return undefined;
+    try {
+      const resolved = await presets.resolve('standard');
+      if (resolved === null || typeof resolved !== 'object') return false;
+      if ((resolved as { broken?: unknown }).broken !== undefined) return false;
+      return typeof (resolved as { id?: unknown }).id === 'string' && (resolved as { id: string }).id.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * SettingsPort: LLM review switches (model / watchdog / prevoice), read from
    * the current settings. Any illegal/absent field falls back to its default
    * (`model: 'moss'`, `watchdog: 'off'`, `prevoice: 'off'`).
@@ -4678,6 +4724,9 @@ export class GlobalVoiceManager implements SettingsPort {
     try {
       const status = await this.directToolsAgent.ensure();
       if (!status.ready) {
+        if (status.code === DIRECT_TOOLS_NO_NATIVE_PRESET_CODE) {
+          return this.noNativePresetDirectCatalog(settings);
+        }
         return { catalog: notReadyDirectToolCatalog(status.error ?? '直供专用 Agent 未就绪'), entries: [] };
       }
       try {
@@ -4690,6 +4739,34 @@ export class GlobalVoiceManager implements SettingsPort {
     } catch (error) {
       return { catalog: notReadyDirectToolCatalog(errorMessage(error)), entries: [] };
     }
+  }
+
+  /**
+   * Catalog used when the dedicated Agent cannot mount a native preset
+   * (`no-native-preset`): list the global tool definitions but mark EVERY row
+   * unavailable with the explicit reason so the settings page explains why
+   * nothing is offered. `selectEnabledDirectTools` never picks unavailable
+   * rows, so the direct-tool offer stays empty.
+   */
+  private noNativePresetDirectCatalog(
+    settings: DirectToolSettings,
+  ): { catalog: DirectToolCatalog; entries: DirectToolListerEntry[] } {
+    let entries: DirectToolListerEntry[] = [];
+    try {
+      const tools = this.ctx?.tools;
+      if (tools && typeof tools.getAll === 'function') {
+        const definitions = tools.getAll();
+        if (Array.isArray(definitions)) {
+          entries = definitionsToListerEntries(definitions).filter((entry) => !isMcpLoaderToolName(entry.name));
+        }
+      }
+    } catch {
+      entries = [];
+    }
+    const catalog = buildDirectToolCatalog(entries, settings, Date.now(), {
+      unavailableReason: DIRECT_TOOL_NO_NATIVE_PRESET_REASON,
+    });
+    return { catalog, entries };
   }
 
   /**
@@ -8305,6 +8382,9 @@ export class GlobalVoiceManager implements SettingsPort {
         sessionCreatePermission: raw.sessionCreatePermission === undefined
           ? current.sessionCreatePermission
           : (raw.sessionCreatePermission as PluginSettings['sessionCreatePermission']),
+        sessionCreatePreset: raw.sessionCreatePreset === undefined
+          ? current.sessionCreatePreset
+          : (raw.sessionCreatePreset as PluginSettings['sessionCreatePreset']),
         llmReview: raw.llmReview === undefined
           ? current.llmReview
           : (isRecord(raw.llmReview)

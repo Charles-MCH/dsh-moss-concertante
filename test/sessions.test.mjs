@@ -299,6 +299,213 @@ test('concertante_voice_session_create picks the only derived workspace when wor
   assert.equal(dsh.settings.getAllowedSessionIds().includes('sess-beta-new'), true);
 });
 
+test('concertante_voice_session_create passes agentPreset standard when sessionCreatePreset is standard, omits it for default, and keeps the legacy no-preset request when the getter is missing', async () => {
+  const standard = createMockDsh(baseOptions({ sessionCreatePreset: 'standard', createdSessionId: 'sess-std-1' }));
+  const outStd = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(standard));
+  assert.match(outStd, /已新建会话并自动加入白名单/);
+  assert.equal(outStd.includes('已回退'), false);
+  assert.deepEqual(standard.calls.create, [{ workspaceId: 'ws-alpha', agentPreset: 'standard' }]);
+  assert.equal(standard.settings.getAllowedSessionIds().includes('sess-std-1'), true);
+
+  const dflt = createMockDsh(baseOptions({ sessionCreatePreset: 'default', createdSessionId: 'sess-def-1' }));
+  const outDef = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(dflt));
+  assert.match(outDef, /已新建会话并自动加入白名单/);
+  assert.equal(outDef.includes('已回退'), false);
+  assert.deepEqual(dflt.calls.create, [{ workspaceId: 'ws-alpha' }]);
+
+  // Missing getter (older SettingsPort) keeps the legacy no-agentPreset create.
+  const legacy = createMockDsh(baseOptions({ createdSessionId: 'sess-legacy-1' }));
+  assert.equal('getSessionCreatePreset' in legacy.settings, false);
+  await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(legacy));
+  assert.deepEqual(legacy.calls.create, [{ workspaceId: 'ws-alpha' }]);
+
+  // Illegal value normalizes to the setting default 'standard'.
+  const illegal = createMockDsh(baseOptions({ sessionCreatePreset: 'bogus', createdSessionId: 'sess-illegal-1' }));
+  await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(illegal));
+  assert.deepEqual(illegal.calls.create, [{ workspaceId: 'ws-alpha', agentPreset: 'standard' }]);
+
+  // A throwing getter degrades to the legacy no-agentPreset create.
+  const throwing = createMockDsh(baseOptions({ sessionCreatePreset: 'standard', createdSessionId: 'sess-throw-1' }));
+  const throwingCtx = ctxOf(throwing, {
+    settings: {
+      ...throwing.settings,
+      getSessionCreatePreset() {
+        throw new Error('settings read failed');
+      },
+    },
+  });
+  const outThrow = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, throwingCtx);
+  assert.match(outThrow, /已新建会话并自动加入白名单/);
+  assert.deepEqual(throwing.calls.create, [{ workspaceId: 'ws-alpha' }]);
+});
+
+test('concertante_voice_session_create falls back to the DSH default session mode when standard fails and reports failure only when both attempts fail', async () => {
+  for (const code of ['agent-preset/not-found', 'agent-preset/invalid']) {
+    const dsh = createMockDsh(baseOptions({
+      sessionCreatePreset: 'standard',
+      create(request) {
+        if (request.agentPreset === 'standard') {
+          const error = new Error('Unknown agent preset: standard');
+          error.code = code;
+          throw error;
+        }
+        return { sessionId: 'sess-fallback-1' };
+      },
+    }));
+    const out = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(dsh));
+    assert.match(out, /已新建会话并自动加入白名单/);
+    assert.match(out, /已回退到 DSH 默认会话模式/);
+    assert.equal(dsh.calls.create.length, 2);
+    assert.deepEqual(dsh.calls.create[0], { workspaceId: 'ws-alpha', agentPreset: 'standard' });
+    assert.deepEqual(dsh.calls.create[1], { workspaceId: 'ws-alpha' });
+    assert.equal(dsh.settings.getAllowedSessionIds().includes('sess-fallback-1'), true);
+  }
+
+  const both = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    create() {
+      const error = new Error('Unknown agent preset: standard');
+      error.code = 'agent-preset/not-found';
+      throw error;
+    },
+  }));
+  const outBoth = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(both));
+  assert.match(outBoth, /新建会话失败/);
+  assert.equal(outBoth.includes('已回退'), false);
+  assert.equal(both.calls.create.length, 2);
+  assert.deepEqual(both.calls.create, [
+    { workspaceId: 'ws-alpha', agentPreset: 'standard' },
+    { workspaceId: 'ws-alpha' },
+  ]);
+});
+
+test('concertante_voice_session_create does not retry non-preset create failures: one create call and the original error is returned', async () => {
+  const dsh = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    create() {
+      const error = new Error('setup exploded: plugin X failed');
+      error.code = 'plugin/setup-failed';
+      throw error;
+    },
+  }));
+  const out = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(dsh));
+  assert.match(out, /^新建会话失败（工作区 alpha）：/);
+  assert.ok(out.includes('setup exploded: plugin X failed'));
+  assert.equal(dsh.calls.create.length, 1);
+  assert.deepEqual(dsh.calls.create, [{ workspaceId: 'ws-alpha', agentPreset: 'standard' }]);
+});
+
+test('concertante_voice_session_create does not treat a bare "preset" substring in a wrapped non-preset error as a preset failure', async () => {
+  const dsh = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    create() {
+      const error = new Error('failed to create session: gateway/internal: failed to load preset-independent plugin');
+      error.code = 'gateway/internal';
+      error.name = 'RemoteError';
+      throw error;
+    },
+  }));
+  const out = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(dsh));
+  assert.match(out, /^新建会话失败（工作区 alpha）：/);
+  assert.ok(out.includes('preset-independent plugin'));
+  assert.equal(out.includes('已回退'), false);
+  assert.equal(dsh.calls.create.length, 1);
+  assert.deepEqual(dsh.calls.create, [{ workspaceId: 'ws-alpha', agentPreset: 'standard' }]);
+});
+
+test('concertante_voice_session_create probes standard before creating: broken/not-found probe skips agentPreset once; healthy probe passes it; unknown probe keeps standard plus preset-failure fallback', async () => {
+  const unavailable = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    canCreateWithStandardPreset: false,
+    createdSessionId: 'sess-probe-bad',
+  }));
+  const outBad = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(unavailable));
+  assert.match(outBad, /已新建会话并自动加入白名单/);
+  assert.match(outBad, /已使用 DSH 默认会话模式/);
+  assert.equal(outBad.includes('已回退'), false);
+  assert.deepEqual(unavailable.calls.create, [{ workspaceId: 'ws-alpha' }]);
+  assert.equal(unavailable.settings.getAllowedSessionIds().includes('sess-probe-bad'), true);
+
+  const healthy = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    canCreateWithStandardPreset: true,
+    createdSessionId: 'sess-probe-ok',
+  }));
+  const outOk = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(healthy));
+  assert.match(outOk, /已新建会话并自动加入白名单/);
+  assert.equal(outOk.includes('已使用 DSH 默认会话模式'), false);
+  assert.equal(outOk.includes('已回退'), false);
+  assert.deepEqual(healthy.calls.create, [{ workspaceId: 'ws-alpha', agentPreset: 'standard' }]);
+
+  // No probe capability (agentPresets service unavailable / older Host): keep
+  // asking for standard and fall back only when create reports a preset error.
+  const unknown = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    create(request) {
+      if (request.agentPreset === 'standard') {
+        const error = new Error('Unknown agent preset: standard');
+        error.code = 'agent-preset/not-found';
+        throw error;
+      }
+      return { sessionId: 'sess-unknown-fallback' };
+    },
+  }));
+  assert.equal('canCreateWithStandardPreset' in unknown.settings, false);
+  const outUnknown = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(unknown));
+  assert.match(outUnknown, /已回退到 DSH 默认会话模式/);
+  assert.deepEqual(unknown.calls.create, [
+    { workspaceId: 'ws-alpha', agentPreset: 'standard' },
+    { workspaceId: 'ws-alpha' },
+  ]);
+
+  // A throwing probe degrades to unknown (still asks for standard).
+  const throwing = createMockDsh(baseOptions({ sessionCreatePreset: 'standard', createdSessionId: 'sess-probe-throw' }));
+  const throwingCtx = ctxOf(throwing, {
+    settings: {
+      ...throwing.settings,
+      canCreateWithStandardPreset() {
+        throw new Error('probe failed');
+      },
+    },
+  });
+  const outThrow = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, throwingCtx);
+  assert.match(outThrow, /已新建会话并自动加入白名单/);
+  assert.deepEqual(throwing.calls.create, [{ workspaceId: 'ws-alpha', agentPreset: 'standard' }]);
+});
+
+test('concertante_voice_session_create reports the actually used preset when DSH returns a different agentPreset, and stays quiet for standard or a missing field', async () => {
+  const ptc = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    create() {
+      return { sessionId: 'sess-actual-ptc', agentPreset: 'ptc' };
+    },
+  }));
+  const outPtc = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(ptc));
+  assert.match(outPtc, /已新建会话并自动加入白名单/);
+  assert.ok(outPtc.includes('实际使用的是 ptc'));
+  assert.deepEqual(ptc.calls.create, [{ workspaceId: 'ws-alpha', agentPreset: 'standard' }]);
+
+  const noField = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    create() {
+      return { sessionId: 'sess-no-field' };
+    },
+  }));
+  const outNone = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(noField));
+  assert.match(outNone, /已新建会话并自动加入白名单/);
+  assert.equal(outNone.includes('实际使用的是'), false);
+
+  const standard = createMockDsh(baseOptions({
+    sessionCreatePreset: 'standard',
+    create() {
+      return { sessionId: 'sess-actual-standard', agentPreset: 'standard' };
+    },
+  }));
+  const outStd = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(standard));
+  assert.match(outStd, /已新建会话并自动加入白名单/);
+  assert.equal(outStd.includes('实际使用的是'), false);
+});
+
 test('concertante_voice_session_create refuses when no workspace can be derived (empty or fully filtered whitelist)', async () => {
   const empty = createMockDsh(baseOptions({ allowed: [] }));
   const emptyOut = await dsh_session_create.execute({ workspaceId: 'ws-alpha' }, ctxOf(empty));

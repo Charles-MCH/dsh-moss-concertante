@@ -219,6 +219,25 @@ export interface SettingsPort {
    * any illegal value is treated as `'auto'` by the tool.
    */
   getSessionCreatePermission?(): 'auto' | 'workspace-write' | 'default';
+  /**
+   * Agent preset for sessions created by `concertante_voice_session_create`
+   * (`'standard' | 'default'`). Optional so custom/older SettingsPort
+   * implementations keep working: a MISSING getter (an older Host/port that
+   * never supported this setting) keeps the legacy behaviour and passes no
+   * `agentPreset`; a throwing getter also degrades to no `agentPreset`; an
+   * illegal value normalizes to the setting default `'standard'`.
+   */
+  getSessionCreatePreset?(): 'standard' | 'default';
+  /**
+   * Optional pre-create probe for the native `standard` preset: the Host reads
+   * `agentPresets.resolve('standard')` (read-only, starts no Agent). `true` =
+   * available, `false` = not-found / broken / invalid, `undefined` = unknown
+   * (service absent or unsupported). Optional so custom/older SettingsPort
+   * implementations keep working; a missing method or a throw is treated as
+   * unknown (the tool then asks for `standard` and falls back only on a
+   * preset-related create failure).
+   */
+  canCreateWithStandardPreset?(): boolean | undefined | Promise<boolean | undefined>;
 }
 
 /* -------------------------------------------------------------------------- */

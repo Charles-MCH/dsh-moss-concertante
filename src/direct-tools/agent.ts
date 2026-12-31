@@ -2,9 +2,13 @@
  * Dedicated MOSS direct-tools Agent (lazy, hidden by default).
  *
  * The Agent is the *only* execution scope for MOSS direct tools. It lives in a
- * fixed, empty workspace (`<dataDir>/direct-tools-workspace`), mounts the
- * default Agent preset (never a home-grown one) and registers one guard in its
- * own setup scope. DSH evaluates the guard for every call that names this
+ * fixed, empty workspace (`<dataDir>/direct-tools-workspace`), explicitly
+ * mounts the native/traditional `standard` Agent preset (never the profile
+ * default, which may be PTC, and never a home-grown one) and registers one
+ * guard in its own setup scope. When `standard` is unavailable (not-found /
+ * broken / only `run_code` is visible after mounting) the direct tools are
+ * marked unavailable with the machine code `no-native-preset`; the code never
+ * falls back to the default PTC preset. DSH evaluates the guard for every call that names this
  * Agent, including calls routed through an external `ctx.tools.execute`, so
  * the guard is the real allowlist gate:
  *
@@ -42,6 +46,7 @@ import { randomUUID as nodeRandomUUID } from 'node:crypto';
 import * as path from 'node:path';
 
 import { isKnownDshBuiltin } from './builtin-policy.js';
+import { DIRECT_TOOL_NO_NATIVE_PRESET_REASON } from './catalog.js';
 import { normalizeDirectToolSettings } from './settings.js';
 import type {
   DirectToolLister,
@@ -69,6 +74,33 @@ export interface DirectToolsAgentStatus {
   ready: boolean;
   sessionId?: string;
   error?: string;
+  /** Machine reason code when not ready (e.g. `no-native-preset`). */
+  code?: string;
+}
+
+/** Preset id the dedicated direct-tools Agent explicitly mounts. */
+export const DIRECT_TOOLS_AGENT_PRESET = 'standard';
+/** Machine reason code: the native preset is missing, broken, or behaves as PTC. */
+export const DIRECT_TOOLS_NO_NATIVE_PRESET_CODE = 'no-native-preset';
+/** The only root tool a PTC (programmatic tool calling) preset exposes. */
+const RUN_CODE_TOOL_NAME = 'run_code';
+
+/** Internal marker converted to `no-native-preset` by `doEnsure`. */
+class NativePresetUnavailableError extends Error {
+  readonly code = DIRECT_TOOLS_NO_NATIVE_PRESET_CODE;
+  constructor(message: string) {
+    super(message);
+    this.name = 'NativePresetUnavailableError';
+  }
+}
+
+function isNativePresetUnavailable(error: unknown): boolean {
+  if (error instanceof NativePresetUnavailableError) return true;
+  if (error !== null && typeof error === 'object') {
+    const code = (error as { code?: unknown }).code;
+    if (code === DIRECT_TOOLS_NO_NATIVE_PRESET_CODE) return true;
+  }
+  return false;
 }
 
 /** Bounded wait for `handle.dispose()` on a poisoned Agent. */
@@ -274,6 +306,9 @@ export class DirectToolsAgent implements DirectToolLister {
   private ready = false;
   private poisoned = false;
   private failure: string | null = null;
+  private failureCode: string | null = null;
+  /** Warn only once per instance while repeated ensures keep seeing no native preset. */
+  private warnedNoNativePreset = false;
   private ensuring: Promise<DirectToolsAgentStatus> | null = null;
   private disposing: Promise<void> | null = null;
   private disposed = false;
@@ -322,6 +357,7 @@ export class DirectToolsAgent implements DirectToolLister {
       return {
         ready: false,
         ...(this.failure !== null ? { error: this.failure } : { error: '直供专用 Agent 未就绪' }),
+        ...(this.failureCode !== null ? { code: this.failureCode } : {}),
       };
     }
     return { ready: true, ...(this.createdSessionId !== null ? { sessionId: this.createdSessionId } : {}) };
@@ -380,6 +416,7 @@ export class DirectToolsAgent implements DirectToolLister {
       await this.disposeCurrent();
     }
     this.lastReadFailure = null;
+    this.failureCode = null;
     try {
       const cwd = this.workspaceDir;
       // Fixed, empty dedicated workspace: create if missing, never write files into it.
@@ -389,9 +426,20 @@ export class DirectToolsAgent implements DirectToolLister {
       if (!presets || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') {
         throw new Error('DSH 未提供 Agent preset 服务（agentPresets），无法创建直供专用会话');
       }
-      const resolved = await presets.resolve();
+      // Explicitly resolve the native `standard` preset. Never fall back to the
+      // profile default (which may be PTC): not-found / broken / no-default all
+      // degrade to "direct tools unavailable" with code `no-native-preset`.
+      let resolved: any;
+      try {
+        resolved = await presets.resolve(DIRECT_TOOLS_AGENT_PRESET);
+      } catch (error) {
+        throw new NativePresetUnavailableError(`resolve(${DIRECT_TOOLS_AGENT_PRESET}) failed: ${errorMessage(error)}`);
+      }
+      const broken = resolved !== null && typeof resolved === 'object' && resolved.broken !== undefined;
       const agentPreset = typeof resolved?.id === 'string' && resolved.id.length > 0 ? resolved.id : undefined;
-      if (agentPreset === undefined) throw new Error('解析默认 Agent preset 失败');
+      if (agentPreset === undefined || broken) {
+        throw new NativePresetUnavailableError(`native preset ${DIRECT_TOOLS_AGENT_PRESET} is unavailable`);
+      }
       const agents = this.lookupService('agents');
       if (!agents || typeof agents.create !== 'function') throw new Error('ctx.agents.create 不可用');
       const sessionId = `moss-direct-tools-${this.uuid()}`;
@@ -404,7 +452,11 @@ export class DirectToolsAgent implements DirectToolLister {
           sessionId,
           meta,
           setup: async (agentCtx: any) => {
-            await presets.mount(agentCtx, agentPreset);
+            try {
+              await presets.mount(agentCtx, agentPreset);
+            } catch (error) {
+              throw new NativePresetUnavailableError(`mount(${agentPreset}) failed: ${errorMessage(error)}`);
+            }
             const scopedTools = this.lookupService('tools', agentCtx);
             if (!scopedTools || typeof scopedTools.guard !== 'function') {
               throw new Error('专用 Agent 作用域的 tools.guard 不可用');
@@ -444,8 +496,18 @@ export class DirectToolsAgent implements DirectToolLister {
       if (!tools || typeof tools.getAll !== 'function') throw new Error('ctx.tools.getAll 不可用');
       const visible = tools.getAll(handle.agent);
       if (!Array.isArray(visible)) throw new Error('ctx.tools.getAll 返回异常');
+      const visibleNames = visible
+        .map((definition: any) => (definition !== null && typeof definition === 'object' ? definition.name : undefined))
+        .filter((name: unknown): name is string => typeof name === 'string' && name.length > 0);
+      // A PTC preset exposes only `run_code` as its root tool: never treat that
+      // as a healthy native Agent (even when `standard` was configured as PTC).
+      if (visibleNames.length > 0 && visibleNames.every((name: string) => name === RUN_CODE_TOOL_NAME)) {
+        throw new NativePresetUnavailableError('native preset exposes only run_code');
+      }
       this.ready = true;
       this.failure = null;
+      this.failureCode = null;
+      this.warnedNoNativePreset = false;
       return this.status();
     } catch (error) {
       // The lookup helper may assign this while the try block awaits; TS's
@@ -453,13 +515,33 @@ export class DirectToolsAgent implements DirectToolLister {
       const readFailure = this.lastReadFailure as ReadServiceFailure | null;
       const baseReason = errorMessage(error);
       const reason = readFailure === null ? baseReason : `${baseReason}（read-failed）`;
+      const noNativePreset = isNativePresetUnavailable(error);
       await this.disposeCurrent();
-      this.failure = reason;
-      this.logger.debug?.('dsh-moss-concertante: direct-tools dedicated agent unavailable', {
-        reason,
-        ...(readFailure !== null ? { readFailedService: readFailure.service } : {}),
-      });
-      return { ready: false, error: reason };
+      this.failure = noNativePreset ? DIRECT_TOOL_NO_NATIVE_PRESET_REASON : reason;
+      this.failureCode = noNativePreset ? DIRECT_TOOLS_NO_NATIVE_PRESET_CODE : null;
+      if (noNativePreset) {
+        // Warn once per instance: repeated ensures (settings page, pre-call
+        // prepare) keep re-resolving so recovery is automatic, but must not
+        // spam the log on a profile that permanently lacks the preset.
+        if (!this.warnedNoNativePreset) {
+          this.warnedNoNativePreset = true;
+          // Machine code only: never log tool names, paths, or credentials.
+          this.logger.warn?.('dsh-moss-concertante: direct tools unavailable', {
+            code: DIRECT_TOOLS_NO_NATIVE_PRESET_CODE,
+          });
+        }
+      } else {
+        this.warnedNoNativePreset = false;
+        this.logger.debug?.('dsh-moss-concertante: direct-tools dedicated agent unavailable', {
+          reason,
+          ...(readFailure !== null ? { readFailedService: readFailure.service } : {}),
+        });
+      }
+      return {
+        ready: false,
+        error: this.failure,
+        ...(this.failureCode !== null ? { code: this.failureCode } : {}),
+      };
     }
   }
 
@@ -473,6 +555,7 @@ export class DirectToolsAgent implements DirectToolLister {
   /** Normal disposal: dispose the handle first, then withdraw the guard. Idempotent. */
   private async disposeCurrent(): Promise<void> {
     this.ready = false;
+    this.failureCode = null;
     this.loadedServers.clear();
     this.activeLoaderNames.clear();
     const handle = this.handle;

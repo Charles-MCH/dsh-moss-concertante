@@ -218,18 +218,56 @@ function resultErrorMessage(result: any): string {
   return '工具执行失败';
 }
 
+/**
+ * Structured identities of a call stopped by DSH's permission layer. Auto
+ * review (0.4.1+) denies a whole model response from its own `tools.guard` /
+ * pre-execute listener: `AUTO_REVIEW_*` codes plus `AUTO_PRESET_UNAVAILABLE`
+ * when a Session still selects Auto while the integration is not loaded.
+ */
+const AUTO_REVIEW_ERROR_NAMES: ReadonlySet<string> = new Set([
+  'AutoReviewDeniedError',
+  'AutoReviewStoppedError',
+  'AutoReviewUserRejectedError',
+  'AutoReviewFailedError',
+  'AutoPresetUnavailableError',
+]);
+
+/**
+ * Model-facing texts of the same permission-layer stops, matched only when a
+ * result carries no structured identity (or a gateway stripped it). They are
+ * exact auto-review sentences; ordinary tool failures, network and argument
+ * errors never match. The `Auto review ...` lines cover DSH 0.4.0 and older.
+ */
+const AUTO_REVIEW_MESSAGE_PATTERNS: readonly RegExp[] = [
+  /the auto-permission reviewer (?:rejected|allowed) call \d+ of your response/i,
+  /the auto-permission reviewer couldn't (?:review|find)/i,
+  /^the user rejected call \d+ of your response after the auto-permission reviewer/i,
+  /^auto mode is not available, so this call was not executed/i,
+  /^auto review rejected tool "/i,
+  /^auto review denied tool "/i,
+  /^auto review of tool ".*" failed/i,
+];
+
+function isAutoReviewFailure(info: any): boolean {
+  if (typeof info.code === 'string'
+    && (info.code.startsWith('AUTO_REVIEW_') || info.code === 'AUTO_PRESET_UNAVAILABLE')) return true;
+  return typeof info.name === 'string' && AUTO_REVIEW_ERROR_NAMES.has(info.name);
+}
+
 function isApprovalFailure(result: any): boolean {
   const info = result?.error?.info;
   if (info && typeof info === 'object') {
     if (info.name === 'ApprovalError') return true;
     if (typeof info.code === 'string' && info.code.startsWith('APPROVAL_')) return true;
+    if (isAutoReviewFailure(info)) return true;
   }
   const message = typeof result?.error?.message === 'string' ? result.error.message : '';
   return /approval\.request\(\) outside an open turn/i.test(message)
     || /requires approval/i.test(message)
     || /approval for tool/i.test(message)
     || /the user rejected tool/i.test(message)
-    || /no approval channel/i.test(message);
+    || /no approval channel/i.test(message)
+    || AUTO_REVIEW_MESSAGE_PATTERNS.some((pattern) => pattern.test(message));
 }
 
 export class DirectToolsInvoker {

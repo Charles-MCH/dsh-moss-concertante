@@ -41,7 +41,7 @@
 - **远程网关**只接受插件令牌（设备令牌/一次性 audio ticket），与 DSH 登录态无关；它通过 `GatewayHostPort` 调用管理器，不直接连接 MOSS，也不直接读写 MOSS 凭据。
 - **MOSS 上游**：`src/moss/connection.ts` 用 `ws` 自管一条 WSS 连接并实现 MOSS-Live 实时协议（`attach_session`、`session.update`、`media.configure`、`media.output.configure`、`response.*`、`session.delegation.*`、`session.commentary.append` 等）。`@mossai/mosslive` 0.2.0 是 `package.json` 声明的官方 SDK 依赖；`scripts/probe/` 使用其 `connectLive`/`attachDelegation` 做协议探针。令牌只走 MOSS 上游的 `Authorization: Bearer` 头。
 - 只读语音状态流：`src/voice-activity.ts` 从 Manager 既有信号（`onStateChange`/`onAudioOut`/`onRunAudioEnd` 与白名单帧漏斗）派生 `phase` 与正交标志，不持有 PCM/文本/参数；经进程内 Cordis service `mossConcertanteVoice` 与 owner-only SSE `GET /api/moss-concertante/events` 只读发布，远程网关另由 `src/gateway/events.ts` 提供设备 Bearer 鉴权的只读 `GET /events`；完整契约见 [voice-status.md](./voice-status.md)。
-- 语音直供工具与通知入口：`src/direct-tools/` 在用户于设置页勾选后，把少量 DSH/MCP 工具经专用 Agent（guard 白名单）与独立执行器提供给 MOSS 直接调用（默认关闭）；`src/announce/` 提供入站 DSH 工具 `concertante_backend_announce`，让白名单会话的 Agent 让 MOSS 口播一条消息；使用者文档见 [direct-tools.md](./direct-tools.md)。
+- 语音直供工具与通知入口：`src/direct-tools/` 在用户于设置页勾选后，把少量 DSH/MCP 工具经专用 Agent（guard 白名单）与独立执行器提供给 MOSS 直接调用（默认关闭）；`src/announce/` 提供入站 DSH 工具 `concertante_backend_announce`，让白名单会话的 Agent 让 MOSS 口播一条消息；使用者文档见 [direct-tools.md](./direct-tools.md)。直供专用 Agent 固定显式挂载原生 `standard` 预设，不跟随 profile 默认（DSH 0.4.1 起默认会话模式可能是 PTC）；`standard` 不可用时统一为 `no-native-preset`、不回落 PTC（见 §3.12）。
 - **派发承诺看门狗**：`src/watchdog/dispatch-promise.ts` 是纯状态机，管理器只在权威最终助手字幕（`reason === 'done'`）上布防；检测到承诺派发/声称已派发的中文句子后，若截止时仍没有足够的后台动作，就经既有未绑定 commentary 播报通道提醒一次。可选 LLM 复核（`settings.llmReview.watchdog`，默认 `off`）只决定是否提醒/追加合格 factLine，提醒正文仍由代码生成；只记元数据，不改协议、不改诊断字段（见 §3.8）。
 - **播报去重与长回执**：`ConnectionHub.sendAppend` 对绑定任务的进度/最终回执做内容级去重；LLM 播报前过滤（`src/moss/prevoice.ts`，默认 `off`）在 2000 码点硬切与写 Outbox 之前对绑定任务的 `final`/`progress`/`waiting` 帧做去重/长文压缩，`final` 永不丢弃；超限最终回执尾部换成指向目标会话的提示，`task.result` 保留全文（见 §3.9）。
 - **MOSS 文本模型预检**：`src/moss/chat.ts` 提供与语音链路独立的文本模型客户端，只有手动调用 owner-only RPC `mossLlm.preflight` 时才请求；预检本身仍只是连接预检，不改变语音链路（见 §3.10）；共享该客户端的 LLM 审核（看门狗复核与播报前过滤）另见 §3.11。
@@ -58,10 +58,10 @@
 | 目标会话执行器 | [`src/executor/task-executor.ts`](../src/executor/task-executor.ts)、[`turn-tracker.ts`](../src/executor/turn-tracker.ts) | 在目标会话主代理上下文里发起/等待一个 turn，按事件归属判定结果；处理 `waiting_user`、取消、外源输入降级与 `attributionWarning`；对绑定 turn 动态暴露 `concertante_backend_report_progress`。 |
 | 交互桥 | [`src/interaction.ts`](../src/interaction.ts) | 以 `{prepend:true}` 注册 `user-questions/request` 与 `approval/request` waterfall；只在通话进行且请求来自当前目标会话时接管，PC/手机/MOSS 口述竞速；意图审批固定语义；凭据提醒与展示上限；用请求的 `AbortSignal` 触发 PC 原生取消路径。 |
 | 凭据工具 | [`src/credentials/tools.ts`](../src/credentials/tools.ts) | 两个全局注册工具：`concertante_backend_get_credential({ref})`（仅该 ref 的 `allowBackendModelRead=true` 且非保留 ref 时返回明文）与 `concertante_backend_request_credential({ref, reason})`（记录提醒并经网关广播）。执行时校验开关、调用者与保留 ref。 |
-| 会话/白名单 | [`src/sessions/whitelist.ts`](../src/sessions/whitelist.ts)、[`src/sessions/tools.ts`](../src/sessions/tools.ts)、[`src/sessions/task-control-tools.ts`](../src/sessions/task-control-tools.ts)、[`src/sessions/ports.ts`](../src/sessions/ports.ts) | 白名单校验与目标会话可见性；前台语音工具（会话列表/选择/新建、任务、待取回执、回答提问、任务取消/补充）；工作区 v3 适配与显示名回退；语音新建会话的权限应用；DSH 会话/工作区/工具注册端口。 |
+| 会话/白名单 | [`src/sessions/whitelist.ts`](../src/sessions/whitelist.ts)、[`src/sessions/tools.ts`](../src/sessions/tools.ts)、[`src/sessions/task-control-tools.ts`](../src/sessions/task-control-tools.ts)、[`src/sessions/ports.ts`](../src/sessions/ports.ts) | 白名单校验与目标会话可见性；前台语音工具（会话列表/选择/新建、任务、待取回执、回答提问、任务取消/补充）；工作区 v3 适配与显示名回退；语音新建会话的权限与模式应用；DSH 会话/工作区/工具注册端口。 |
 | 摘要器与 Timeline | [`src/summarizer.ts`](../src/summarizer.ts)、[`src/timeline.ts`](../src/timeline.ts) | 旧回执（无法再实时 append 的委派）生成极简摘要；仅在 Timeline 投影可用且开关开启时产生自动回执。 |
 | 看门狗与 LLM 审核 | [`src/watchdog/dispatch-promise.ts`](../src/watchdog/dispatch-promise.ts)、[`src/moss/review-model.ts`](../src/moss/review-model.ts)、[`src/moss/dsh-review-model.ts`](../src/moss/dsh-review-model.ts)、[`src/moss/prevoice.ts`](../src/moss/prevoice.ts)、[`src/moss/prompts.ts`](../src/moss/prompts.ts) | 派发承诺/补充承诺状态机与可选 LLM 复核（strict/loose 阈值、factLine 校验、超时/熔断/verdict 缓存）；审核模型客户端（MOSS 文本模型 / DSH 辅助模型槽位适配器）；播报前去重/压缩过滤（代码硬校验、按 run 串行与抢占）；审核提示词常量。 |
-| 持久化 | [`src/store.ts`](../src/store.ts) | JSON 原子写、目录级进程锁、滚动上限、损坏恢复、令牌（哈希）、转写 JSONL、诊断文件、Outbox、摘要与设置（含 `llmReview` 的默认值与归一化）。 |
+| 持久化 | [`src/store.ts`](../src/store.ts) | JSON 原子写、目录级进程锁、滚动上限、损坏恢复、令牌（哈希）、转写 JSONL、诊断文件、Outbox、摘要与设置（含 `sessionCreatePreset`、`llmReview` 的默认值与归一化）。 |
 | RPC 控制面 | [`src/rpc.ts`](../src/rpc.ts) | 解析 `/moss-concertante` 端点；owner 校验；设置/凭据/令牌/配对二维码/网关候选/语音列表/校验/试听/交互应答/通话控制；`mossLlm.preflight` / `mossLlm.status`；`state` 附带 `recentTranscript`。 |
 | 音频票与网关运行时 | [`src/gateway/audio-tickets.ts`](../src/gateway/audio-tickets.ts)、[`runtime.ts`](../src/gateway/runtime.ts)、[`auto-token.ts`](../src/gateway/auto-token.ts)、[`pairing.ts`](../src/gateway/pairing.ts)、[`tailscale.ts`](../src/gateway/tailscale.ts) | 进程内一次性回环 audio ticket；网关绑定状态与一次性自动令牌明文；配对内容与校验；Tailscale 地址候选探测。 |
 | 远程网关 | [`src/gateway/server.ts`](../src/gateway/server.ts)、[`ports.ts`](../src/gateway/ports.ts) | 回环/可选 Tailscale 双监听、HTTP 端点、`/audio` WS、令牌校验与吊销事件、配对兑换、握手快照、每连接静音、上行仲裁、下行音频队列与背压、`client-diagnostics` 白名单校验与转发、诊断计数。 |
@@ -141,7 +141,8 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 - **工作区 v3**：DSH 0.4.0-alpha.1 起 `Workspace` 不再带 `path`/`status()`（工作区存储 v3，rc.1 同样使用）；目录经 `ctx.workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)` 读取。**归属只看 `sessionIds` 成员关系**，允许多个工作区共享同一目录；`path` 仅作为 legacy 形状（0.3.x、本地 pre-tag 树、测试夹具）保留，`workspaceOfSession` 的 `cwd` 兜底也只对带 `path` 的 legacy 记录生效。`resolveWorkspaceDirectory` 防御式解析：服务/方法缺失、抛错或空串都返回 `undefined`，不影响列表与工具。
 - **显示名回退链**：解析目录 basename → `title` → 会话 `cwd` basename（仅未命中工作区的会话）→ id 前 8 码点 → `(未命名工作区)`；所有候选统一清洗（折叠空白、去控制符、`（` `）` `、` 换空格、≤80 码点）。`deriveWorkspaces` 只派生拥有可见会话的工作区（会话新建的候选派生包含白名单内的空白会话），`base` 必非空、`path` 可选；`concertante_voice_session_create` 的候选与 owner RPC `sessions.list` 都使用该显示名。
 - **语音新建会话的权限**（`settings.sessionCreatePermission`，默认 `auto`）：`concertante_voice_session_create` 只在**白名单写入成功且写后中止检查通过之后**、只对**刚创建的那个会话**调用宿主权限预设服务（`permissionPresets.setPreset`，经 `ctx.get('permissionPresets')` 或 `ctx.permissionPresets` 装配）；任何失败/中止路径都不碰权限。三选一：`auto`（先试 DSH 实验性 Auto review，不可用/失败降级「工作区内修改」，再失败沿用会话默认）、`workspace-write`（只试工作区内修改）、`default`（完全不调用权限端口）。成功句后追加「权限模式：…」；缺失/抛错的宿主权限端口不会让新建失败。
-- **自动审查的安全含义**：Auto review 不使用文件沙箱，采用 Full access（`danger-full-access`）沙箱值 + `ask` 审批策略，由模型在每次工具调用前审查，被拒绝的调用交由用户批准；会消耗额外 token，属实验性功能。这是 DSH 侧预设的语义，插件只是把刚创建的会话切到该预设。
+- **语音新建会话的模式**（`settings.sessionCreatePreset`，默认 `standard`）：`standard` 显式请求 DSH 原生/传统 `standard` 预设（后台进度上报等工具可直接调用）；`default` 不传 `agentPreset`，跟随 DSH 默认会话模式（可能是 PTC）。DSH 0.4.1 起默认会话模式可能是 PTC，因此默认显式请求 `standard`。`dsh_session_create` 在 `standard` 下先经可选端口 `canCreateWithStandardPreset` 探测（管理器经 `ctx.get('agentPresets')` 只读 `resolve('standard')`，不启动 Agent）：明确不可用（not-found / broken / 无效）时不传 `agentPreset` 创建并在成功句中说明，未知（端口或服务缺失）时才传 `agentPreset:'standard'`；`create` 只在预设类错误（`agent-preset/not-found|invalid|no-default` 或错误名/文案含 preset）时去掉 `agentPreset` 回退重试一次，其它错误原样失败、不重复铸造会话；成功后核对 DSH 返回的 `created.agentPreset`，与请求的 `standard` 不符时在成功句说明。设置端口缺失/抛错时保持旧行为（不传 `agentPreset`），非法设置值归一化为 `standard`。
+- **自动审查的安全含义**：Auto review 不使用文件沙箱，采用 Full access（`danger-full-access`）沙箱值 + `ask` 审批策略；由模型按整个响应审查工具调用，安全的调用可跳过；一旦拒绝，整个响应都不执行；仅审查失败时才询问用户；卸载自动审查后，活动的自动审查会话会落到「工作区内修改」。会消耗额外 token，属实验性功能。这是 DSH 侧预设的语义，插件只是把刚创建的会话切到该预设。
 
 ### 3.7 任务取消与补充
 
@@ -195,7 +196,14 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 - **调用流程与流式接口**：`src/moss/dsh-review-model.ts` 依次 `slot.resolve(primary, signal)`（`primary` 来自当前 DSH 默认模型，若有）→ 同意校验 → `ctx.llm.prepareCall({provider, model, temperature: 0, maxTokens: input.maxTokens ?? 1536}, signal, configure)` → `prepared.stream({...prepared.config, system, messages:[{role:'user', content:[{type:'text', text:user}]}], signal})`。DSH 只有流式接口、**没有 JSON 模式**：不传 `response_format`，依赖提示词加严格解析。只累积 `text-delta`，忽略 reasoning/usage；`block-start`/`block-end` 只允许 text/reasoning，`tool-call-delta` 或其他非文本块按 `bad-output` 失败；成功必须有显式 `finish` 且 `reason.kind === 'stop'`（`max-tokens` → `truncated`，`aborted` → `timeout`，`error` → 映射其失败机器码），无 `finish` → `no-finish`，空文本 → `empty-content`。默认超时 6000 ms，默认 `maxTokens` 1536。
 - **同意与错误码**：DSH 辅助模型适配器对非本地 provider 只在 `getConsent() === true` 后调用，校验位于 `prepareCall`/`stream` **之前**，任何抛错/未知 provider 都按 fail closed；`getConsent` 读摘要器的 `summarizerCloudConsent`，因此该开关只约束发往 DSH 所选模型提供方的调用（DSH 辅助模型审核输入）。MOSS 文本模型审核客户端（`createReviewModel('moss', ...)`）不经过该适配器、也不读 `summarizerCloudConsent`（只用 `getApiKey`），由 `settings.llmReview` 的模式开关控制（默认 `off`，关闭时不调用任何模型）。本地 provider 仅当 DSH `llm.listProviders()` 元数据显式标记 local/onDevice 时豁免；真实 DSH 当前无该字段，因此一律需要同意；未同意返回 `cloud-consent-required`。适配器只检查机器 `code`，错误码只含：`no-model`、`bad-config`、`timeout`、`network`、`auth`、`rate-limit`、`quota`、`too-long`、`http-<status>`、`provider-error`、`cloud-consent-required`、`bad-output`、`no-finish`、`empty-content`、`truncated`；不记录/返回提示词、正文或上游 `message`，适配器自身不写日志。
 - **数据与回退**：看门狗复核输入（最近对话、任务标题、动作清单）与播报前过滤输入（待播文本、任务历史、最近口播）只在对应功能模式非 `off` 且审核模型可用时发送给所选模型提供方（选择 MOSS 文本模型时发给 MOSS，不受云同意开关约束；选择 DSH 辅助模型时发给 DSH 所选 provider，非本地 provider 需云同意）；LLM 审核默认关闭，关闭时不调用任何模型；审核日志只含元数据。任一后端不可用、超时、解析失败或校验失败都回退确定性规则路径（看门狗照常提醒；播报前过滤发送原文）。
-- **设置页布局与文案**：`client/settings.ts` 把「语音新建会话的权限」与「LLM 审核」两张卡片放在设置页最底部；「LLM 审核」解释文案（`settings.llmReview.desc`）说明它用文本模型复核看门狗判断与播报前去重/压缩、关闭时不调用模型、保存后立即生效（已记下未到点的承诺不重新筛查，到点按当前保存的模式与模型复核）；界面上把 `shadow` 模式称为「试运行」（`settings.llmReview.mode.shadow`，英文 `Dry run`），`shadowHint` 说明模型照常判断但只记日志、不改变行为。内部取值仍是 `off`/`shadow`/`on`。
+- **设置页布局与文案**：`client/settings.ts` 把「语音新建会话的权限」与「LLM 审核」两张卡片放在设置页最底部（「语音新建会话的模式」下拉位于前者卡片内）；「LLM 审核」解释文案（`settings.llmReview.desc`）说明它用文本模型复核看门狗判断与播报前去重/压缩、关闭时不调用模型、保存后立即生效（已记下未到点的承诺不重新筛查，到点按当前保存的模式与模型复核）；界面上把 `shadow` 模式称为「试运行」（`settings.llmReview.mode.shadow`，英文 `Dry run`），`shadowHint` 说明模型照常判断但只记日志、不改变行为。内部取值仍是 `off`/`shadow`/`on`。
+
+### 3.12 语音直供专用 Agent 的会话模式
+
+- **固定 `standard`**：`src/direct-tools/agent.ts` 的直供专用 Agent 显式 `presets.resolve('standard')` 并 `mount`，不再跟随 profile 默认预设（DSH 0.4.1 起默认可能是 PTC），也不另造专用 preset。
+- **不可用即降级为不可用**：`standard` 缺失/无效（not-found）、`resolve` 抛错或解析结果带 `broken`、`mount` 抛错、挂载后根工具只有 `run_code` 四种情形统一记为 `no-native-preset`，不回落默认 PTC、不冒泡到通话；warn 日志只含机器码 `no-native-preset`（不含工具名/路径/凭据），`ensure()` 返回 `{ready:false, code:'no-native-preset', error:'直供不可用：当前 profile 没有可用的原生会话模式（standard）'}`。
+- **目录与 offer**：`no-native-preset` 时管理器仍从全局 `ctx.tools.getAll()` 构造全量目录，但每条 `available:false`、原因统一为上述文案（`buildDirectToolCatalog` 的 `unavailableReason` 覆盖）；`selectEnabledDirectTools` 只选 `available:true` 的条目，因此提供给 MOSS 的直供工具 offer 为空。设置页把该原因本地化为 `settings.directTools.unavailable.noNativePreset`。
+- **审批失败识别**：`src/direct-tools/invoker.ts` 的 `isApprovalFailure` 在既有 `ApprovalError`/`APPROVAL_*` 之外，新增识别 Auto 审查权限层停下的结果：错误码 `AUTO_REVIEW_*` 与 `AUTO_PRESET_UNAVAILABLE`、错误名（`AutoReviewDeniedError`/`AutoReviewStoppedError`/`AutoReviewUserRejectedError`/`AutoReviewFailedError`/`AutoPresetUnavailableError`）以及无结构化身份时的 DSH 审查文案；命中即按 `approval-required` 返回固定提示「该操作需要审批，请改走后台委派」。
 
 ## 4. 存储目录与原子写
 
@@ -203,7 +211,7 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 
 | 文件/目录 | 内容 | 上限/说明 |
 | --- | --- | --- |
-| `settings.json` | `PluginSettings`：白名单、`VoiceProfile`、网关配置、摘要器、Timeline 回执、凭据可读开关、直供工具设置、`llmReview`（模型与看门狗/播报前过滤模式）。 | 原子写。 |
+| `settings.json` | `PluginSettings`：白名单、`VoiceProfile`、网关配置、摘要器、Timeline 回执、凭据可读开关、直供工具设置、语音新建会话的权限与模式（`sessionCreatePermission` / `sessionCreatePreset`）、`llmReview`（模型与看门狗/播报前过滤模式）。 | 原子写。 |
 | `tasks.json` | `TaskRecord[]`：目标、委派 id、状态、进度、结果/不确定原因、归属警告。 | 滚动上限 500 条。 |
 | `outbox.json` | 未确认的 `OutboxFrame[]`（`thinking`/`commentary`/`final`）。 | 上限 2000 条；未确认超过 30 天标记过期。 |
 | `announce-queue.json` | 入站通知 `concertante_backend_announce` 的待播报队列（独立于 `JsonStore`；`src/announce/store.ts`）。 | 原子写；损坏文件移到 `announce-queue.json.corrupt-<时间>`。 |
@@ -232,7 +240,7 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 5. **授权**：审批必须由人明确点选；意图审批只能提交固定原子决定；MOSS 输出、播放回执、字幕、HTTP 应答形状校验都不能替代用户批准。
 6. **最小化与同意**：`instructions` 只含回答规则/风格/操作规则；摘要器所有 provider 都需云同意；未同意用固定模板；云同意只约束发往 DSH 所选模型提供方的调用（摘要，以及审核模型选择 DSH 辅助模型时的看门狗复核/播报前过滤输入，非本地 provider 在调用前校验，fail closed）；选择 MOSS 文本模型时审核输入直接发给 MOSS，不受云同意开关约束，由「LLM 审核」卡片自身的开关控制（默认关闭）；LLM 审核关闭时不调用任何模型，仅对应模式非 `off` 时发送审核输入；审核模型只返回机器码，不记录提示词/正文/上游消息；看门狗提醒正文由代码生成，只有通过校验的 `factLine` 才追加；诊断仅计数/状态/ASCII 枚举。
 7. **插件数据**：Android 侧设备令牌在 Keystore 保护的 `EncryptedSharedPreferences`（`moss_concertante_secure`）中，备份/迁移排除；无明文回退（不可用时仅内存并警告）；日志不记录令牌/凭据/音频/转写。
-8. **实验性权限与预检**：语音新建会话可选 Auto review（无文件沙箱、Full access + `ask`，模型逐次审查，消耗额外 token，实验性）；`mossLlm.preflight` 只在手动调用时使用 `MOSS_LIVE_API_KEY` 访问文本模型端点，结果只含元数据，启动时不发请求。
+8. **实验性权限与预检**：语音新建会话可选 Auto review（无文件沙箱、Full access + `ask`；模型按整个响应审查、安全调用可跳过，拒绝即整响应不执行，仅审查失败时询问用户；卸载后活动会话落到「工作区内修改」；消耗额外 token，实验性）；`mossLlm.preflight` 只在手动调用时使用 `MOSS_LIVE_API_KEY` 访问文本模型端点，结果只含元数据，启动时不发请求。
 
 ## 6. 关键目录索引
 
@@ -264,3 +272,4 @@ offline（终态）        stopCall() / 显式挂断 / teardown → idle
 - `engines.dsh` 为 `^0.4.0-alpha.1`（peer 依赖 `@deepseek-ai/dsh-tools` 同为 `^0.4.0-alpha.1`）；已在 DSH `0.4.0-rc.1` 上核验插件加载与主要接口。
 - `@deepseek-ai/dsh-auxiliary-model`（`^0.4.0-rc.1`）是**可选 peer**：插件不静态 import、不放进 `inject`；包或服务缺失时只禁用 `dsh-auxiliary` 审核后端（回退规则路径），插件仍正常加载。
 - 工作区适配使用 DSH 0.4.0 起的工作区存储 v3（自 `0.4.0-alpha.1` 起）；更早的 0.3.x 记录只作为 legacy 形状兼容，不是受支持的运行时。
+- DSH 0.4.1 起默认会话模式可能为 PTC：语音新建会话默认显式请求 `standard`（可回退），直供专用 Agent 固定 `standard`（见 §3.6、§3.12）。

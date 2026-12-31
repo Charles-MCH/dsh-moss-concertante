@@ -273,6 +273,11 @@ export interface PluginSettings {
    */
   sessionCreatePermission?: SessionCreatePermissionMode;
   /**
+   * Agent preset requested for the session created by the voice create tool.
+   * Older Hosts omit it; the UI treats absence as the default `'standard'`.
+   */
+  sessionCreatePreset?: SessionCreatePreset;
+  /**
    * LLM review switches (`llmReview.model / watchdog / prevoice`). Older
    * Hosts omit it; the settings card treats absence as the defaults
    * (`model: 'moss'`, `watchdog: 'off'`, `prevoice: 'off'`).
@@ -282,6 +287,8 @@ export interface PluginSettings {
 
 /** See {@link PluginSettings.sessionCreatePermission}. */
 export type SessionCreatePermissionMode = 'auto' | 'workspace-write' | 'default';
+/** See {@link PluginSettings.sessionCreatePreset}. */
+export type SessionCreatePreset = 'standard' | 'default';
 
 /** Review model backend for `llmReview.model`. */
 export type LlmReviewModel = 'moss' | 'dsh-auxiliary';
